@@ -1,0 +1,270 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <meta name="description" content="医学学习笔记：血液系统疾病 13 篇 HTML 学习笔记目录。">
+  <meta property="og:title" content="医学学习笔记 · 血液系统疾病">
+  <meta property="og:description" content="医学学习笔记：血液系统疾病 13 篇 HTML 学习笔记目录。">
+  <meta property="og:type" content="website">
+  <title>医学学习笔记 · 血液系统疾病</title>
+  <style>
+:root {
+  color-scheme: light;
+  --bg: #f6f1ec;
+  --surface: #fffdfb;
+  --surface-2: #f0e8e1;
+  --text: #2b2321;
+  --muted: #75655f;
+  --accent: #9c2f3f;
+  --accent-soft: rgba(156, 47, 63, .085);
+  --border: #e4d8d0;
+  --shadow: 0 22px 55px rgba(80, 43, 45, .11);
+  --card-shadow: 0 12px 28px rgba(80, 43, 45, .09);
+  --radius: 26px;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    color-scheme: dark;
+    --bg: #161112;
+    --surface: #21191b;
+    --surface-2: #1d1618;
+    --text: #f4ebe7;
+    --muted: #bcaaa3;
+    --accent: #f0a0ad;
+    --accent-soft: rgba(240, 160, 173, .12);
+    --border: #3b2c30;
+    --shadow: 0 22px 55px rgba(0, 0, 0, .32);
+    --card-shadow: 0 12px 28px rgba(0, 0, 0, .28);
+  }
+}
+* { box-sizing: border-box; }
+html { scroll-behavior: smooth; }
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",
+    "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
+  line-height: 1.65;
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+a { color: inherit; }
+.shell { width: min(1080px, calc(100% - 40px)); margin: 0 auto; padding: 28px 0 40px; }
+.hero {
+  position: relative;
+  isolation: isolate;
+  overflow: hidden;
+  padding: 32px 42px 40px;
+  border-radius: var(--radius);
+  background: linear-gradient(135deg, #551725 0%, #87293b 56%, #a64b55 100%);
+  color: #fff;
+  box-shadow: var(--shadow);
+}
+.hero::before, .hero::after {
+  content: "";
+  position: absolute;
+  z-index: -1;
+  border-radius: 50%;
+  pointer-events: none;
+}
+.hero::before {
+  width: 390px; height: 390px; right: -140px; top: -210px;
+  background: radial-gradient(circle, rgba(255,255,255,.23), rgba(255,255,255,0) 68%);
+}
+.hero::after {
+  width: 320px; height: 320px; right: 110px; bottom: -230px;
+  background: radial-gradient(circle, rgba(255,244,231,.15), rgba(255,255,255,0) 70%);
+}
+.topbar { display: flex; align-items: center; justify-content: space-between; gap: 16px; }
+.brand {
+  display: inline-flex; align-items: center; gap: 10px;
+  color: rgba(255,255,255,.94); text-decoration: none;
+  font-size: 14px; font-weight: 700; letter-spacing: .04em;
+}
+.brand-mark {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 28px; height: 28px; border-radius: 9px;
+  background: rgba(255,255,255,.14);
+  box-shadow: inset 0 0 0 1px rgba(255,255,255,.2);
+}
+.top-link {
+  display: inline-flex; align-items: center; gap: 5px;
+  padding: 7px 13px; border-radius: 999px;
+  border: 1px solid rgba(255,255,255,.22);
+  background: rgba(255,255,255,.1);
+  color: #fff; font-size: 13px; text-decoration: none;
+  transition: background .18s ease, border-color .18s ease;
+}
+.top-link:hover { background: rgba(255,255,255,.18); border-color: rgba(255,255,255,.36); }
+.hero-copy { max-width: 800px; margin-top: 48px; }
+.eyebrow {
+  margin: 0;
+  color: var(--accent);
+  font-size: 12px; font-weight: 800; letter-spacing: .15em;
+  text-transform: uppercase;
+}
+.hero .eyebrow { margin-bottom: 12px; color: rgba(255,255,255,.76); }
+.hero h1 {
+  margin: 0;
+  font-family: "Noto Serif SC", "Songti SC", "STSong", Georgia, serif;
+  font-size: clamp(42px, 7vw, 76px);
+  font-weight: 800; line-height: 1.15; letter-spacing: .015em;
+  text-wrap: balance;
+}
+.lead {
+  max-width: 700px; margin: 20px 0 0;
+  color: rgba(255,255,255,.88);
+  font-size: clamp(16px, 2vw, 19px); line-height: 1.85;
+}
+.hero-stats {
+  display: flex; flex-wrap: wrap; gap: 10px;
+  margin: 32px 0 0; padding: 0; list-style: none;
+}
+.hero-stats li {
+  display: inline-flex; align-items: baseline; gap: 8px;
+  padding: 8px 14px; border-radius: 12px;
+  border: 1px solid rgba(255,255,255,.16);
+  background: rgba(255,255,255,.09);
+  color: rgba(255,255,255,.86); font-size: 13px;
+}
+.hero-stats strong { color: #fff; font-size: 17px; font-weight: 800; }
+main { margin-top: 46px; }
+.section-head {
+  display: flex; align-items: flex-end; justify-content: space-between;
+  gap: 24px; margin-bottom: 20px;
+}
+.section-head h2 {
+  margin: 5px 0 0;
+  font-family: "Noto Serif SC", "Songti SC", "STSong", Georgia, serif;
+  font-size: clamp(26px, 3.5vw, 36px); line-height: 1.3; letter-spacing: .01em;
+}
+.section-link {
+  display: inline-flex; align-items: center; gap: 7px; flex: 0 0 auto;
+  padding: 8px 14px; border-radius: 999px;
+  border: 1px solid var(--border); background: var(--surface);
+  color: var(--accent); font-size: 13px; font-weight: 700; text-decoration: none;
+  transition: border-color .18s ease, transform .18s ease;
+}
+.section-link:hover { border-color: var(--accent); transform: translateY(-1px); }
+.notes { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; margin: 0; padding: 0; list-style: none; }
+.notes li { min-width: 0; }
+.note-card {
+  display: flex; align-items: flex-start; gap: 14px;
+  height: 100%; padding: 18px 17px 18px 16px;
+  border: 1px solid var(--border); border-radius: 17px;
+  background: var(--surface); text-decoration: none;
+  transition: transform .18s ease, box-shadow .18s ease, border-color .18s ease;
+}
+.note-card:hover { transform: translateY(-2px); border-color: color-mix(in srgb, var(--accent) 42%, var(--border)); box-shadow: var(--card-shadow); }
+.note-index {
+  display: inline-flex; align-items: center; justify-content: center; flex: 0 0 auto;
+  min-width: 34px; height: 34px; margin-top: 1px; border-radius: 10px;
+  background: var(--accent-soft); color: var(--accent);
+  font-size: 12px; font-weight: 800; letter-spacing: .04em; font-variant-numeric: tabular-nums;
+}
+.note-title { flex: 1 1 auto; min-width: 0; color: var(--text); font-size: 17px; font-weight: 650; line-height: 1.55; text-wrap: pretty; }
+.note-arrow { flex: 0 0 auto; margin-top: 4px; color: var(--muted); font-size: 16px; line-height: 1.4; transition: transform .18s ease, color .18s ease; }
+.note-card:hover .note-arrow { transform: translate(2px, -2px); color: var(--accent); }
+.notice {
+  display: grid; grid-template-columns: minmax(170px, .55fr) 1.45fr; gap: 28px;
+  margin-top: 40px; padding: 26px 28px;
+  background: var(--surface-2); border: 1px solid var(--border); border-radius: 20px;
+}
+.notice h2 { margin: 5px 0 0; font-size: 20px; line-height: 1.5; }
+.notice p { margin: 0; color: var(--muted); font-size: 14px; line-height: 1.9; }
+.notice .disclaimer { margin-top: 9px; font-size: 13px; }
+.site-footer {
+  display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px 24px;
+  margin-top: 30px; padding: 0 4px;
+  color: var(--muted); font-size: 12px;
+}
+.site-footer p { margin: 0; }
+.site-footer a { text-decoration: none; color: var(--accent); font-weight: 600; }
+.site-footer a:hover { text-decoration: underline; }
+a:focus-visible { outline: 3px solid var(--accent); outline-offset: 3px; }
+.hero a:focus-visible { outline-color: #fff; }
+@media (max-width: 760px) {
+  .shell { width: min(100% - 24px, 1080px); padding-top: 12px; }
+  .hero { padding: 24px 22px 28px; border-radius: 22px; }
+  .hero-copy { margin-top: 36px; }
+  .hero-stats { gap: 8px; margin-top: 26px; }
+  .hero-stats li { padding: 7px 10px; }
+  main { margin-top: 34px; }
+  .section-head { align-items: flex-start; flex-direction: column; gap: 12px; margin-bottom: 16px; }
+  .notes { grid-template-columns: 1fr; gap: 10px; }
+  .note-card { padding: 15px 14px; }
+  .note-title { font-size: 16px; }
+  .notice { grid-template-columns: 1fr; gap: 12px; padding: 22px 20px; margin-top: 30px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  html { scroll-behavior: auto; }
+  *, *::before, *::after { transition: none !important; }
+}
+</style>
+</head>
+<body>
+  <div class="shell">
+    <header class="hero">
+      <div class="topbar">
+        <a class="brand" href="./">
+          <span class="brand-mark"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 4.2A2.2 2.2 0 0 1 7.2 2H20v17H7.2A2.2 2.2 0 0 0 5 21.2z"/><path d="M5 4.2v17M9 6.7h7M9 10.4h5"/></svg></span>
+          <span>医学学习笔记</span>
+        </a>
+        <a class="top-link" href="https://github.com/KeLin20051031/medical-study-notes" target="_blank" rel="noopener">GitHub 仓库 <span aria-hidden="true">↗</span></a>
+      </div>
+      <div class="hero-copy">
+        <p class="eyebrow">血液系统疾病 · 学习专题</p>
+        <h1>医学学习笔记</h1>
+        <p class="lead">把课堂录音整理成可交互的 HTML 笔记。从骨髓形态到血液肿瘤，在这里按顺序阅读。</p>
+      </div>
+      <ul class="hero-stats" aria-label="内容概览">
+        <li><strong>13</strong><span>篇 HTML 笔记</span></li>
+        <li><strong>自包含</strong><span>样式、图表与交互内嵌</span></li>
+      </ul>
+    </header>
+
+    <main>
+      <section aria-labelledby="notes-heading">
+        <div class="section-head">
+          <div>
+            <p class="eyebrow">笔记目录</p>
+            <h2 id="notes-heading">血液系统疾病</h2>
+          </div>
+          <a class="section-link" href="%E8%A1%80%E6%B6%B2%E7%B3%BB%E7%BB%9F%E7%96%BE%E7%97%85/">栏目首页 <span aria-hidden="true">→</span></a>
+        </div>
+        <ol class="notes">
+          <li><a class="note-card" href="%E8%A1%80%E6%B6%B2%E7%B3%BB%E7%BB%9F%E7%96%BE%E7%97%85/%E9%AA%A8%E9%AB%93%E7%BB%86%E8%83%9E%E5%BD%A2%E6%80%81%E5%AD%A6%E6%A3%80%E9%AA%8C.html" target="_blank" rel="noopener"><span class="note-index" aria-hidden="true">01</span><span class="note-title">骨髓细胞形态学检验</span><span class="note-arrow" aria-hidden="true">↗</span></a></li>
+          <li><a class="note-card" href="%E8%A1%80%E6%B6%B2%E7%B3%BB%E7%BB%9F%E7%96%BE%E7%97%85/%E8%B4%AB%E8%A1%80%E6%80%BB%E8%AE%BA%E4%B8%8E%E7%BC%BA%E9%93%81%E6%80%A7%E8%B4%AB%E8%A1%80%E3%80%81%E5%86%8D%E7%94%9F%E9%9A%9C%E7%A2%8D%E6%80%A7%E8%B4%AB%E8%A1%80.html" target="_blank" rel="noopener"><span class="note-index" aria-hidden="true">02</span><span class="note-title">贫血总论与缺铁性贫血、再生障碍性贫血</span><span class="note-arrow" aria-hidden="true">↗</span></a></li>
+          <li><a class="note-card" href="%E8%A1%80%E6%B6%B2%E7%B3%BB%E7%BB%9F%E7%96%BE%E7%97%85/%E6%BA%B6%E8%A1%80%E6%80%A7%E8%B4%AB%E8%A1%80%EF%BC%9AAIHA%20%E4%B8%8E%20PNH.html" target="_blank" rel="noopener"><span class="note-index" aria-hidden="true">03</span><span class="note-title">溶血性贫血：AIHA 与 PNH</span><span class="note-arrow" aria-hidden="true">↗</span></a></li>
+          <li><a class="note-card" href="%E8%A1%80%E6%B6%B2%E7%B3%BB%E7%BB%9F%E7%96%BE%E7%97%85/DIC%EF%BC%9A%E4%BB%8E%E9%AB%98%E5%87%9D%E5%88%B0%E5%87%BA%E8%A1%80%E7%9A%84%E5%9B%A0%E6%9E%9C%E4%BA%A4%E6%9B%BF.html" target="_blank" rel="noopener"><span class="note-index" aria-hidden="true">04</span><span class="note-title">DIC：从高凝到出血的因果交替</span><span class="note-arrow" aria-hidden="true">↗</span></a></li>
+          <li><a class="note-card" href="%E8%A1%80%E6%B6%B2%E7%B3%BB%E7%BB%9F%E7%96%BE%E7%97%85/%E8%A1%80%E5%8F%8B%E7%97%85%E4%B8%8E%20ITP%EF%BC%9A%E6%AD%A2%E8%A1%80%E5%9B%9B%E6%AD%A5%E5%88%B0%E8%AF%8A%E7%96%97%E5%86%B3%E7%AD%96.html" target="_blank" rel="noopener"><span class="note-index" aria-hidden="true">05</span><span class="note-title">血友病与 ITP：止血四步到诊疗决策</span><span class="note-arrow" aria-hidden="true">↗</span></a></li>
+          <li><a class="note-card" href="%E8%A1%80%E6%B6%B2%E7%B3%BB%E7%BB%9F%E7%96%BE%E7%97%85/%E7%94%9F%E7%90%86%E6%80%A7%E6%AD%A2%E8%A1%80%EF%BC%9A%E8%A1%80%E5%B0%8F%E6%9D%BF%E3%80%81%E5%87%9D%E8%A1%80%E3%80%81%E6%8A%97%E5%87%9D%E4%B8%8E%E7%BA%A4%E6%BA%B6.html" target="_blank" rel="noopener"><span class="note-index" aria-hidden="true">06</span><span class="note-title">生理性止血：血小板、凝血、抗凝与纤溶</span><span class="note-arrow" aria-hidden="true">↗</span></a></li>
+          <li><a class="note-card" href="%E8%A1%80%E6%B6%B2%E7%B3%BB%E7%BB%9F%E7%96%BE%E7%97%85/%E8%A1%80%E6%B6%B2%E7%B3%BB%E7%BB%9F%E8%8D%AF%E7%89%A9%EF%BC%9A%E5%85%AD%E5%A4%A7%E7%B1%BB%E4%B8%8E%E6%8A%97%E8%A1%80%E6%A0%93%E4%B8%BB%E7%BA%BF.html" target="_blank" rel="noopener"><span class="note-index" aria-hidden="true">07</span><span class="note-title">血液系统药物：六大类与抗血栓主线</span><span class="note-arrow" aria-hidden="true">↗</span></a></li>
+          <li><a class="note-card" href="%E8%A1%80%E6%B6%B2%E7%B3%BB%E7%BB%9F%E7%96%BE%E7%97%85/%E7%99%BD%E8%A1%80%E7%97%85%EF%BC%9A%E4%BB%8E%E6%A3%92%E7%8A%B6%E5%B0%8F%E4%BD%93%E5%88%B0%E6%85%A2%E7%B2%92%E7%AE%A1%E7%90%86.html" target="_blank" rel="noopener"><span class="note-index" aria-hidden="true">08</span><span class="note-title">白血病：从棒状小体到慢粒管理</span><span class="note-arrow" aria-hidden="true">↗</span></a></li>
+          <li><a class="note-card" href="%E8%A1%80%E6%B6%B2%E7%B3%BB%E7%BB%9F%E7%96%BE%E7%97%85/%E9%AA%A8%E9%AB%93%E5%A2%9E%E7%94%9F%E5%BC%82%E5%B8%B8%E8%82%BF%E7%98%A4%EF%BC%88MDS%EF%BC%89.html" target="_blank" rel="noopener"><span class="note-index" aria-hidden="true">09</span><span class="note-title">骨髓增生异常肿瘤（MDS）</span><span class="note-arrow" aria-hidden="true">↗</span></a></li>
+          <li><a class="note-card" href="%E8%A1%80%E6%B6%B2%E7%B3%BB%E7%BB%9F%E7%96%BE%E7%97%85/%E6%B7%8B%E5%B7%B4%E7%98%A4%E4%B8%8E%E9%AA%A8%E9%AB%93%E7%97%85%E7%90%86%20%C2%B7%20%E5%A4%8D%E4%B9%A0%E7%AC%94%E8%AE%B0.html" target="_blank" rel="noopener"><span class="note-index" aria-hidden="true">10</span><span class="note-title">淋巴瘤与骨髓病理 · 复习笔记</span><span class="note-arrow" aria-hidden="true">↗</span></a></li>
+          <li><a class="note-card" href="%E8%A1%80%E6%B6%B2%E7%B3%BB%E7%BB%9F%E7%96%BE%E7%97%85/%E6%B7%8B%E5%B7%B4%E7%98%A4%E7%97%85%E7%90%86%EF%BC%9ANK%EF%BC%8FT%E3%80%81%E6%B5%86%E7%BB%86%E8%83%9E%E4%B8%8E%E9%9C%8D%E5%A5%87%E9%87%91.html" target="_blank" rel="noopener"><span class="note-index" aria-hidden="true">11</span><span class="note-title">淋巴瘤病理：NK/T、浆细胞与霍奇金</span><span class="note-arrow" aria-hidden="true">↗</span></a></li>
+          <li><a class="note-card" href="%E8%A1%80%E6%B6%B2%E7%B3%BB%E7%BB%9F%E7%96%BE%E7%97%85/%E9%AB%93%E7%B3%BB%E8%82%BF%E7%98%A4%E7%97%85%E7%90%86%E8%A6%81%E7%82%B9.html" target="_blank" rel="noopener"><span class="note-index" aria-hidden="true">12</span><span class="note-title">髓系肿瘤病理要点</span><span class="note-arrow" aria-hidden="true">↗</span></a></li>
+          <li><a class="note-card" href="%E8%A1%80%E6%B6%B2%E7%B3%BB%E7%BB%9F%E7%96%BE%E7%97%85/%E5%A4%9A%E5%8F%91%E6%80%A7%E9%AA%A8%E9%AB%93%E7%98%A4.html" target="_blank" rel="noopener"><span class="note-index" aria-hidden="true">13</span><span class="note-title">多发性骨髓瘤</span><span class="note-arrow" aria-hidden="true">↗</span></a></li>
+        </ol>
+      </section>
+
+      <aside class="notice" aria-labelledby="about-heading">
+        <div>
+          <p class="eyebrow">ABOUT</p>
+          <h2 id="about-heading">关于这套笔记</h2>
+        </div>
+        <div><p>本专题共收录 13 篇由录音转写内容整理的 HTML 学习笔记。从骨髓细胞形态学、贫血、止血与凝血，到白血病、淋巴瘤和多发性骨髓瘤，按原链接顺序排列。</p><p class="disclaimer">内容仅供学习与复习参考，不构成医疗诊断或治疗建议。</p></div>
+      </aside>
+    </main>
+
+    <footer class="site-footer">
+      <p>医学学习笔记 · 血液系统疾病</p>
+      <p><a href="https://github.com/KeLin20051031/medical-study-notes" target="_blank" rel="noopener">GitHub 仓库</a> · 仅供学习参考，不构成医疗建议。</p>
+    </footer>
+  </div>
+</body>
+</html>
