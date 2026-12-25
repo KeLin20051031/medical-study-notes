@@ -1,0 +1,1197 @@
+<!DOCTYPE html><html lang="zh-CN" data-recap-state="ok"><head><script>(function (measureRoot) {
+  var RESIZE = 'voice-recorder:resize';
+  var MEASURE = 'voice-recorder:measure';
+  var SCROLL = 'voice-recorder:scroll';
+  var STATE_ATTRIBUTE = 'data-recap-state';
+  var DEFAULT_STATE = 'ok';
+  var MEASURE_FALLBACK_DELAY = 120;
+  var pending = false;
+  var pendingTimer = null;
+  var lastHeight = 0;
+  var lastBackgroundColor;
+  var lastViewportHeight = window.innerHeight;
+  var expanding = 0;
+  var raf = window.requestAnimationFrame
+    || window.webkitRequestAnimationFrame
+    || function (callback) { return setTimeout(callback, 16); };
+
+  function readState() {
+    try {
+      return document.documentElement.getAttribute(STATE_ATTRIBUTE) || DEFAULT_STATE;
+    } catch (error) {
+      return DEFAULT_STATE;
+    }
+  }
+
+  function isBlankColor(color) {
+    return !color || color === 'transparent' || /^rgba\([^)]*,\s*0\s*\)$/.test(color);
+  }
+
+  function readBackgroundColor() {
+    try {
+      var elements = [document.body, document.documentElement];
+      for (var i = 0; i < elements.length; i += 1) {
+        if (!elements[i]) continue;
+        var color = getComputedStyle(elements[i]).backgroundColor;
+        if (isBlankColor(color)) continue;
+        // 半透明色无法直接作为外层底色，交给现有主题默认色兜底。
+        if (/^rgba\(/.test(color) && !/,\s*1\s*\)$/.test(color)) return '';
+        return color;
+      }
+    } catch (error) {
+      // 取色失败不影响高度同步。
+    }
+    return '';
+  }
+
+  function measure() {
+    pending = false;
+    if (pendingTimer) {
+      clearTimeout(pendingTimer);
+      pendingTimer = null;
+    }
+    var body = document.body;
+    if (!body) return;
+    var style = getComputedStyle(body);
+    var height = Math.ceil(Math.max(body.scrollHeight, body.offsetHeight)
+      + (parseFloat(style.marginTop) || 0) + (parseFloat(style.marginBottom) || 0));
+    // 纪要只量 body。html 的百分比高度会跟随 iframe，叠加内边距后会反复撑高。
+    if (measureRoot) {
+      // 图文网页还要包含折叠到 body 外的首尾边距和小数像素。
+      var root = document.documentElement;
+      var rootHeight = root.getBoundingClientRect ? root.getBoundingClientRect().height : root.offsetHeight;
+      height = Math.max(height, Math.ceil(rootHeight || 0));
+      // 例如 100vh 封面后还有正文，iframe 每次扩高都会让封面再变高。
+      var resizedByParent = window.innerHeight !== lastViewportHeight && window.innerHeight === lastHeight;
+      lastViewportHeight = window.innerHeight;
+      expanding = resizedByParent && height > lastHeight ? expanding + 1 : 0;
+    }
+    var backgroundColor = readBackgroundColor();
+    if (height <= 0 || (height === lastHeight && backgroundColor === lastBackgroundColor)) return;
+    lastHeight = height;
+    lastBackgroundColor = backgroundColor;
+    var layout = {
+      type: RESIZE,
+      height: height,
+      backgroundColor: backgroundColor,
+      state: readState(),
+    };
+    if (expanding >= 2) layout.useViewportHeight = true;
+    window.parent.postMessage(layout, '*');
+  }
+
+  function reportHeight() {
+    if (pending) return;
+    pending = true;
+    // rAF 在后台标签或被节流时可能长期不触发，用定时器兜底解锁，避免闩锁永久卡住。
+    pendingTimer = setTimeout(measure, MEASURE_FALLBACK_DELAY);
+    raf(measure);
+  }
+
+  window.addEventListener('message', function (event) {
+    if (event.source !== window.parent || !event.data || event.data.type !== MEASURE) return;
+    lastHeight = 0;
+    reportHeight();
+  });
+
+  function scrollToAnchor(hash) {
+    if (window.parent === window || !hash || hash.charAt(0) !== '#') return;
+    // 保留原生导航，直接读取浏览器选中的目标；ID 编码、旧式 name 和 :target 语义均由浏览器处理。
+    var target = document.querySelector(':target');
+    if (!target) {
+      var name = hash.slice(1);
+      try { name = decodeURIComponent(name); } catch (error) { /* 保留非标准编码的 ID。 */ }
+      if (name && name.toLowerCase() !== 'top') return;
+    }
+    if (target && !target.getClientRects().length) return;
+    // :target 或正文 hashchange 处理可能展开内容，先同步高度，避免父页按旧高度截断坐标。
+    measure();
+    // 使用正文文档坐标：原生导航可能先滚动旧尺寸的 iframe，全文扩高后内部滚动会归零。
+    var top = target ? target.getBoundingClientRect().top + (window.pageYOffset || 0) : 0;
+    if (target) top -= parseFloat(getComputedStyle(target).scrollMarginTop) || 0;
+    if (!isFinite(top)) return;
+    window.parent.postMessage({ type: SCROLL, top: Math.max(0, top) }, '*');
+  }
+
+  if (document.addEventListener) {
+    document.addEventListener('click', function (event) {
+      if (event.defaultPrevented || event.button !== 0
+        || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+      var link = event.target;
+      while (link && (!link.tagName || link.tagName.toLowerCase() !== 'a')) link = link.parentNode;
+      if (!link || window.parent === window) return;
+      var previousURL = window.location.href;
+      // 捕获阶段只观察。等正文的 document/window 委托及默认动作完成后再检查是否被取消。
+      setTimeout(function () {
+        if (event.defaultPrevented || window.location.href !== previousURL || link.hasAttribute('download')) return;
+        var base = document.querySelector('base[target]');
+        var target = link.getAttribute('target') || (base && base.getAttribute('target'));
+        if (target && target.toLowerCase() !== '_self') return;
+        var href = link.href;
+        if (typeof href !== 'string' || href !== previousURL) return;
+        var separator = href.indexOf('#');
+        // 只补同一 URL 的重复点击；新的 fragment 由原生导航和 hashchange 处理。
+        if (separator >= 0) scrollToAnchor(href.slice(separator));
+      }, 0);
+    }, true);
+  }
+  window.addEventListener('hashchange', function () {
+    var href = window.location.href;
+    setTimeout(function () {
+      if (window.location.href !== href) return;
+      var separator = href.indexOf('#');
+      // location.hash 无法区分没有 fragment 和空 #；前者保留浏览器的历史位置恢复。
+      if (separator >= 0) scrollToAnchor(href.slice(separator));
+    }, 0);
+  });
+
+  function watchImages() {
+    var images = document.images || [];
+    for (var i = 0; i < images.length; i += 1) {
+      if (images[i].complete || !images[i].addEventListener) continue;
+      images[i].addEventListener('load', reportHeight);
+      images[i].addEventListener('error', reportHeight);
+    }
+  }
+
+  function observe() {
+    if (window.ResizeObserver) {
+      var sizeObserver = new ResizeObserver(reportHeight);
+      sizeObserver.observe(document.documentElement);
+      if (document.body) sizeObserver.observe(document.body);
+    }
+    if (window.MutationObserver) {
+      // 子树变化也要观察：未标注宽高的图片和异步样式都会改变正文高度。
+      new MutationObserver(reportHeight).observe(document.documentElement, {
+        attributes: true,
+        attributeFilter: ['class', 'style', 'data-theme'],
+        childList: true,
+        subtree: true,
+      });
+    }
+    if (window.matchMedia) {
+      var theme = window.matchMedia('(prefers-color-scheme: dark)');
+      if (theme.addEventListener) theme.addEventListener('change', reportHeight);
+      else if (theme.addListener) theme.addListener(reportHeight);
+    }
+    watchImages();
+    reportHeight();
+    if (document.fonts && document.fonts.ready && document.fonts.ready.then) {
+      document.fonts.ready.then(reportHeight);
+    }
+  }
+
+  if (document.readyState === 'loading' && document.addEventListener) {
+    document.addEventListener('DOMContentLoaded', observe);
+  } else {
+    observe();
+  }
+  window.addEventListener('load', reportHeight);
+  window.addEventListener('resize', reportHeight);
+})(false);</script>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="content-status" content="substantive">
+<meta name="artifact-kind" content="mixed">
+<title>溶血性贫血：AIHA 与 PNH</title>
+<style>
+*{margin:0;padding:0;box-sizing:border-box}
+html{scroll-behavior:smooth;color-scheme:light dark}
+:root{
+  --page-bg:#f5f6f8;
+  --surface:#ffffff;
+  --text:#1d2430;
+  --muted:#5c6575;
+  --border:#e3e6ec;
+  --accent:#c22740;
+  --accent-soft:rgba(194,39,64,.07);
+  --accent-line:#efc3ca;
+  --cell-fill:#e2566c;
+  --cell-deep:#b53049;
+  --cell-pale:#fbe9ec;
+  --cell-stroke:#b03049;
+  --cell-net:#4a5fb5;
+  --cold:#2f6fa8;
+  --cold-bg:rgba(47,111,168,.13);
+  --ok:#177a4c;
+  --ok-soft:rgba(23,122,76,.1);
+  --warn:#b45309;
+  --warn-soft:rgba(180,83,9,.09);
+}
+@media (prefers-color-scheme: dark){
+  :root{
+    --page-bg:#121418;
+    --surface:#1b1f26;
+    --text:#e9ebf0;
+    --muted:#9aa3b3;
+    --border:#2c323c;
+    --accent:#ff7080;
+    --accent-soft:rgba(255,112,128,.11);
+    --accent-line:#5c333a;
+    --cell-fill:#96404f;
+    --cell-deep:#ff9aa6;
+    --cell-pale:#d18e9b;
+    --cell-stroke:#ff7080;
+    --cell-net:#93a7e8;
+    --cold:#6fb0e0;
+    --cold-bg:rgba(111,176,224,.16);
+    --ok:#4cc38a;
+    --ok-soft:rgba(76,195,138,.13);
+    --warn:#e5a054;
+    --warn-soft:rgba(229,160,84,.11);
+  }
+}
+html,body{background-color:var(--page-bg)}
+body{color:var(--text);font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif;line-height:1.7;font-size:15.5px}
+.wrap{max-width:860px;margin:0 auto;padding:0 18px}
+/* 导航 */
+nav{position:sticky;top:0;z-index:60;background:rgba(245,246,248,.86);backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px);border-bottom:1px solid var(--border)}
+@media (prefers-color-scheme: dark){nav{background:rgba(18,20,24,.86)}}
+.navin{max-width:860px;margin:0 auto;display:flex;gap:6px;overflow-x:auto;padding:10px 16px;scrollbar-width:none}
+.navin::-webkit-scrollbar{display:none}
+nav a{flex:none;text-decoration:none;color:var(--muted);font-size:13.5px;padding:5px 13px;border-radius:99px;border:1px solid transparent;white-space:nowrap;transition:.15s}
+nav a:hover{color:var(--accent)}
+nav a.act{background:var(--accent-soft);color:var(--accent);border-color:var(--accent-line)}
+/* SVG 细胞样式 */
+.c-fill{fill:var(--cell-fill)}
+.cs{stroke:var(--cell-stroke);stroke-width:3;stroke-linejoin:round}
+.c-pale{fill:var(--cell-pale)}
+.c-deep{fill:var(--cell-deep)}
+.c-net{fill:none;stroke:var(--cell-net);stroke-width:3;stroke-linecap:round}
+.c-sp{fill:var(--cell-stroke)}
+/* 头部 */
+.hero{display:flex;justify-content:space-between;align-items:center;gap:20px;padding:42px 0 10px}
+.kicker{color:var(--accent);font-size:12.5px;letter-spacing:.14em;font-weight:700;margin-bottom:8px}
+h1{font-size:27px;line-height:1.3;font-weight:800}
+.lede{margin-top:10px;font-size:14px;color:var(--muted);max-width:560px}
+.hcells{flex:none}
+@media(max-width:600px){.hcells{display:none}}
+/* Part 与模块 */
+main{padding-bottom:56px}
+section[id]{scroll-margin-top:62px}
+.part{display:flex;align-items:center;gap:12px;margin:40px 0 16px}
+.part .no{flex:none;font-size:12px;font-weight:800;color:var(--accent);letter-spacing:.1em;border:1px solid var(--accent-line);background:var(--accent-soft);padding:3px 10px;border-radius:99px}
+.part h2{font-size:20px;font-weight:800;white-space:nowrap}
+.part::after{content:"";flex:1;height:1px;background:var(--border)}
+.mod{background:var(--surface);border:1px solid var(--border);border-radius:14px;padding:20px;margin-bottom:16px}
+.mod h3{font-size:16.5px;margin-bottom:10px;display:flex;align-items:center;gap:9px}
+.mod h3::before{content:"";flex:none;width:4px;height:16px;background:var(--accent);border-radius:2px}
+.mod p{margin:7px 0;font-size:14px}
+.mod ul{list-style:none;margin:6px 0}
+.mod ul>li{position:relative;padding-left:15px;margin:5px 0;font-size:14px}
+.mod ul>li::before{content:"";position:absolute;left:1px;top:.64em;width:6px;height:6px;border-radius:2px;background:var(--accent-line)}
+.mod ul ul{margin:4px 0 2px}
+.mod ul ul>li::before{background:var(--border)}
+b{font-weight:700}
+figure.viz{margin:0}
+.figcap{font-size:12.5px;color:var(--muted);margin-top:10px;line-height:1.55}
+/* 洞察与警示 */
+.insight{background:var(--accent-soft);border:1px dashed var(--accent-line);border-radius:12px;padding:12px 16px;font-size:13.5px;margin:14px 0}
+.insight b{color:var(--accent)}
+.warnbox{border-left:3px solid var(--warn);background:var(--warn-soft);border-radius:0 10px 10px 0;padding:10px 14px;font-size:13.5px;margin:12px 0}
+.warnbox b{color:var(--warn)}
+/* 横向流程 */
+.hflow{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:12px 0}
+.hstep{background:var(--accent-soft);border:1px solid var(--accent-line);border-radius:10px;padding:8px 12px;font-size:13.5px;font-weight:600;line-height:1.45}
+.hstep small{display:block;font-weight:500;font-size:11.5px;color:var(--muted);margin-top:2px}
+.arr{color:var(--accent);font-weight:800;font-size:16px;flex:none}
+/* 三站图 */
+.sites{display:flex;gap:10px;align-items:stretch;margin:12px 0}
+.site{flex:1;border:1px solid var(--border);border-radius:12px;padding:14px;background:var(--page-bg)}
+.stag{font-size:12px;color:var(--muted);font-weight:600}
+.sname{font-size:16px;font-weight:800;color:var(--accent);margin:3px 0 5px}
+.pct{font-size:25px;font-weight:800;color:var(--accent);line-height:1.2}
+.site small{color:var(--muted);font-size:12.5px;line-height:1.55;display:block;margin-top:4px}
+.varr{align-self:center;color:var(--accent);font-size:20px;font-weight:800;flex:none}
+@media(max-width:660px){.sites{flex-direction:column}.varr{transform:rotate(90deg)}}
+/* 双卡对照 */
+.split2{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin:12px 0}
+@media(max-width:640px){.split2{grid-template-columns:1fr}}
+.duo{border:1px solid var(--border);border-radius:12px;padding:14px;background:var(--page-bg)}
+.duo b{display:block;font-size:14px;margin-bottom:4px;color:var(--accent)}
+.duo span{display:block;font-size:13px;color:var(--muted);line-height:1.6}
+/* 对照表 */
+.vstable{display:grid;grid-template-columns:84px 1fr 1fr;gap:1px;background:var(--border);border:1px solid var(--border);border-radius:12px;overflow:hidden;margin:12px 0}
+.vstable>div{background:var(--surface);padding:9px 10px;font-size:13px;line-height:1.55}
+.vstable .vsh{background:var(--accent-soft);font-weight:800;color:var(--accent);font-size:13px}
+.vstable .vsk{color:var(--muted);font-size:12px;font-weight:600;background:var(--page-bg)}
+/* 检查卡 */
+.labgrid{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin:12px 0}
+@media(max-width:700px){.labgrid{grid-template-columns:1fr}}
+.labcard{border:1px solid var(--border);border-radius:12px;padding:14px 16px;background:var(--page-bg)}
+.labcard>b{display:block;font-size:14px;margin-bottom:6px;color:var(--accent)}
+.labcard>b .en{font-size:11.5px;color:var(--muted);margin-left:6px;font-weight:500}
+.labcard ul{list-style:none}
+.labcard li{position:relative;padding-left:14px;font-size:13px;margin:5px 0;color:var(--text)}
+.labcard li::before{content:"";position:absolute;left:0;top:.62em;width:5px;height:5px;border-radius:2px;background:var(--accent-line)}
+/* 病因导图 */
+.mm-root{width:max-content;margin:0 auto;background:var(--accent);color:#fff;font-weight:800;padding:8px 24px;border-radius:99px;font-size:15px}
+.mm-branches{display:grid;grid-template-columns:1fr 1fr;gap:14px;margin-top:16px}
+@media(max-width:640px){.mm-branches{grid-template-columns:1fr}}
+.mm-branch{border:1px solid var(--border);border-radius:12px;overflow:hidden;background:var(--page-bg)}
+.mm-bh{padding:8px 14px;font-weight:800;font-size:14px;background:var(--accent-soft);color:var(--accent)}
+.mm-branch.env .mm-bh{background:var(--cold-bg);color:var(--cold)}
+.mm-branch ul{list-style:none;padding:10px 14px}
+.mm-branch li{padding:8px 0 8px 12px;border-left:2px solid var(--border);margin:0}
+.mm-branch li b{display:block;font-size:13.5px}
+.mm-branch li span{color:var(--muted);font-size:12.5px;line-height:1.55;display:block}
+/* 血管机制卡 */
+.vgrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:10px;margin:12px 0}
+.vcard{border:1px solid var(--border);border-radius:10px;padding:12px;background:var(--page-bg)}
+.vcard b{font-size:13.5px;color:var(--accent)}
+.vcard span{display:block;font-size:12.5px;color:var(--muted);margin-top:4px;line-height:1.55}
+/* 形态图谱 */
+.morph-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(155px,1fr));gap:12px;margin-top:6px}
+.morph-cell{background:var(--page-bg);border:1px solid var(--border);border-radius:12px;padding:14px 12px;text-align:center}
+.morph-cell svg{width:82px;height:82px}
+.morph-cell b{display:block;font-size:13.5px;margin-top:8px}
+.morph-cell span{font-size:12px;color:var(--muted);line-height:1.5;display:block;margin-top:3px}
+/* 诊断流程 */
+.dxstep{border:1px solid var(--border);border-radius:12px;padding:15px 17px;background:var(--page-bg);margin:12px 0}
+.dxhead{font-weight:800;font-size:14.5px;color:var(--accent)}
+.triad{display:flex;flex-wrap:wrap;gap:7px;align-items:center;margin:10px 0}
+.triad span{background:var(--accent-soft);border:1px solid var(--accent-line);color:var(--accent);font-weight:700;border-radius:8px;padding:4px 11px;font-size:13px}
+.downarr{text-align:center;color:var(--accent);font-weight:800;font-size:18px;margin:2px 0}
+/* AIHA 阶梯 */
+.ladder{display:flex;flex-direction:column;gap:10px;margin:14px 0}
+.lad{border:1px solid var(--accent-line);background:var(--accent-soft);border-radius:12px;padding:12px 16px;width:min(100%,calc(100% - var(--lvl)*36px));margin-left:calc(var(--lvl)*36px)}
+.lad b{font-size:14.5px;color:var(--accent)}
+.lad span{display:block;font-size:12.5px;color:var(--muted);margin-top:2px}
+/* 温度标尺 */
+.tempband{position:relative;display:flex;height:44px;border-radius:10px;overflow:hidden;border:1px solid var(--border);margin:30px 0 36px}
+.tseg{display:flex;align-items:center;justify-content:center;text-align:center;font-size:12.5px;font-weight:700;line-height:1.3}
+.coldseg{width:75%;background:var(--cold-bg);color:var(--cold)}
+.warmseg{flex:1;background:var(--accent-soft);color:var(--accent)}
+.tick{position:absolute;top:-8px;height:60px;width:2px;background:var(--muted);opacity:.55}
+.tick b{position:absolute;top:calc(100% + 3px);left:0;transform:translateX(-70%);font-size:12px;font-weight:700;color:var(--text)}
+.tnotes{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+@media(max-width:640px){.tnotes{grid-template-columns:1fr}}
+.tnotes div{font-size:12.5px;color:var(--muted);line-height:1.6;border-left:2px solid var(--accent-line);padding-left:10px}
+.mixnote{font-size:12.5px;color:var(--muted);margin-top:10px}
+/* 克隆谱 */
+.clonetype{border:1px solid var(--border);border-radius:12px;padding:13px 15px;margin:10px 0;background:var(--page-bg)}
+.ct-top{display:flex;justify-content:space-between;align-items:center;gap:8px}
+.ct-top b{font-size:14px}
+.ct-badge{flex:none;font-size:12px;color:var(--accent);background:var(--accent-soft);border:1px solid var(--accent-line);padding:2px 10px;border-radius:99px;white-space:nowrap}
+.ct-track{height:9px;border-radius:99px;background:var(--accent-soft);margin:10px 0 7px;overflow:hidden}
+.ct-fill{height:100%;border-radius:99px;background:var(--accent)}
+.ct-desc{font-size:12.5px;color:var(--muted);line-height:1.55}
+/* 自测题 */
+.quiztop{display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:14px;flex-wrap:wrap}
+#scorebar{font-size:13px;color:var(--muted)}
+#redo{border:1px solid var(--border);background:var(--surface);border-radius:99px;padding:6px 18px;font-size:13px;cursor:pointer;color:var(--muted);font-family:inherit;transition:.15s}
+#redo:hover{color:var(--accent);border-color:var(--accent)}
+.quiz-item{border:1px solid var(--border);border-radius:14px;padding:16px 18px;margin-bottom:14px;background:var(--surface)}
+.q{font-weight:700;font-size:14.5px;margin-bottom:10px}
+.opts{display:grid;gap:8px}
+.opt{text-align:left;padding:10px 14px;border-radius:10px;border:1px solid var(--border);background:var(--page-bg);color:var(--text);font-size:13.5px;cursor:pointer;font-family:inherit;line-height:1.5;transition:.15s}
+.opt:hover{border-color:var(--accent);color:var(--accent)}
+.done .opt{pointer-events:none}
+.opt.correct{background:var(--ok-soft);border-color:var(--ok);color:var(--ok);font-weight:700}
+.opt.wrong{background:var(--warn-soft);border-color:var(--warn);color:var(--warn)}
+.expl{margin-top:11px;font-size:13px;color:var(--muted);background:var(--page-bg);border-radius:8px;padding:9px 12px;line-height:1.6}
+.expl b{color:var(--accent)}
+</style>
+<style id="recording-agent-mobile-safety">
+/* Component-name-agnostic mobile safety net.
+   Structural guarantees are expressed against CSS Grid/Flex behaviour and
+   generic attribute hooks rather than a fixed class vocabulary, so generating
+   models may invent component names freely for any recording type. */
+*, *::before, *::after { box-sizing: border-box; }
+html { width: 100%; min-width: 0; -webkit-text-size-adjust: 100%; text-size-adjust: 100%; }
+body { width: 100%; min-width: 0; margin: 0; overflow-wrap: break-word; }
+main, header, footer, nav, section, article, aside, figure, div, ul, ol, li, dl, dd, details { min-width: 0; }
+img, picture, video, canvas, svg { display: block; max-width: 100%; height: auto; }
+pre, code, kbd, samp { max-width: 100%; overflow-wrap: anywhere; word-break: break-word; }
+h1, h2, h3, h4, h5, h6, p, li, td, th, dt, dd, blockquote, figcaption { overflow-wrap: anywhere; }
+input, textarea, select, button { max-width: 100%; font: inherit; }
+/* Any table gets a scroll container by intent or by generic hook. */
+.table-scroll, .table-wrap, .matrix-wrap, [data-table-scroll], [data-scroll-x] {
+  max-width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch;
+}
+.table-scroll > table, .table-wrap > table, .matrix-wrap > table,
+[data-table-scroll] > table, [data-scroll-x] > table { margin: 0; }
+/* Numbered step rows: keep body copy out of the counter track. */
+.step-item, [data-step-item] { grid-template-columns: 32px minmax(0, 1fr) !important; }
+.step-item::before, [data-step-item]::before { grid-column: 1 !important; grid-row: 1 !important; }
+.step-item > :empty, [data-step-item] > :empty { display: none !important; }
+.step-item > *, [data-step-item] > * { grid-column: 2 !important; min-width: 0 !important; }
+.data-value, .metric-value, [data-value] { max-width: 100%; font-variant-numeric: tabular-nums; }
+/* A single surviving child of ANY grid spans the full row. Applied to every
+   element that declares a grid, so unknown component names are covered too. */
+[class*="grid"] > :only-child,
+[class*="board"] > :only-child,
+[class*="cluster"] > :only-child,
+[class*="row"] > :only-child,
+[class*="split"] > :only-child,
+[class*="cols"] > :only-child,
+[class*="columns"] > :only-child,
+[class*="layout"] > :only-child,
+[class*="panel"] > :only-child,
+[data-grid] > :only-child,
+[data-cols] > :only-child {
+  grid-column: 1 / -1 !important;
+  width: 100% !important;
+}
+@media (max-width: 600px) {
+  body { font-size: 14.5px !important; line-height: 1.62 !important; }
+  :where(body > main, body > .report-shell, body > .report, body > .container, body > [data-shell]) {
+    width: calc(100% - 40px) !important;
+    max-width: 100% !important;
+    margin-inline: auto !important;
+  }
+  h1 { font-size: 29px !important; line-height: 1.22 !important; letter-spacing: 0 !important; }
+  h2 { font-size: 22px !important; line-height: 1.3 !important; letter-spacing: 0 !important; }
+  h3 { font-size: 16px !important; line-height: 1.42 !important; letter-spacing: 0 !important; }
+  /* Generic collapse: every multi-column grid becomes single column unless it
+     explicitly opts into staying paired (data-keep-columns) or is a table. */
+  [class*="grid"]:not([data-keep-columns]),
+  [class*="board"]:not([data-keep-columns]),
+  [class*="split"]:not([data-keep-columns]),
+  [class*="cols"]:not([data-keep-columns]),
+  [class*="columns"]:not([data-keep-columns]),
+  [class*="layout"]:not([data-keep-columns]),
+  [data-grid]:not([data-keep-columns]) {
+    grid-template-columns: minmax(0, 1fr) !important;
+  }
+  /* Compact numeric clusters may stay two-up, but a trailing odd card must
+     span both columns so no empty half-row is left on narrow screens. */
+  [data-keep-columns] { grid-template-columns: repeat(2, minmax(0, 1fr)) !important; }
+  [data-keep-columns] > :last-child:nth-child(odd) { grid-column: 1 / -1 !important; }
+  [data-span-all], [data-value-kind="formula"], [data-value-kind="range"] { grid-column: 1 / -1 !important; }
+  /* Horizontal flows become vertical. */
+  [class*="flow"], [class*="chain"], [class*="timeline"] { flex-direction: column !important; }
+  [class*="arrow"] { transform: rotate(90deg); min-height: 16px !important; }
+  table { font-size: 12.5px; }
+  th, td { padding: 9px 8px !important; }
+  nav { max-width: 100%; }
+  nav[data-scrollable] { overflow-x: auto; overscroll-behavior-inline: contain; scrollbar-width: thin; }
+  button, summary, [role="button"] { min-width: 44px; min-height: 44px; }
+  nav a { display: inline-flex; min-width: 44px; min-height: 44px; padding: 6px 10px !important; align-items: center; justify-content: center; font-size: 12.5px !important; }
+}
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { scroll-behavior: auto !important; animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important; }
+}
+</style>
+<style id="recording-agent-first-viewport-safety">
+body > :first-child { margin-top: 0 !important; }
+:where(body, body > main, [class*="shell"], [class*="container"]) > :where(
+  [class*="hero"], [class*="cover"], [data-hero]
+):first-child {
+  min-height: auto !important;
+  max-height: none !important;
+  margin-top: 0 !important;
+  padding-top: min(40px, 8vw) !important;
+}
+@media (max-width: 600px) {
+  :where(body, body > main, [class*="shell"], [class*="container"]) > :where(
+    [class*="hero"], [class*="cover"], [data-hero]
+  ):first-child { padding-top: 20px !important; }
+}
+</style>
+<style id="rigid-flex-row-v1">@media (max-width:767px){body > main:nth-child(3) > section:nth-child(1) > div:nth-child(1) > h2:nth-child(2){white-space:normal!important;flex-shrink:1!important;min-width:0!important;overflow-wrap:anywhere!important}
+body > main:nth-child(3) > section:nth-child(1) > div:nth-child(1)::after{margin-left:-12px!important;clip-path:inset(0 0 0 12px)!important}}
+@media (max-width:767px){body > main:nth-child(3) > section:nth-child(3) > div:nth-child(1) > h2:nth-child(2){white-space:normal!important;flex-shrink:1!important;min-width:0!important;overflow-wrap:anywhere!important}
+body > main:nth-child(3) > section:nth-child(3) > div:nth-child(1)::after{margin-left:-12px!important;clip-path:inset(0 0 0 12px)!important}}
+@media (max-width:767px){body > main:nth-child(3) > section:nth-child(4) > div:nth-child(1) > h2:nth-child(2){white-space:normal!important;flex-shrink:1!important;min-width:0!important;overflow-wrap:anywhere!important}
+body > main:nth-child(3) > section:nth-child(4) > div:nth-child(1)::after{margin-left:-12px!important;clip-path:inset(0 0 0 12px)!important}}
+@media (max-width:767px){body > main:nth-child(3) > section:nth-child(6) > div:nth-child(1) > h2:nth-child(2){white-space:normal!important;flex-shrink:1!important;min-width:0!important;overflow-wrap:anywhere!important}
+body > main:nth-child(3) > section:nth-child(6) > div:nth-child(1)::after{margin-left:-12px!important;clip-path:inset(0 0 0 12px)!important}}
+@media (max-width:767px){body > main:nth-child(3) > section:nth-child(7) > div:nth-child(1) > h2:nth-child(2){white-space:normal!important;flex-shrink:1!important;min-width:0!important;overflow-wrap:anywhere!important}
+body > main:nth-child(3) > section:nth-child(7) > div:nth-child(1)::after{margin-left:-12px!important;clip-path:inset(0 0 0 12px)!important}}</style></head>
+<body>
+
+<nav>
+  <div class="navin">
+    <a href="#overview">概述</a>
+    <a href="#causes">病因</a>
+    <a href="#clinical">表现与检查</a>
+    <a href="#morph">形态图谱</a>
+    <a href="#dxtx">诊断治疗</a>
+    <a href="#aiha">AIHA</a>
+    <a href="#pnh">PNH</a>
+    <a href="#quiz">自测题</a>
+  </div>
+</nav>
+
+<header class="hero wrap">
+  <div>
+    <div class="kicker">血液系统 · 课程整理</div>
+    <h1>溶血性贫血：AIHA 与 PNH</h1>
+    <p class="lede">先讲溶血性贫血总论——破坏部位、病因、表现、检查、诊断与治疗，再分别展开 AIHA 与 PNH 两个代表疾病。顶部导航可直达各部分，末尾附 5 道自测题。</p>
+  </div>
+  <div class="hcells" aria-hidden="true">
+    <svg width="136" height="100" viewBox="0 0 136 100">
+      <circle cx="46" cy="36" r="27" class="c-fill cs"></circle>
+      <circle cx="46" cy="36" r="11" class="c-pale"></circle>
+      <circle cx="98" cy="28" r="17" class="c-fill cs"></circle>
+      <circle cx="90" cy="76" r="21" class="c-fill cs"></circle>
+      <circle cx="90" cy="76" r="13" class="c-pale"></circle>
+      <circle cx="90" cy="76" r="5" class="c-deep"></circle>
+    </svg>
+  </div>
+</header>
+
+<main class="wrap">
+
+<!-- ============ Part 01 ============ -->
+<section id="overview">
+  <div class="part"><span class="no">01</span><h2>认识溶血性贫血</h2></div>
+
+  <div class="mod">
+    <h3>溶血是什么、发生在哪里</h3>
+    <p>血常规三大细胞是<b>红细胞、白细胞、血小板</b>；贫血指红细胞减少。溶血性贫血＝红细胞<b>破坏过多</b>造成的贫血。按破坏位置分为三种：</p>
+    <figure class="viz" data-visual-id="hemolysis-sites" data-visual-title="三种溶血部位与正常破坏比例" data-visual-type="部位示意图" data-visual-relation="原位：骨髓内未出厂即破坏；血管内：湍流中破坏，正常占10%–20%；血管外：肝脾巨噬细胞吞噬，正常约80%" data-visual-source="按照红细胞破坏的位置分为血管内溶血和血管外溶血，还有原位溶血…占10%~20%，80%…被巨噬细胞吞噬掉">
+      <div class="sites">
+        <div class="site">
+          <div class="stag">骨髓 · 造血工厂</div>
+          <div class="sname">原位溶血</div>
+          <small>红细胞还没“出厂”就在骨髓内被破坏；常见于巨幼细胞性贫血、MDS——细胞长得过大、形态异常，未出骨髓即被清除。</small>
+        </div>
+        <div class="varr">→</div>
+        <div class="site">
+          <div class="stag">血管 · 循环通路</div>
+          <div class="sname">血管内溶血</div>
+          <div class="pct">10%–20%</div>
+          <small>正常红细胞也有少量在湍流中直接破坏；溶血发作时膜与血红蛋白被撕开，最激烈。</small>
+        </div>
+        <div class="varr">→</div>
+        <div class="site">
+          <div class="stag">肝脾 · 质检清除</div>
+          <div class="sname">血管外溶血</div>
+          <div class="pct">约 80%</div>
+          <small>正常老化红细胞表面标志改变，被巨噬细胞识别、吞噬——正常情况下就以这种方式为主。</small>
+        </div>
+      </div>
+      <figcaption class="figcap">百分比为正常红细胞两种破坏方式的占比。</figcaption>
+    </figure>
+    <p>血管内与血管外<b>不是两种病，而是同一类病的不同破坏位置</b>；分开讲是因为两者的破坏激烈程度、起病快慢完全不同（对照见临床表现）。</p>
+  </div>
+
+  <div class="insight"><b>读法提示</b>　判断溶血不能只看“破坏多”，还要看到“代偿生成多”——间接胆红素升高与网织红细胞升高<b>同时成立</b>，才构成溶血的证据闭环（详见诊断两步）。</div>
+</section>
+
+<!-- ============ Part 02 ============ -->
+<section id="causes">
+  <div class="part"><span class="no">02</span><h2>病因全景</h2></div>
+
+  <div class="mod">
+    <h3>两大来源：红细胞自身 vs 环境</h3>
+    <figure class="viz" data-visual-id="hemolysis-causes-tree" data-visual-title="溶血病因思维导图" data-visual-type="思维导图" data-visual-relation="自身：膜、血红蛋白（珠蛋白/血红素）、酶缺乏；环境：免疫、血管、生物、理化四大类" data-visual-source="一种是红细胞自身问题…另一种与环境有关…免疫…血管…生物因素…理化因素">
+      <div class="mm-root">溶血性贫血的病因</div>
+      <div class="mm-branches" data-grid="">
+        <div class="mm-branch">
+          <div class="mm-bh">红细胞自身问题</div>
+          <ul>
+            <li><b>膜异常</b><span>遗传性球形／椭圆形红细胞增多症</span></li>
+            <li><b>血红蛋白异常</b><span>珠蛋白：地中海贫血、不稳定血红蛋白病、血红蛋白 S；血红素：卟啉病、铅中毒</span></li>
+            <li><b>酶缺乏</b><span>G6PD 缺乏（蚕豆病）、丙酮酸激酶缺乏</span></li>
+          </ul>
+        </div>
+        <div class="mm-branch env">
+          <div class="mm-bh">环境因素</div>
+          <ul>
+            <li><b>免疫性</b><span>自身抗体（AIHA）；血型不合输血反应</span></li>
+            <li><b>血管性</b><span>瓣膜／血管炎／微血管病／行军挤压</span></li>
+            <li><b>生物因素</b><span>蛇毒、疟疾、黑热病</span></li>
+            <li><b>理化因素</b><span>大面积烧伤、化学毒物</span></li>
+          </ul>
+        </div>
+      </div>
+    </figure>
+  </div>
+
+  <div class="mod">
+    <h3>自身问题①：膜缺陷——切脾有效</h3>
+    <figure class="viz" data-visual-id="membrane-defect-spleen" data-visual-title="膜缺陷与脾脏清除、切脾" data-visual-type="流程示意图" data-visual-relation="遗传膜异常→变球形/椭圆形→过脾被扣留破碎→慢性溶血+脾大→切脾有效" data-visual-source="有些人生下来不是双凹圆盘状…通过肝脏脾脏的时候会被破碎掉…把脾切掉就问题不大">
+      <div class="hflow">
+        <span class="hstep">遗传性膜异常</span><b class="arr">→</b>
+        <span class="hstep">变成球形／椭圆形<small>携氧面积变小，身体不能接受</small></span><b class="arr">→</b>
+        <span class="hstep">过脾被扣留破碎</span><b class="arr">→</b>
+        <span class="hstep">慢性溶血＋脾大</span><b class="arr">→</b>
+        <span class="hstep">切脾后问题解决</span>
+      </div>
+    </figure>
+    <p>红细胞本身功能尚可，是脾脏“不容”它——所以<b>切脾即去根源</b>。病人典型表现为脾大，这也是与再生障碍性贫血区分的要点。</p>
+  </div>
+
+  <div class="mod">
+    <h3>自身问题②：血红蛋白异常</h3>
+    <figure class="viz" data-visual-id="thalassemia-spectrum" data-visual-title="珠蛋白构成与地中海贫血轻重谱" data-visual-type="结构与轻重对照" data-visual-relation="血红蛋白=2条α链+2条β链+血红素；链缺失少为轻型可不干预，缺失多为重型出生起即需输血" data-visual-source="两条阿尔法链，两条贝塔链…轻度的地中海贫血…不需要干预…从小孩出生的时候就开始需要输血">
+      <div class="hflow">
+        <span class="hstep">血红蛋白</span><b class="arr">＝</b>
+        <span class="hstep">珠蛋白<small>2 条 α 链＋2 条 β 链</small></span><b class="arr">＋</b>
+        <span class="hstep">血红素</span>
+      </div>
+      <p><b>珠蛋白异常 → 地中海贫血（海洋性贫血）</b>：地中海周边国家多见，中国广东、广西、温州一带也不少。轻重差别很大：</p>
+      <div class="split2" data-grid="">
+        <div class="duo"><b>轻型</b><span>个别链缺失；表现为小细胞低色素、红细胞数量偏多，甚至不发生贫血——<b style="color:var(--text)">不需要干预</b>。</span></div>
+        <div class="duo"><b>重型</b><span>链缺失量大；出生起即需输血，频繁输血→铁沉积于肝、心→血色病，可能活不长。</span></div>
+      </div>
+      <ul>
+        <li>根治方法：<b>造血干细胞移植</b>；基因治疗尚在实验阶段，还需更多患者验证疗效。</li>
+        <li>检查：血红蛋白电泳（测量的异常）、热变性试验。</li>
+      </ul>
+      <p><b>其他珠蛋白病</b>：不稳定血红蛋白病、血红蛋白 S（镰形细胞病，非洲多见）等——病名很多，多数极罕见，部分病种全球仅数十例患者。</p>
+      <p><b>血红素异常</b>：先天性红细胞生成卟啉病；<b>铅中毒</b>——接触重金属的行业（如废品回收），或锡壶等老工艺器皿长期盛放调料，导致全家慢性铅中毒。</p>
+    </figure>
+  </div>
+
+  <div class="mod">
+    <h3>自身问题③：酶缺乏</h3>
+    <p>酶含量极微，却撑起红细胞的有氧与无氧代谢；一旦缺乏，红细胞就会被破坏。</p>
+    <figure class="viz" data-visual-id="enzyme-pathways" data-visual-title="两种酶缺乏与对应疾病" data-visual-type="代谢途径对照卡" data-visual-relation="G6PD 缺乏（戊糖磷酸途径）→蚕豆病；丙酮酸激酶缺乏（无氧糖酵解）→溶血" data-visual-source="G6PD…戊糖磷酸途径中的一个酶…称为蚕豆病…丙酮酸激酶…无氧糖酵解途径中的一种非常重要的酶">
+      <div class="split2" data-grid="">
+        <div class="duo">
+          <b>G6PD（葡萄糖-6-磷酸脱氢酶）</b>
+          <span>属戊糖磷酸途径；缺乏→该途径障碍→红细胞直接溶解，即著名的<b style="color:var(--text)">蚕豆病</b>：吃蚕豆后眼黄、皮肤黄肿、小便黄。须避免蚕豆、磺胺类药物、樟脑丸。</span>
+        </div>
+        <div class="duo">
+          <b>丙酮酸激酶</b>
+          <span>无氧糖酵解途径的关键酶；缺乏→溶血。临床上检测丙酮酸激酶相对较少。</span>
+        </div>
+      </div>
+    </figure>
+  </div>
+
+  <div class="mod">
+    <h3>环境因素：免疫、血管、生物、理化</h3>
+    <p><b>免疫性</b>：体内产生对抗自身红细胞的抗体，红细胞无法生存——如狼疮、类风湿关节炎等风湿免疫病；另有<b>同种免疫</b>：血型不合输血后发生输血反应。详见 AIHA 章节。</p>
+    <p><b>血管性</b>——正常血管像通畅的下水道；血管“不平”时红细胞过不去：</p>
+    <figure class="viz" data-visual-id="vascular-mechanisms" data-visual-title="血管因素致溶血的四类机制" data-visual-type="机制示意卡" data-visual-relation="瓣膜挤碎、血管炎刺破、微血管病（DIC/TTP/溶血尿毒综合征）、行军时腓肠肌挤压" data-visual-source="心脏瓣膜病，装了人工瓣膜…血管炎…DIC…血栓性的血小板减少性紫癜…溶血尿毒综合症…行军…腓肠肌">
+      <div class="vgrid">
+        <div class="vcard"><b>瓣膜病变</b><span>心脏瓣膜病或人工瓣膜表面不光滑，红细胞流经被挤碎。</span></div>
+        <div class="vcard"><b>血管炎</b><span>血管壁凹凸不平，红细胞流经被刺破。</span></div>
+        <div class="vcard"><b>微血管病</b><span>DIC（弥散性血管内凝血）、TTP（血栓性血小板减少性紫癜）、溶血尿毒综合征——毛细血管分叉处的微血管不平，红细胞通过时被挤碎。</span></div>
+        <div class="vcard"><b>行军性血红蛋白尿</b><span>血管本身光滑；长行军时小腿腓肠肌反复挤压红细胞→血色尿。</span></div>
+      </div>
+    </figure>
+    <p><b>生物因素</b>：蛇毒直接溶解红细胞；疟原虫在红细胞内繁殖，胀破后再攻击下一个红细胞；黑热病机制类似。</p>
+    <p><b>理化因素</b>：大面积烧伤时血管闭塞、红细胞过不去被挤碎；化学毒物直接溶解红细胞。</p>
+  </div>
+</section>
+
+<!-- ============ Part 03 ============ -->
+<section id="clinical">
+  <div class="part"><span class="no">03</span><h2>临床表现与检查</h2></div>
+
+  <div class="mod">
+    <h3>血管内 vs 血管外：一张表看懂差别</h3>
+    <p>贫血症状与个人耐受力、个体差异关系很大；两型溶血的典型差别如下：</p>
+    <figure class="viz" data-visual-id="intra-vs-extravascular" data-visual-title="血管内与血管外溶血对照" data-visual-type="对照表" data-visual-relation="血管内：急、高热、酱油色尿、血压可降；血管外：慢性、黄疸、脾大、胆结石" data-visual-source="细胞膜和细胞内的血红蛋白被撕开非常激烈…出现酱油色的尿…血管外…属于慢性的贫血…可能有黄疸">
+      <div class="vstable" data-grid="">
+        <div class="vsh"></div><div class="vsh">血管内溶血 · 急</div><div class="vsh">血管外溶血 · 慢</div>
+        <div class="vsk">破坏方式</div><div>膜与血红蛋白在血管内被撕开</div><div>肝脾巨噬细胞逐个吞噬</div>
+        <div class="vsk">起病</div><div>急骤、激烈</div><div>慢性</div>
+        <div class="vsk">典型表现</div><div>寒战、高热、腰背与骨骼酸痛、胸闷（经心肺时供氧不足）</div><div>黄疸、脾大、胆结石、肝损害、小腿顽固性溃疡</div>
+        <div class="vsk">尿液</div><div><b>酱油色血红蛋白尿</b>（深黑红色或偏黑）</div><div>以黄疸为主，尿色可加深</div>
+        <div class="vsk">重症</div><div>血压骤降→循环衰竭、急性肾衰竭</div><div>幼年起病者骨骼发育畸形、地中海面容（脸扁平、眉距宽）</div>
+        <div class="vsk">黄疸</div><div>不明显</div><div>明显</div>
+      </div>
+    </figure>
+  </div>
+
+  <div class="mod">
+    <h3>实验室检查：四组证据</h3>
+    <div class="labgrid" data-grid="">
+      <div class="labcard">
+        <b>血管内溶血证据</b>
+        <ul>
+          <li><b>游离血红蛋白 ↑</b>——膜被撕开后释入血浆，血浆呈棕红色</li>
+          <li><b>结合珠蛋白 ↓</b>——与游离血红蛋白结合被消耗；例外：肝病使蛋白整体减少时也会低，须结合整体判断</li>
+          <li><b>血红蛋白尿</b>：血红蛋白太多，肾小球来不及重吸收→尿隐血阳性。<b>隐血阳性指血红蛋白，不是红细胞</b>，镜下红细胞不多</li>
+          <li>鉴别肌红蛋白尿：肌红蛋白分子小、全部入尿，血浆颜色正常；血红蛋白尿血浆棕红</li>
+          <li>含铁血黄素尿：肾小管上皮吸收后随细胞脱落可检出；临床少做，主要靠尿隐血</li>
+        </ul>
+      </div>
+      <div class="labcard">
+        <b>血管外溶血证据</b>
+        <ul>
+          <li><b>总胆红素 ↑，以间接胆红素为主</b>——红细胞破坏后在肝内代谢为胆红素</li>
+          <li>肝处理能力强：肝功能正常时升高有限，甚至可无黄疸</li>
+          <li>24 小时尿胆原、粪胆原 ↑；此检查也少做</li>
+        </ul>
+      </div>
+      <div class="labcard">
+        <b>共同证据（不分内外）</b>
+        <ul>
+          <li>乳酸脱氢酶（LDH）↑——破坏时释放</li>
+          <li>外周血大量破碎红细胞</li>
+          <li>外周血出现幼红细胞——骨髓紧急释放，正常不应出现</li>
+          <li>骨髓幼红细胞比例 ↑</li>
+          <li>红细胞寿命缩短（直接测定少做）</li>
+        </ul>
+      </div>
+      <div class="labcard">
+        <b>定位红细胞缺陷</b>
+        <ul>
+          <li>形态观察：球形、椭圆形、靶形、口形均有提示意义→见形态图谱</li>
+          <li>自凝现象：抗体使红细胞黏连成簇→提示自身免疫病</li>
+          <li>吞噬现象：镜下见巨噬细胞吞入红细胞</li>
+          <li>渗透脆性试验</li>
+        </ul>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ============ Part 04 ============ -->
+<section id="morph">
+  <div class="part"><span class="no">04</span><h2>红细胞形态图谱</h2></div>
+
+  <div class="mod">
+    <h3>看形态，猜病因</h3>
+    <p>血涂片上每一种异常形态都指向一类疾病——这是溶血病因定位的第一手线索。</p>
+    <figure class="viz" data-visual-id="rbc-morphology-atlas" data-visual-title="红细胞形态与提示疾病图谱" data-visual-type="形态示意图集" data-visual-relation="球形→膜缺陷；靶形→地贫；破碎→血管不光滑；镰形→HbS；点彩→铅中毒；自凝→自身免疫" data-visual-source="球形的红细胞，几乎看不到淡染区…靶形的红细胞中间有个靶点，地中海贫血比较常见…点彩红细胞…铅中毒…自凝成簇…提示自身免疫病">
+      <div class="morph-grid">
+        <div class="morph-cell">
+          <svg viewBox="0 0 120 120" role="img" aria-label="正常红细胞示意">
+            <circle cx="60" cy="60" r="34" class="c-fill cs"></circle>
+            <circle cx="60" cy="60" r="14" class="c-pale"></circle>
+          </svg>
+          <b>正常红细胞</b><span>双凹圆盘，中央淡染区（对照基准）</span>
+        </div>
+        <div class="morph-cell">
+          <svg viewBox="0 0 120 120" role="img" aria-label="网织红细胞示意">
+            <circle cx="60" cy="60" r="33" class="c-fill cs"></circle>
+            <path class="c-net" d="M43 54 Q52 40 67 46 M40 66 Q57 58 77 62 M49 77 Q64 69 75 75 M52 46 Q50 62 55 76"></path>
+          </svg>
+          <b>网织红细胞</b><span>煌焦油蓝染色见残存网状结构；骨髓红系增生活跃</span>
+        </div>
+        <div class="morph-cell">
+          <svg viewBox="0 0 120 120" role="img" aria-label="球形红细胞示意">
+            <circle cx="60" cy="60" r="29" class="c-fill cs"></circle>
+          </svg>
+          <b>球形红细胞</b><span>中央淡染区消失；遗传性球形红细胞增多症</span>
+        </div>
+        <div class="morph-cell">
+          <svg viewBox="0 0 120 120" role="img" aria-label="椭圆形红细胞示意">
+            <ellipse cx="60" cy="60" rx="41" ry="22" class="c-fill cs"></ellipse>
+            <ellipse cx="60" cy="60" rx="14" ry="7" class="c-pale"></ellipse>
+          </svg>
+          <b>椭圆形红细胞</b><span>个个呈椭圆；椭圆形红细胞增多症</span>
+        </div>
+        <div class="morph-cell">
+          <svg viewBox="0 0 120 120" role="img" aria-label="靶形红细胞示意">
+            <circle cx="60" cy="60" r="34" class="c-fill cs"></circle>
+            <circle cx="60" cy="60" r="20" class="c-pale"></circle>
+            <circle cx="60" cy="60" r="9" class="c-deep"></circle>
+          </svg>
+          <b>靶形红细胞</b><span>中央有靶点；地中海贫血常见</span>
+        </div>
+        <div class="morph-cell">
+          <svg viewBox="0 0 120 120" role="img" aria-label="口形红细胞示意">
+            <circle cx="60" cy="60" r="34" class="c-fill cs"></circle>
+            <rect x="54" y="33" width="12" height="54" rx="6" class="c-pale"></rect>
+          </svg>
+          <b>口形红细胞</b><span>中央见裂口</span>
+        </div>
+        <div class="morph-cell">
+          <svg viewBox="0 0 120 120" role="img" aria-label="棘形红细胞示意">
+            <defs><path id="spk1" d="M60 20 L66 34 L54 34 Z"></path></defs>
+            <use href="#spk1" class="c-sp"></use><use href="#spk1" transform="rotate(45 60 60)" class="c-sp"></use><use href="#spk1" transform="rotate(90 60 60)" class="c-sp"></use><use href="#spk1" transform="rotate(135 60 60)" class="c-sp"></use><use href="#spk1" transform="rotate(180 60 60)" class="c-sp"></use><use href="#spk1" transform="rotate(225 60 60)" class="c-sp"></use><use href="#spk1" transform="rotate(270 60 60)" class="c-sp"></use><use href="#spk1" transform="rotate(315 60 60)" class="c-sp"></use>
+            <circle cx="60" cy="60" r="26" class="c-fill cs"></circle>
+          </svg>
+          <b>棘形红细胞</b><span>表面小短刺</span>
+        </div>
+        <div class="morph-cell">
+          <svg viewBox="0 0 120 120" role="img" aria-label="破碎红细胞示意">
+            <path class="c-fill cs" d="M28 70 Q25 50 40 41 Q51 35 55 46 L47 53 Q57 51 61 60 Q57 75 44 78 Q31 80 28 70 Z"></path>
+            <path class="c-fill cs" d="M70 37 Q83 34 90 44 Q94 54 83 56 Q72 58 66 49 Q64 40 70 37 Z"></path>
+          </svg>
+          <b>破碎红细胞</b><span>碎片状；血管不光滑——瓣膜病变、DIC 等</span>
+        </div>
+        <div class="morph-cell">
+          <svg viewBox="0 0 120 120" role="img" aria-label="镰形红细胞示意">
+            <path class="c-fill cs" d="M40 88 Q26 64 40 42 Q50 26 70 24 Q86 24 92 34 Q76 40 66 54 Q58 66 56 80 Q54 92 40 88 Z"></path>
+          </svg>
+          <b>镰形红细胞</b><span>血红蛋白 S；镰状细胞病（非洲多见）</span>
+        </div>
+        <div class="morph-cell">
+          <svg viewBox="0 0 120 120" role="img" aria-label="点彩红细胞示意">
+            <circle cx="60" cy="60" r="34" class="c-fill cs"></circle>
+            <g class="c-deep">
+              <circle cx="48" cy="46" r="2.6"></circle><circle cx="67" cy="42" r="2.6"></circle><circle cx="78" cy="57" r="2.6"></circle><circle cx="44" cy="65" r="2.6"></circle><circle cx="60" cy="73" r="2.6"></circle><circle cx="73" cy="74" r="2.6"></circle><circle cx="52" cy="59" r="2.6"></circle><circle cx="70" cy="62" r="2.6"></circle><circle cx="42" cy="52" r="2.6"></circle>
+            </g>
+          </svg>
+          <b>点彩红细胞</b><span>弥漫小点；重金属（铅）中毒</span>
+        </div>
+        <div class="morph-cell">
+          <svg viewBox="0 0 120 120" role="img" aria-label="自凝成簇红细胞示意">
+            <circle cx="46" cy="50" r="17" class="c-fill cs"></circle>
+            <circle cx="74" cy="46" r="17" class="c-fill cs"></circle>
+            <circle cx="57" cy="71" r="17" class="c-fill cs"></circle>
+            <circle cx="82" cy="70" r="15" class="c-fill cs"></circle>
+          </svg>
+          <b>自凝红细胞</b><span>抗体使红细胞黏连成簇；自身免疫病</span>
+        </div>
+        <div class="morph-cell">
+          <svg viewBox="0 0 120 120" role="img" aria-label="海因小体示意">
+            <circle cx="60" cy="60" r="34" class="c-fill cs"></circle>
+            <circle cx="73" cy="48" r="9" class="c-deep"></circle>
+            <circle cx="46" cy="71" r="5" class="c-deep"></circle>
+          </svg>
+          <b>海因小体</b><span>红细胞内偏心的残存包涵物</span>
+        </div>
+      </div>
+    </figure>
+  </div>
+</section>
+
+<!-- ============ Part 05 ============ -->
+<section id="dxtx">
+  <div class="part"><span class="no">05</span><h2>诊断与治疗</h2></div>
+
+  <div class="mod">
+    <h3>两步诊断流程</h3>
+    <figure class="viz" data-visual-id="diagnosis-flow" data-visual-title="溶血性贫血两步诊断流程" data-visual-type="诊断流程图" data-visual-relation="先以贫血+间接胆红素↑+网织红细胞↑确认溶血，再经病史、血涂片、Coombs 逐级找病因" data-visual-source="第一步判断有没有溶血。第二步判断溶血的原因是什么…Cooms 试验阳性…考虑地中海贫血…蚕豆…PNH 相关的检查">
+      <div class="dxstep">
+        <div class="dxhead">第一步 · 判断有没有溶血</div>
+        <div class="triad"><span>贫血</span><b class="arr">＋</b><span>间接胆红素 ↑</span><b class="arr">＋</b><span>网织红细胞 ↑</span></div>
+        <ul>
+          <li>胆红素↑＝<b>破坏增多</b>；网织↑＝<b>代偿生成增多</b>——两个证据同时存在，指向溶血</li>
+          <li>骨髓红系增生良好，却找不到失血来源（无消化道出血、呕血便血）→排除丢失；也不是生成减少</li>
+          <li>贫血起病很快：红细胞寿命约 120 天，造血停滞不会让症状这样快出现</li>
+          <li>可有血红蛋白尿等血管内溶血证据</li>
+        </ul>
+      </div>
+      <div class="downarr">↓</div>
+      <div class="dxstep">
+        <div class="dxhead">第二步 · 判断溶血原因</div>
+        <ul>
+          <li><b>问病史</b>：感染（疟疾、黑热病）、感冒、蛇咬伤、大面积烧伤、化学毒物接触</li>
+          <li><b>血涂片看形态</b>：球形、椭圆形、靶形等→按形态对号入座（见形态图谱）</li>
+          <li><b>Coombs 试验阳性</b>→自身免疫性溶血性贫血（AIHA）</li>
+          <li><b>阴性且形态正常</b>，逐级排查：
+            <ul>
+              <li>来自地中海周边／广东广西，有特殊面容、幼年起病→地贫：查血红蛋白电泳、热变性试验</li>
+              <li>吃过蚕豆→G6PD 缺乏</li>
+              <li>怀疑 PNH→查膜上特征性物质（PNH 专项检查）</li>
+              <li>均阴性→考虑酶缺陷（如丙酮酸激酶缺乏）</li>
+            </ul>
+          </li>
+        </ul>
+      </div>
+    </figure>
+  </div>
+
+  <div class="mod">
+    <h3>治疗总则：去因、对症、按病种选择</h3>
+    <p><b>去除病因</b>——能去因的先去因：</p>
+    <ul>
+      <li>疟疾 → 抗疟治疗</li>
+      <li>冷抗体型 → 注意保暖</li>
+      <li>G6PD 缺乏 → 忌蚕豆、磺胺类药物、樟脑丸；有家族史者同样避开诱因</li>
+    </ul>
+    <p><b>支持与对症</b>：</p>
+    <ul>
+      <li>急性溶血：胶体减少→血压下降，可继发急性肾衰竭，需对症支持</li>
+      <li>雄激素：促进造血，提高生成速度</li>
+      <li>补充造血原料：铁剂、叶酸</li>
+      <li>输血：血色素过低时输；溶血剧烈时输入的红细胞会很快被破坏、加重循环负担，须谨慎</li>
+    </ul>
+    <p><b>按病种选择</b>：</p>
+    <ul>
+      <li>AIHA → 糖皮质激素首选，必要时免疫抑制剂（详见 AIHA）</li>
+      <li>遗传性球形红细胞增多症 → 首选脾切除</li>
+      <li>TTP → 血浆置换，换出血浆、清除抗体</li>
+      <li>重型地中海贫血 → 造血干细胞移植（根治）</li>
+    </ul>
+    <div class="warnbox"><b>切脾的代价：</b>单核巨噬系统是免疫系统的重要组成，切脾后感染风险增加，可能发生爆发性感染。</div>
+  </div>
+</section>
+
+<!-- ============ Part 06 ============ -->
+<section id="aiha">
+  <div class="part"><span class="no">06</span><h2>AIHA：自身免疫性溶血性贫血</h2></div>
+
+  <div class="mod">
+    <h3>概念：三层递进才叫 AIHA</h3>
+    <p>全称 Autoimmune Hemolytic Anemia。机制上属<b>环境因素（免疫因素）</b>：红细胞本身没问题，是体内多了对抗它的抗体——概念层次要分清。</p>
+    <p>本质是<b>B 淋巴细胞功能异常</b>：正常时 B 细胞产生抗体攻击细菌病毒；功能异常时，抗体转而针对自身红细胞。</p>
+    <figure class="viz" data-visual-id="aiha-concept-ladder" data-visual-title="AIHA 三层递进概念" data-visual-type="递进阶梯图" data-visual-relation="有抗自身红细胞的抗体→造成溶血（AIH）→达到贫血程度，才构成 AIHA" data-visual-source="有了抗体又有免疫性溶血才叫AIH…溶血如果加上贫血才是AIHA。所以AIHA是三层递进">
+      <div class="ladder">
+        <div class="lad" style="--lvl:0"><b>① 抗自身红细胞的抗体</b><span>B 细胞功能异常所产生</span></div>
+        <div class="lad" style="--lvl:1"><b>② 造成溶血</b><span>此时称自身免疫性溶血（AIH）</span></div>
+        <div class="lad" style="--lvl:2"><b>③ 再加上贫血</b><span>构成完整的 AIHA</span></div>
+      </div>
+    </figure>
+  </div>
+
+  <div class="mod">
+    <h3>Evans 综合征与继发病因</h3>
+    <p><b>Evans 综合征</b>：红细胞抗体＋血小板抗体（甚至白细胞抗体）→溶血性贫血伴血小板减少；占自身免疫性溶血的<b>10%–20%</b>，女性成人、温抗体型更多见，可有浅表或深部出血。</p>
+    <p><b>继发性原因必须追查</b>：</p>
+    <ul>
+      <li><b>自身免疫病</b>：系统性红斑狼疮、类风湿关节炎、甲状腺炎、重症肌无力</li>
+      <li><b>肿瘤</b>：淋巴瘤、白血病、浆细胞病、多发性骨髓瘤</li>
+      <li><b>感染</b>：传染性单核细胞增多症（EB 病毒）、病毒性肝炎、疱疹病毒、支原体肺炎、结核、亚急性细菌性心内膜炎</li>
+    </ul>
+    <p>感染为何引起溶血：病原体抗原与红细胞抗原<b>表位相似</b>，本该打病原体的抗体交叉攻击了红细胞。</p>
+  </div>
+
+  <div class="mod">
+    <h3>分型：温抗体与冷抗体，以温度划界</h3>
+    <figure class="viz" data-visual-id="immune-antibody-temp" data-visual-title="温冷抗体的温度分界" data-visual-type="温度标尺" data-visual-relation="冷抗体 IgM 在 30°C 以下、约 4°C 反应最强；温抗体 IgG 约 37°C 正常体温最强" data-visual-source="温抗体型的发生时间在正常体温36°C左右容易发病，冷抗体型温度分低30°C以下或者4°C的时候容易发病">
+      <div class="tempband">
+        <div class="tseg coldseg" style="width:75%"><span>冷抗体型 · IgM</span></div>
+        <div class="tseg warmseg"><span>温抗体型<br>IgG</span></div>
+        <i class="tick" style="left:10%"><b>4°C</b></i>
+        <i class="tick" style="left:75%"><b>30°C</b></i>
+        <i class="tick" style="left:92.5%"><b>37°C</b></i>
+      </div>
+      <div class="tnotes" data-grid="">
+        <div>冷抗体型：30°C 以下、约 4°C 反应最强 → 冷凝集素综合征</div>
+        <div>温抗体型：约 36–37°C（正常体温）最强 → 以血管外溶血为主，女性成人更多见</div>
+      </div>
+      <p class="mixnote">混合型：兼有温、冷两种抗体，病情更为复杂。</p>
+    </figure>
+  </div>
+
+  <div class="mod">
+    <h3>表现、检查与 Coombs 试验</h3>
+    <p><b>临床表现</b>：贫血表现＋血管外溶血表现（黄疸、尿色深、肝脾肿大）；可有血栓性静脉炎、腹痛等。</p>
+    <ul>
+      <li><b>血常规</b>：贫血；血小板减少提示 Evans 综合征；白细胞可多可少；网织红细胞 ↑</li>
+      <li><b>骨髓</b>：红系增生</li>
+      <li><b>生化</b>：胆红素 ↑；伴血管内溶血成分时游离血红蛋白 ↑</li>
+      <li><b>抗核抗体</b>：阳性比例偏高，提示自身免疫病背景</li>
+      <li><b>Coombs（抗人球蛋白）试验</b>：直接法测红细胞上结合的抗体；间接法测血清中游离抗体</li>
+    </ul>
+  </div>
+
+  <div class="mod">
+    <h3>诊断限定与治疗要点</h3>
+    <p>诊断＝血管外溶血依据＋Coombs 依据。两条重要限定：</p>
+    <div class="warnbox"><b>Coombs 阴性 ≠ 排除 AIHA</b>：红细胞表面抗体少时测不出来；排除其他溶血后，激素或免疫抑制剂治疗有效，可诊断为 Coombs 阴性 AIHA。</div>
+    <div class="warnbox"><b>Coombs 阳性确诊后</b>：还要排除共存的溶血疾病，并追查继发病因、针对病因治疗。</div>
+    <ul>
+      <li><b>病因治疗</b>：继发感染→抗感染；脓肿→处理脓肿</li>
+      <li><b>免疫抑制</b>：<b>糖皮质激素为首选方案</b>；必要时环孢素等细胞毒类药物</li>
+      <li><b>输血</b>：用<b>洗涤红细胞</b>——生理盐水洗去红细胞表面抗体，输入后被攻击的概率更小</li>
+      <li><b>严重者</b>：脾切除（同样警惕爆发性感染）</li>
+    </ul>
+  </div>
+</section>
+
+<!-- ============ Part 07 ============ -->
+<section id="pnh">
+  <div class="part"><span class="no">07</span><h2>PNH：阵发性睡眠性血红蛋白尿</h2></div>
+
+  <div class="mod">
+    <h3>是什么病、有多常见</h3>
+    <p>PNH 是<b>克隆性造血干细胞疾病</b>：PIGA 基因发生体细胞突变——<b>后天获得，并非父母遗传</b>。临床并不罕见。</p>
+    <p>好发年龄约 <b>35–40 岁</b>；发病率约<b>每百万人 3–5 例</b>。溶血之后，部分病人会出现造血衰竭。</p>
+  </div>
+
+  <div class="mod">
+    <h3>发病机制：一条链走到补体</h3>
+    <figure class="viz" data-visual-id="pnh-mechanism" data-visual-title="PNH 发病机制链条" data-visual-type="机制流程图" data-visual-relation="PIGA（X染色体）后天突变→GPI锚连蛋白异常→CD55/CD59缺失→对补体敏感→血管内溶解＋血管外吞噬" data-visual-source="prga的基因出问题…体细胞突变…GPI蛋白出问题，比如CD55和CD59…补体会攻击自身的红细胞…也会发生血管外的一个溶血">
+      <div class="hflow">
+        <span class="hstep">PIGA 基因突变<small>X 染色体 · 后天体细胞突变</small></span><b class="arr">→</b>
+        <span class="hstep">GPI 锚连蛋白异常</span><b class="arr">→</b>
+        <span class="hstep">CD55 / CD59 缺失<small>两者本用于降低对补体的敏感性</small></span><b class="arr">→</b>
+        <span class="hstep">红细胞对补体敏感</span>
+      </div>
+      <div class="split2" data-grid="">
+        <div class="duo"><b>血管内溶血</b><span>补体直接攻击红细胞→破裂，血红蛋白释入血浆。</span></div>
+        <div class="duo"><b>血管外溶血</b><span>补体 C3 大量附着在红细胞上→被肝脾巨噬细胞识别吞噬。</span></div>
+      </div>
+      <p>所以 PNH <b>兼有血管内与血管外两种溶血</b>。</p>
+    </figure>
+  </div>
+
+  <div class="mod">
+    <h3>为什么叫“睡眠性”：晨起尿最深</h3>
+    <figure class="viz" data-visual-id="pnh-acid-complement-flow" data-visual-title="PNH 睡眠后血红蛋白尿机制" data-visual-type="流程条" data-visual-relation="睡眠呼吸变缓→CO₂潴留→血液偏酸→补体激活→溶血加重→晨起酱油色尿最深" data-visual-source="睡眠…呼吸会比较的迟缓…血液中的二氧化碳会比较多，会偏酸性，偏酸性会促进这个补体的功能…加强这个血红蛋白尿的产生机制">
+      <div class="hflow">
+        <span class="hstep">睡眠／劳累／感冒</span><b class="arr">→</b>
+        <span class="hstep">呼吸变缓、CO₂ 潴留</span><b class="arr">→</b>
+        <span class="hstep">血液 pH 偏酸</span><b class="arr">→</b>
+        <span class="hstep">补体活性增强</span><b class="arr">→</b>
+        <span class="hstep">溶血加重</span>
+      </div>
+    </figure>
+    <p>尿色随之昼夜波动：<b>晨起最深，之后变浅</b>。一觉醒来或特别劳累、感冒后，血红蛋白尿明显。</p>
+  </div>
+
+  <div class="mod">
+    <h3>临床表现：溶血之外，还有血栓与平滑肌症状</h3>
+    <ul>
+      <li><b>溶血性贫血＋血红蛋白尿</b>（酱油色，晨重暮轻）</li>
+      <li><b>血栓形成</b>：肝静脉等腹部内脏静脉血栓，是特征性表现</li>
+      <li><b>平滑肌张力障碍</b>：食管→吞咽困难；腹腔→腹痛；部分男性勃起障碍</li>
+      <li><b>肾功能损伤、肾动脉高压</b></li>
+    </ul>
+  </div>
+
+  <div class="mod">
+    <h3>临床分型：按 PNH 克隆大小</h3>
+    <figure class="viz" data-visual-id="pnh-clone-spectrum" data-visual-title="PNH 克隆大小分型" data-visual-type="克隆比例示意" data-visual-relation="亚临床克隆<10%无溶血；合并骨髓衰竭为小/中克隆；典型PNH克隆>50%，溶血+血栓" data-visual-source="分成典型的PNH大克隆，超过50%…小克隆或中克隆…会伴发再生障碍性贫血…小克隆比例小于10%，没有典型临床表现">
+      <div class="clonetype">
+        <div class="ct-top"><b>亚临床型</b><span class="ct-badge">克隆 &lt;10%</span></div>
+        <div class="ct-track"><div class="ct-fill" style="width:10%"></div></div>
+        <div class="ct-desc">无溶血表现，仅检测发现 PNH 阳性细胞——突变细胞数量少。</div>
+      </div>
+      <div class="clonetype">
+        <div class="ct-top"><b>合并骨髓衰竭性疾病</b><span class="ct-badge">小／中克隆</span></div>
+        <div class="ct-track"><div class="ct-fill" style="width:30%"></div></div>
+        <div class="ct-desc">伴发再生障碍性贫血或 MDS；溶血时骨髓增生不良或乱造血。</div>
+      </div>
+      <div class="clonetype">
+        <div class="ct-top"><b>典型 PNH</b><span class="ct-badge">大克隆 &gt;50%</span></div>
+        <div class="ct-track"><div class="ct-fill" style="width:88%"></div></div>
+        <div class="ct-desc">异常红细胞多，出现溶血与血栓。</div>
+      </div>
+    </figure>
+  </div>
+
+  <div class="mod">
+    <h3>实验室检查：常规＋特异性试验</h3>
+    <ul>
+      <li><b>血常规</b>：正细胞正色素或小细胞低色素；网织红细胞 ↑；外周血可见幼稚红细胞、红细胞碎片</li>
+      <li><b>骨髓</b>：增生活跃、红系为主；若局部增生低下，可能是穿刺位置问题，可换部位再穿；合并再障／MDS 时骨髓荒芜或造血紊乱</li>
+      <li><b>溶血证据</b>：PNH 以血管内溶血为主，故游离血红蛋白 ↑、血红蛋白尿（尿隐血阳性）、含铁血黄素尿阳性、结合珠蛋白 ↓ 等证据齐全（机制见总论）</li>
+    </ul>
+    <figure class="viz" data-visual-id="ham-vs-sucrose" data-visual-title="Ham 与蔗糖溶血试验特性对照" data-visual-type="试验特性对照" data-visual-relation="Ham 特异性高、敏感性差；蔗糖敏感性强、特异性差——互为补充" data-visual-source="ham实验…阳性特异性很高…但是敏感性比较差…蔗糖溶血实验…敏感性很强…假阳性的概率比较高">
+      <div class="split2" data-grid="">
+        <div class="duo"><b>Ham 试验（酸化血清溶血试验）</b><span><b style="color:var(--text)">特异性很高</b>：阳性基本可确诊，对诊断很重要；但敏感性较差，部分病例测不出来。</span></div>
+        <div class="duo"><b>蔗糖溶血试验</b><span><b style="color:var(--text)">敏感性很强</b>：阴性基本可排除；特异性较差，假阳性概率较高。</span></div>
+      </div>
+      <p><b>确诊手段</b>：流式细胞术查 CD55／CD59，及 PIGA 基因检测。诊断线索来自临床表现＋上述检查特点的综合判断。</p>
+    </figure>
+  </div>
+
+  <div class="mod">
+    <h3>治疗</h3>
+    <ul>
+      <li><b>靶向补体</b>：补体 C5 抑制剂（C5i）、C3 抑制剂（C3i）——新一代药物，尚在发展中</li>
+      <li><b>对症治疗</b>：抗血栓等</li>
+    </ul>
+  </div>
+</section>
+
+<!-- ============ Part 08 ============ -->
+<section id="quiz">
+  <div class="part"><span class="no">08</span><h2>自测题</h2></div>
+
+  <figure class="viz" data-visual-id="quiz-hemolysis" data-visual-title="溶血重点知识自测" data-visual-type="交互测验" data-visual-relation="五道选择题覆盖蚕豆病酶缺陷、AIHA 诊断试验、PNH 晨尿机制、切脾治疗与血管内溶血特征" data-visual-source="重点知识点引用做成这种题目的方式，做成选择题，用户可以直接去作答">
+    <div class="quiztop"><span id="scorebar">共 5 题 · 点击选项即时判分</span><button id="redo" type="button">重做</button></div>
+
+    <div class="quiz-item" data-answer="1">
+      <p class="q">1 · 患者吃蚕豆后出现眼黄、皮肤发黄、酱油色尿，最可能缺乏的酶是？</p>
+      <div class="opts">
+        <button type="button" class="opt">丙酮酸激酶</button>
+        <button type="button" class="opt">G6PD（葡萄糖-6-磷酸脱氢酶）</button>
+        <button type="button" class="opt">过氧化物酶</button>
+        <button type="button" class="opt">碳酸酐酶</button>
+      </div>
+      <p class="expl" hidden=""><b>答案：G6PD。</b>G6PD 是戊糖磷酸途径的关键酶，缺乏即“蚕豆病”；磺胺类药物、樟脑丸同样会诱发，须一并避免。</p>
+    </div>
+
+    <div class="quiz-item" data-answer="1">
+      <p class="q">2 · 诊断自身免疫性溶血性贫血（AIHA）最常用的依据性试验是？</p>
+      <div class="opts">
+        <button type="button" class="opt">Ham 试验（酸化血清溶血试验）</button>
+        <button type="button" class="opt">Coombs 试验（抗人球蛋白试验）</button>
+        <button type="button" class="opt">蔗糖溶血试验</button>
+        <button type="button" class="opt">血红蛋白电泳</button>
+      </div>
+      <p class="expl" hidden=""><b>答案：Coombs 试验。</b>直接法测红细胞表面结合的抗体，间接法测血清游离抗体，是 AIHA 的诊断依据；Ham、蔗糖溶血试验用于 PNH，电泳用于地贫。</p>
+    </div>
+
+    <div class="quiz-item" data-answer="1">
+      <p class="q">3 · PNH 病人晨起酱油色尿最深的机制是？</p>
+      <div class="opts">
+        <button type="button" class="opt">睡眠时血流减慢，红细胞沉积</button>
+        <button type="button" class="opt">睡眠呼吸变缓、CO₂ 潴留使血液偏酸，激活补体</button>
+        <button type="button" class="opt">夜间自身抗体产量增多</button>
+        <button type="button" class="opt">夜间饮水少，尿液浓缩</button>
+      </div>
+      <p class="expl" hidden=""><b>答案：睡眠时血液偏酸、补体激活。</b>PNH 红细胞缺乏 CD55/CD59、对补体敏感，酸性环境激活补体，故晨起溶血最重、尿色最深。</p>
+    </div>
+
+    <div class="quiz-item" data-answer="2">
+      <p class="q">4 · 遗传性球形红细胞增多症的首选治疗是？</p>
+      <div class="opts">
+        <button type="button" class="opt">长期规律输血</button>
+        <button type="button" class="opt">糖皮质激素</button>
+        <button type="button" class="opt">脾切除</button>
+        <button type="button" class="opt">铁剂＋叶酸</button>
+      </div>
+      <p class="expl" hidden=""><b>答案：脾切除。</b>球形红细胞本身功能尚可，是脾脏持续扣留破坏它，切脾即去根源；注意切脾后感染风险增加，可能发生爆发性感染。</p>
+    </div>
+
+    <div class="quiz-item" data-answer="2">
+      <p class="q">5 · 血管内溶血区别于血管外溶血的特征性表现是？</p>
+      <div class="opts">
+        <button type="button" class="opt">黄疸</button>
+        <button type="button" class="opt">脾大</button>
+        <button type="button" class="opt">酱油色血红蛋白尿</button>
+        <button type="button" class="opt">胆结石</button>
+      </div>
+      <p class="expl" hidden=""><b>答案：酱油色血红蛋白尿。</b>血管内溶血时血红蛋白在血管内被撕出、经肾排出，形成酱油色尿；黄疸、脾大、胆结石更提示血管外溶血。</p>
+    </div>
+  </figure>
+</section>
+
+</main>
+
+<script>
+(function(){
+  var items=document.querySelectorAll('.quiz-item');
+  var bar=document.getElementById('scorebar');
+  function upd(){
+    if(!bar)return;
+    var d=0,c=0;
+    items.forEach(function(it){
+      if(it.classList.contains('done')){d++;if(String(it.dataset.picked)===String(it.dataset.answer))c++;}
+    });
+    if(d===0){bar.textContent='共 5 题 · 点击选项即时判分';}
+    else if(d<5){bar.textContent='已作答 '+d+'/5 · 答对 '+c+' 题';}
+    else{bar.textContent='完成：答对 '+c+'/5'+(c===5?'，全部正确！':' · 错题看解析，可点重做');}
+  }
+  items.forEach(function(it){
+    var ans=+it.dataset.answer;
+    var opts=it.querySelectorAll('.opt');
+    opts.forEach(function(btn,i){
+      btn.addEventListener('click',function(){
+        if(it.classList.contains('done'))return;
+        it.classList.add('done');
+        it.dataset.picked=i;
+        if(i===ans){btn.classList.add('correct');}
+        else{btn.classList.add('wrong');opts[ans].classList.add('correct');}
+        var ex=it.querySelector('.expl');if(ex)ex.hidden=false;
+        upd();
+      });
+    });
+  });
+  var rd=document.getElementById('redo');
+  if(rd)rd.addEventListener('click',function(){
+    items.forEach(function(it){
+      it.classList.remove('done');
+      it.dataset.picked='';
+      it.querySelectorAll('.opt').forEach(function(b){b.classList.remove('correct','wrong');});
+      var ex=it.querySelector('.expl');if(ex)ex.hidden=true;
+    });
+    upd();
+  });
+  if('IntersectionObserver' in window){
+    var secs=Array.prototype.slice.call(document.querySelectorAll('main section[id]'));
+    var links=Array.prototype.slice.call(document.querySelectorAll('nav a'));
+    var io=new IntersectionObserver(function(es){
+      es.forEach(function(e){
+        if(e.isIntersecting){
+          links.forEach(function(l){l.classList.toggle('act',l.getAttribute('href')==='#'+e.target.id);});
+        }
+      });
+    },{rootMargin:'-35% 0px -55% 0px'});
+    secs.forEach(function(s){io.observe(s);});
+  }
+})();
+</script>
+
+<template id="share-cover"><svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512"><rect width="512" height="512" fill="#f7f2f3"></rect><circle cx="256" cy="196" r="112" fill="#e2566c"></circle><circle cx="256" cy="196" r="46" fill="#fbe9ec"></circle><circle cx="148" cy="366" r="74" fill="#c22740"></circle><circle cx="370" cy="360" r="84" fill="#e2566c"></circle><circle cx="370" cy="360" r="48" fill="#fbe9ec"></circle><circle cx="370" cy="360" r="19" fill="#c22740"></circle></svg></template>
+
+
+</body></html>

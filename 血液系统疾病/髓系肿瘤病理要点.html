@@ -1,0 +1,947 @@
+<!DOCTYPE html><html lang="zh-CN" data-recap-state="ok"><head><script>(function (measureRoot) {
+  var RESIZE = 'voice-recorder:resize';
+  var MEASURE = 'voice-recorder:measure';
+  var SCROLL = 'voice-recorder:scroll';
+  var STATE_ATTRIBUTE = 'data-recap-state';
+  var DEFAULT_STATE = 'ok';
+  var MEASURE_FALLBACK_DELAY = 120;
+  var pending = false;
+  var pendingTimer = null;
+  var lastHeight = 0;
+  var lastBackgroundColor;
+  var lastViewportHeight = window.innerHeight;
+  var expanding = 0;
+  var raf = window.requestAnimationFrame
+    || window.webkitRequestAnimationFrame
+    || function (callback) { return setTimeout(callback, 16); };
+
+  function readState() {
+    try {
+      return document.documentElement.getAttribute(STATE_ATTRIBUTE) || DEFAULT_STATE;
+    } catch (error) {
+      return DEFAULT_STATE;
+    }
+  }
+
+  function isBlankColor(color) {
+    return !color || color === 'transparent' || /^rgba\([^)]*,\s*0\s*\)$/.test(color);
+  }
+
+  function readBackgroundColor() {
+    try {
+      var elements = [document.body, document.documentElement];
+      for (var i = 0; i < elements.length; i += 1) {
+        if (!elements[i]) continue;
+        var color = getComputedStyle(elements[i]).backgroundColor;
+        if (isBlankColor(color)) continue;
+        // 半透明色无法直接作为外层底色，交给现有主题默认色兜底。
+        if (/^rgba\(/.test(color) && !/,\s*1\s*\)$/.test(color)) return '';
+        return color;
+      }
+    } catch (error) {
+      // 取色失败不影响高度同步。
+    }
+    return '';
+  }
+
+  function measure() {
+    pending = false;
+    if (pendingTimer) {
+      clearTimeout(pendingTimer);
+      pendingTimer = null;
+    }
+    var body = document.body;
+    if (!body) return;
+    var style = getComputedStyle(body);
+    var height = Math.ceil(Math.max(body.scrollHeight, body.offsetHeight)
+      + (parseFloat(style.marginTop) || 0) + (parseFloat(style.marginBottom) || 0));
+    // 纪要只量 body。html 的百分比高度会跟随 iframe，叠加内边距后会反复撑高。
+    if (measureRoot) {
+      // 图文网页还要包含折叠到 body 外的首尾边距和小数像素。
+      var root = document.documentElement;
+      var rootHeight = root.getBoundingClientRect ? root.getBoundingClientRect().height : root.offsetHeight;
+      height = Math.max(height, Math.ceil(rootHeight || 0));
+      // 例如 100vh 封面后还有正文，iframe 每次扩高都会让封面再变高。
+      var resizedByParent = window.innerHeight !== lastViewportHeight && window.innerHeight === lastHeight;
+      lastViewportHeight = window.innerHeight;
+      expanding = resizedByParent && height > lastHeight ? expanding + 1 : 0;
+    }
+    var backgroundColor = readBackgroundColor();
+    if (height <= 0 || (height === lastHeight && backgroundColor === lastBackgroundColor)) return;
+    lastHeight = height;
+    lastBackgroundColor = backgroundColor;
+    var layout = {
+      type: RESIZE,
+      height: height,
+      backgroundColor: backgroundColor,
+      state: readState(),
+    };
+    if (expanding >= 2) layout.useViewportHeight = true;
+    window.parent.postMessage(layout, '*');
+  }
+
+  function reportHeight() {
+    if (pending) return;
+    pending = true;
+    // rAF 在后台标签或被节流时可能长期不触发，用定时器兜底解锁，避免闩锁永久卡住。
+    pendingTimer = setTimeout(measure, MEASURE_FALLBACK_DELAY);
+    raf(measure);
+  }
+
+  window.addEventListener('message', function (event) {
+    if (event.source !== window.parent || !event.data || event.data.type !== MEASURE) return;
+    lastHeight = 0;
+    reportHeight();
+  });
+
+  function scrollToAnchor(hash) {
+    if (window.parent === window || !hash || hash.charAt(0) !== '#') return;
+    // 保留原生导航，直接读取浏览器选中的目标；ID 编码、旧式 name 和 :target 语义均由浏览器处理。
+    var target = document.querySelector(':target');
+    if (!target) {
+      var name = hash.slice(1);
+      try { name = decodeURIComponent(name); } catch (error) { /* 保留非标准编码的 ID。 */ }
+      if (name && name.toLowerCase() !== 'top') return;
+    }
+    if (target && !target.getClientRects().length) return;
+    // :target 或正文 hashchange 处理可能展开内容，先同步高度，避免父页按旧高度截断坐标。
+    measure();
+    // 使用正文文档坐标：原生导航可能先滚动旧尺寸的 iframe，全文扩高后内部滚动会归零。
+    var top = target ? target.getBoundingClientRect().top + (window.pageYOffset || 0) : 0;
+    if (target) top -= parseFloat(getComputedStyle(target).scrollMarginTop) || 0;
+    if (!isFinite(top)) return;
+    window.parent.postMessage({ type: SCROLL, top: Math.max(0, top) }, '*');
+  }
+
+  if (document.addEventListener) {
+    document.addEventListener('click', function (event) {
+      if (event.defaultPrevented || event.button !== 0
+        || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+      var link = event.target;
+      while (link && (!link.tagName || link.tagName.toLowerCase() !== 'a')) link = link.parentNode;
+      if (!link || window.parent === window) return;
+      var previousURL = window.location.href;
+      // 捕获阶段只观察。等正文的 document/window 委托及默认动作完成后再检查是否被取消。
+      setTimeout(function () {
+        if (event.defaultPrevented || window.location.href !== previousURL || link.hasAttribute('download')) return;
+        var base = document.querySelector('base[target]');
+        var target = link.getAttribute('target') || (base && base.getAttribute('target'));
+        if (target && target.toLowerCase() !== '_self') return;
+        var href = link.href;
+        if (typeof href !== 'string' || href !== previousURL) return;
+        var separator = href.indexOf('#');
+        // 只补同一 URL 的重复点击；新的 fragment 由原生导航和 hashchange 处理。
+        if (separator >= 0) scrollToAnchor(href.slice(separator));
+      }, 0);
+    }, true);
+  }
+  window.addEventListener('hashchange', function () {
+    var href = window.location.href;
+    setTimeout(function () {
+      if (window.location.href !== href) return;
+      var separator = href.indexOf('#');
+      // location.hash 无法区分没有 fragment 和空 #；前者保留浏览器的历史位置恢复。
+      if (separator >= 0) scrollToAnchor(href.slice(separator));
+    }, 0);
+  });
+
+  function watchImages() {
+    var images = document.images || [];
+    for (var i = 0; i < images.length; i += 1) {
+      if (images[i].complete || !images[i].addEventListener) continue;
+      images[i].addEventListener('load', reportHeight);
+      images[i].addEventListener('error', reportHeight);
+    }
+  }
+
+  function observe() {
+    if (window.ResizeObserver) {
+      var sizeObserver = new ResizeObserver(reportHeight);
+      sizeObserver.observe(document.documentElement);
+      if (document.body) sizeObserver.observe(document.body);
+    }
+    if (window.MutationObserver) {
+      // 子树变化也要观察：未标注宽高的图片和异步样式都会改变正文高度。
+      new MutationObserver(reportHeight).observe(document.documentElement, {
+        attributes: true,
+        attributeFilter: ['class', 'style', 'data-theme'],
+        childList: true,
+        subtree: true,
+      });
+    }
+    if (window.matchMedia) {
+      var theme = window.matchMedia('(prefers-color-scheme: dark)');
+      if (theme.addEventListener) theme.addEventListener('change', reportHeight);
+      else if (theme.addListener) theme.addListener(reportHeight);
+    }
+    watchImages();
+    reportHeight();
+    if (document.fonts && document.fonts.ready && document.fonts.ready.then) {
+      document.fonts.ready.then(reportHeight);
+    }
+  }
+
+  if (document.readyState === 'loading' && document.addEventListener) {
+    document.addEventListener('DOMContentLoaded', observe);
+  } else {
+    observe();
+  }
+  window.addEventListener('load', reportHeight);
+  window.addEventListener('resize', reportHeight);
+})(false);</script>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="content-status" content="substantive">
+<meta name="artifact-kind" content="doc">
+<title>髓系肿瘤病理要点</title>
+<style>
+:root{
+  --page-bg:#f4f7f8;
+  --surface:#ffffff;
+  --surface-2:#edf3f3;
+  --text:#1c2b33;
+  --muted:#5c7178;
+  --border:#d9e3e6;
+  --border-strong:#aebfc4;
+  --accent:#0f766e;
+  --accent-deep:#0b5d57;
+  --accent-soft:#e0efed;
+  --accent-ink:#ffffff;
+  --warn:#9c5a08;
+  --warn-soft:#faeedb;
+  --warn-border:#ecd9b4;
+  --indigo:#41608f;
+  --indigo-soft:#e8eef7;
+  --fig-ink:#2c3a3f;
+  --fiber:rgba(45,66,72,.45);
+  --fiber2:rgba(45,66,72,.62);
+  --collagen:rgba(93,144,188,.42);
+  --cell-cyto:#f4e1dd;
+  --cell-cyto-edge:#dfbfb7;
+  --cell-nuc:#6f5b8e;
+  --gran:#d46a5f;
+  --font:-apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei","Noto Sans SC",sans-serif;
+  --radius:14px;
+}
+@media (prefers-color-scheme: dark){
+  :root{
+    --page-bg:#0f1719;
+    --surface:#17242a;
+    --surface-2:#1d2e35;
+    --text:#dbe7ea;
+    --muted:#8fa6ad;
+    --border:#283b43;
+    --border-strong:#435c66;
+    --accent:#3fd6c5;
+    --accent-deep:#8be5d9;
+    --accent-soft:#123330;
+    --accent-ink:#06211e;
+    --warn:#e6b566;
+    --warn-soft:#332a12;
+    --warn-border:#55431d;
+    --indigo:#a3bce9;
+    --indigo-soft:#1d2b42;
+    --fig-ink:#c6d6da;
+    --fiber:rgba(199,216,221,.4);
+    --fiber2:rgba(199,216,221,.6);
+    --collagen:rgba(109,158,201,.36);
+    --cell-cyto:#4b3a3e;
+    --cell-cyto-edge:#675056;
+    --cell-nuc:#b5a0d4;
+    --gran:#d97f72;
+  }
+}
+*,*::before,*::after{box-sizing:border-box}
+html{color-scheme:light dark;scroll-behavior:smooth}
+html,body{background-color:var(--page-bg)}
+body{margin:0;color:var(--text);font-family:var(--font);font-size:15px;line-height:1.78;-webkit-font-smoothing:antialiased}
+.wrap{max-width:880px;margin:0 auto;padding:30px 18px 64px}
+strong{font-weight:700;color:var(--accent-deep)}
+b{font-weight:700}
+i{font-style:normal}
+sup{font-size:.7em}
+.page-head{padding:4px 2px 20px;border-bottom:1px solid var(--border)}
+.eyebrow{font-size:12.5px;font-weight:700;letter-spacing:.16em;color:var(--accent);margin:0 0 8px}
+h1{font-size:clamp(25px,5.6vw,33px);line-height:1.3;font-weight:800;letter-spacing:.01em;margin:0}
+.sub{margin:8px 0 0;font-size:13.5px;color:var(--muted)}
+.tags{display:flex;flex-wrap:wrap;gap:8px;margin-top:14px}
+a.tag{text-decoration:none;color:var(--muted);font-size:12px;border:1px solid var(--border);background:var(--surface);border-radius:999px;padding:4px 12px;transition:color .15s,border-color .15s}
+a.tag:hover{color:var(--accent-deep);border-color:var(--accent)}
+.part{margin-top:36px;scroll-margin-top:16px}
+.part-head{display:flex;align-items:center;gap:10px;margin-bottom:6px}
+.part-no{font-size:12px;font-weight:800;letter-spacing:.08em;color:var(--accent-deep);background:var(--accent-soft);border-radius:999px;padding:3px 11px;white-space:nowrap}
+.part-head h2{font-size:19px;font-weight:800;margin:0}
+.part-head::after{content:"";flex:1;height:1px;background:var(--border)}
+.module{background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);padding:20px;margin-top:14px}
+@media (min-width:640px){.module{padding:22px 24px 20px}}
+.module h3{font-size:17px;font-weight:800;margin:0 0 8px}
+.module h4{font-size:15px;font-weight:700;margin:0 0 6px}
+.module p{margin:7px 0}
+.note{font-size:13px;color:var(--muted)}
+.figcap{margin-top:9px;font-size:12.5px;color:var(--muted)}
+.badge{display:inline-block;font-size:11.5px;font-weight:700;border-radius:999px;padding:2px 9px;background:var(--accent-soft);color:var(--accent-deep);vertical-align:2px;white-space:nowrap}
+.badge.warn{background:var(--warn-soft);color:var(--warn)}
+.flag{margin-top:12px;background:var(--warn-soft);border:1px solid var(--warn-border);border-radius:10px;padding:11px 14px;font-size:13.5px}
+.flag strong{color:var(--warn)}
+.insight{margin-top:12px;background:var(--surface-2);border-left:3px solid var(--accent);border-radius:0 10px 10px 0;padding:10px 14px;font-size:13.5px;color:var(--muted)}
+.insight strong{color:var(--accent-deep)}
+figure{margin:13px 0 2px}
+.tbl-wrap{overflow-x:auto;-webkit-overflow-scrolling:touch;margin-top:10px}
+table{border-collapse:collapse;width:100%;font-size:13.5px;min-width:600px;line-height:1.6}
+th,td{border:1px solid var(--border);padding:8px 11px;text-align:left;vertical-align:top}
+th{background:var(--surface-2);font-weight:700;white-space:nowrap}
+td.dim{color:var(--muted);font-weight:600;white-space:nowrap}
+.flow{display:flex;flex-wrap:wrap;align-items:stretch;gap:8px;margin-top:4px}
+.fnode{background:var(--surface-2);border:1px solid var(--border);border-radius:10px;padding:8px 13px;font-size:13.5px;display:flex;flex-direction:column;justify-content:center}
+.fnode small{font-size:11.5px;color:var(--muted);line-height:1.5}
+.fnode.hl{background:var(--accent-soft);border-color:var(--accent);color:var(--accent-deep);font-weight:700}
+.fnode.warnn{background:var(--warn-soft);border-color:var(--warn-border)}
+.fnode.stack{gap:3px;font-size:12.5px}
+.fnode.stack b{color:var(--accent-deep)}
+.farr{align-self:center;color:var(--muted);font-weight:700;font-size:15px}
+/* tree */
+.tree{margin-top:6px}
+.tree-root{display:flex;justify-content:center}
+.tree-root span{background:var(--accent);color:var(--accent-ink);font-weight:800;font-size:14px;border-radius:999px;padding:5px 20px}
+.tree-stub{width:2px;height:12px;background:var(--border-strong);margin:0 auto}
+.tree-rail{height:2px;background:var(--border-strong);margin:0 34px}
+.tree-grid{display:grid;grid-template-columns:1fr 1fr;gap:16px 12px;margin-top:14px}
+.ln{position:relative;border:1px solid var(--border);border-radius:10px;padding:9px 12px;background:var(--surface)}
+.ln::before{content:"";position:absolute;top:-16px;left:50%;transform:translateX(-50%);width:2px;height:16px;background:var(--border-strong)}
+.ln b{font-size:14px;display:flex;align-items:center;gap:6px}
+.ln .d{display:block;font-size:12.5px;color:var(--muted);margin-top:2px;line-height:1.55}
+.ln.top{border-color:var(--accent);background:var(--accent-soft)}
+.ln.top .d{color:var(--accent-deep)}
+@media (min-width:640px){.tree-grid{grid-template-columns:repeat(3,1fr)}.ln:nth-child(n+4)::before{display:none}}
+@media (max-width:639px){.ln:nth-child(n+3)::before{display:none}}
+/* MPO flow */
+.mpo-row{display:flex;align-items:center;gap:10px;margin-top:9px;flex-wrap:wrap}
+.mpo-chip{font-weight:800;font-size:13px;border-radius:999px;padding:4px 13px;white-space:nowrap}
+.mpo-chip.pos{background:var(--accent);color:var(--accent-ink)}
+.mpo-chip.neg{background:var(--surface-2);border:1px solid var(--border-strong);color:var(--text)}
+.mpo-arr{color:var(--muted);font-weight:700}
+.mpo-out{font-size:13.5px}
+/* grids */
+.grid2{display:grid;grid-template-columns:1fr;gap:12px}
+@media (min-width:640px){.grid2{grid-template-columns:1fr 1fr}}
+/* MPN cards */
+.mpn{border:1px solid var(--border);border-radius:12px;padding:13px 15px;background:var(--surface)}
+.mpn.top{border-color:var(--accent)}
+.mpn-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.mpn-head b{font-size:14.5px}
+.abbr{font-size:11.5px;font-weight:800;color:var(--accent-deep);background:var(--accent-soft);border-radius:6px;padding:1px 7px;letter-spacing:.04em}
+.gene{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px;border-radius:7px;padding:3px 9px;display:inline-block;margin:9px 0 5px}
+.gene.jak{color:var(--accent-deep);background:var(--accent-soft)}
+.gene.ph{color:var(--indigo);background:var(--indigo-soft)}
+.mpn ul{margin:4px 0 0;padding-left:18px;font-size:13.5px}
+.mpn li{margin:2px 0}
+/* triage */
+.triage{margin-top:6px;display:flex;flex-direction:column;gap:10px}
+.t-node{align-self:center;background:var(--accent-soft);border:1px solid var(--accent);color:var(--accent-deep);font-weight:700;border-radius:12px;padding:7px 18px;font-size:14px;text-align:center;max-width:100%}
+.t-node.down{background:var(--warn-soft);border-color:var(--warn-border);color:var(--warn)}
+.t-split{align-self:center;font-size:12.5px;color:var(--muted)}
+.t-branches{display:grid;grid-template-columns:1fr;gap:8px}
+@media (min-width:640px){.t-branches{grid-template-columns:repeat(3,1fr)}}
+.t-card{border:1px solid var(--border);border-radius:10px;padding:9px 13px;font-size:13px;background:var(--surface)}
+.t-card b{display:block;font-size:13.5px}
+.t-card .to{color:var(--accent-deep);font-weight:700}
+/* pairs */
+.pair{border:1px solid var(--border);border-radius:10px;padding:12px 15px;background:var(--surface-2)}
+.pair h4{margin:0 0 5px;font-size:14px}
+.pair ul{margin:0;padding-left:18px;font-size:13.5px}
+.pair li{margin:3px 0}
+/* biopsy steps */
+.step{display:flex;gap:13px;margin-top:16px;padding-top:16px;border-top:1px dashed var(--border)}
+.step:first-of-type{border-top:none;margin-top:12px;padding-top:0}
+.step-no{flex:0 0 26px;height:26px;border-radius:8px;background:var(--accent-soft);color:var(--accent-deep);font-weight:800;display:flex;align-items:center;justify-content:center;font-size:13px;margin-top:2px}
+.step h4{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.step p{font-size:14px}
+/* tx */
+.tx{border:1px solid var(--border);border-radius:10px;padding:12px 15px;background:var(--surface-2)}
+.tx b{font-size:14px;color:var(--accent-deep)}
+.tx p{margin:4px 0 0;font-size:13.5px}
+.apl{margin-top:14px;border:1px solid var(--warn-border);background:var(--warn-soft);border-radius:12px;padding:14px 16px}
+.apl h4{color:var(--warn);margin:0 0 5px;font-size:14.5px}
+.apl p{margin:0;font-size:13.5px}
+.apl strong{color:var(--warn)}
+/* families */
+.fam{display:grid;grid-template-columns:1fr;gap:10px;margin-top:10px}
+@media (min-width:640px){.fam{grid-template-columns:1fr 1fr}}
+.fam-card{border-radius:12px;padding:12px 15px;border:1px solid}
+.fam-card b{font-size:14px}
+.fam-card .types{display:block;font-size:15px;font-weight:800;margin-top:2px}
+.fam-card p{margin:3px 0 0;font-size:12.5px}
+.fam-card.jak{background:var(--accent-soft);border-color:var(--accent)}
+.fam-card.jak b,.fam-card.jak .types{color:var(--accent-deep)}
+.fam-card.ph{background:var(--indigo-soft);border-color:var(--indigo)}
+.fam-card.ph b,.fam-card.ph .types{color:var(--indigo)}
+/* megakaryo panels */
+.mk-grid{display:grid;grid-template-columns:repeat(2,1fr);gap:10px}
+@media (min-width:640px){.mk-grid{grid-template-columns:repeat(4,1fr)}}
+.mk{border:1px solid var(--border);border-radius:10px;overflow:hidden;background:var(--surface)}
+.mk svg{display:block;width:100%;height:auto}
+.mk .cap{padding:7px 10px;font-size:12px;color:var(--muted);border-top:1px solid var(--border);line-height:1.55}
+.mk .cap b{color:var(--text);margin-right:4px}
+/* MF panels */
+.mf-grid{display:grid;grid-template-columns:repeat(2,1fr);gap:10px}
+@media (min-width:640px){.mf-grid{grid-template-columns:repeat(4,1fr)}}
+.mf-panel{height:84px;border:1px solid var(--border);border-radius:10px;background-color:var(--surface-2);background-repeat:no-repeat}
+.mf0{background-image:repeating-linear-gradient(56deg,transparent 0 15px,var(--fiber) 15px 16.5px),repeating-linear-gradient(-28deg,transparent 0 21px,var(--fiber) 21px 22px)}
+.mf1{background-image:radial-gradient(130px 70px at 62% 45%,var(--fiber2),transparent 72%),repeating-linear-gradient(56deg,transparent 0 10px,var(--fiber) 10px 11.5px),repeating-linear-gradient(-28deg,transparent 0 14px,var(--fiber) 14px 15px)}
+.mf2{background-image:radial-gradient(96px 60px at 66% 42%,var(--collagen),transparent 74%),repeating-linear-gradient(56deg,transparent 0 7.5px,var(--fiber) 7.5px 9px),repeating-linear-gradient(-28deg,transparent 0 10px,var(--fiber) 10px 11px)}
+.mf3{background-image:radial-gradient(120px 78px at 30% 55%,var(--collagen),transparent 72%),radial-gradient(100px 64px at 76% 34%,var(--collagen),transparent 74%),repeating-linear-gradient(56deg,transparent 0 4.5px,var(--fiber) 4.5px 6px),repeating-linear-gradient(-28deg,transparent 0 6px,var(--fiber) 6px 7px)}
+.mf-lab{margin-top:6px;font-size:12px;text-align:center;line-height:1.5;color:var(--muted)}
+.mf-lab b{color:var(--accent-deep)}
+/* LCH */
+.lch-cols{display:grid;grid-template-columns:1fr;gap:14px;margin-top:10px}
+@media (min-width:760px){.lch-cols{grid-template-columns:1fr 1fr;align-items:start}}
+.lch-cols ul{margin:6px 0 0;padding-left:18px;font-size:14px}
+.lch-cols li{margin:4px 0}
+.mk2{border:1px solid var(--border);border-radius:10px;padding:12px 14px;background:var(--surface)}
+.mk2 b{display:block;font-size:14px}
+.mk2 p{margin:4px 0 0;font-size:13px;color:var(--muted)}
+ol{margin:8px 0 0;padding-left:20px;font-size:14px}
+ol li{margin:5px 0}
+/* SVG shared */
+svg text{font-family:var(--font)}
+.figbg{fill:var(--surface-2)}
+.svg-lab{font-size:13px;fill:var(--fig-ink);font-weight:600}
+.svg-sub{font-size:10.5px;fill:var(--muted)}
+.leader{stroke:var(--fig-ink);stroke-width:1.4;opacity:.4;fill:none}
+.lch-cyto{fill:var(--cell-cyto);stroke:var(--cell-cyto-edge);stroke-width:2;stroke-opacity:.7}
+.lch-nuc{fill:var(--cell-nuc)}
+.lch-groove{stroke:var(--cell-cyto);stroke-width:5;fill:none;stroke-linecap:round}
+.eos-cyto{fill:var(--cell-cyto);stroke:var(--cell-cyto-edge);stroke-width:1.5;stroke-opacity:.7}
+.eos-g{fill:var(--gran)}
+.inset{fill:var(--surface);stroke:var(--border)}
+.bir line{stroke:var(--fig-ink);stroke-width:4;stroke-linecap:round}
+.bir ellipse{stroke:var(--fig-ink);stroke-width:3.5;fill:none}
+.bir .bir-thin{stroke-width:1.6;opacity:.65}
+.mg-bg{fill:var(--surface-2)}
+.mg-cyto{fill:var(--cell-cyto);stroke:var(--cell-cyto-edge);stroke-width:1.6}
+.mg-nuc{fill:var(--cell-nuc)}
+</style>
+<style id="recording-agent-mobile-safety">
+/* Component-name-agnostic mobile safety net.
+   Structural guarantees are expressed against CSS Grid/Flex behaviour and
+   generic attribute hooks rather than a fixed class vocabulary, so generating
+   models may invent component names freely for any recording type. */
+*, *::before, *::after { box-sizing: border-box; }
+html { width: 100%; min-width: 0; -webkit-text-size-adjust: 100%; text-size-adjust: 100%; }
+body { width: 100%; min-width: 0; margin: 0; overflow-wrap: break-word; }
+main, header, footer, nav, section, article, aside, figure, div, ul, ol, li, dl, dd, details { min-width: 0; }
+img, picture, video, canvas, svg { display: block; max-width: 100%; height: auto; }
+pre, code, kbd, samp { max-width: 100%; overflow-wrap: anywhere; word-break: break-word; }
+h1, h2, h3, h4, h5, h6, p, li, td, th, dt, dd, blockquote, figcaption { overflow-wrap: anywhere; }
+input, textarea, select, button { max-width: 100%; font: inherit; }
+/* Any table gets a scroll container by intent or by generic hook. */
+.table-scroll, .table-wrap, .matrix-wrap, [data-table-scroll], [data-scroll-x] {
+  max-width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch;
+}
+.table-scroll > table, .table-wrap > table, .matrix-wrap > table,
+[data-table-scroll] > table, [data-scroll-x] > table { margin: 0; }
+/* Numbered step rows: keep body copy out of the counter track. */
+.step-item, [data-step-item] { grid-template-columns: 32px minmax(0, 1fr) !important; }
+.step-item::before, [data-step-item]::before { grid-column: 1 !important; grid-row: 1 !important; }
+.step-item > :empty, [data-step-item] > :empty { display: none !important; }
+.step-item > *, [data-step-item] > * { grid-column: 2 !important; min-width: 0 !important; }
+.data-value, .metric-value, [data-value] { max-width: 100%; font-variant-numeric: tabular-nums; }
+/* A single surviving child of ANY grid spans the full row. Applied to every
+   element that declares a grid, so unknown component names are covered too. */
+[class*="grid"] > :only-child,
+[class*="board"] > :only-child,
+[class*="cluster"] > :only-child,
+[class*="row"] > :only-child,
+[class*="split"] > :only-child,
+[class*="cols"] > :only-child,
+[class*="columns"] > :only-child,
+[class*="layout"] > :only-child,
+[class*="panel"] > :only-child,
+[data-grid] > :only-child,
+[data-cols] > :only-child {
+  grid-column: 1 / -1 !important;
+  width: 100% !important;
+}
+@media (max-width: 600px) {
+  body { font-size: 14.5px !important; line-height: 1.62 !important; }
+  :where(body > main, body > .report-shell, body > .report, body > .container, body > [data-shell]) {
+    width: calc(100% - 40px) !important;
+    max-width: 100% !important;
+    margin-inline: auto !important;
+  }
+  h1 { font-size: 29px !important; line-height: 1.22 !important; letter-spacing: 0 !important; }
+  h2 { font-size: 22px !important; line-height: 1.3 !important; letter-spacing: 0 !important; }
+  h3 { font-size: 16px !important; line-height: 1.42 !important; letter-spacing: 0 !important; }
+  /* Generic collapse: every multi-column grid becomes single column unless it
+     explicitly opts into staying paired (data-keep-columns) or is a table. */
+  [class*="grid"]:not([data-keep-columns]),
+  [class*="board"]:not([data-keep-columns]),
+  [class*="split"]:not([data-keep-columns]),
+  [class*="cols"]:not([data-keep-columns]),
+  [class*="columns"]:not([data-keep-columns]),
+  [class*="layout"]:not([data-keep-columns]),
+  [data-grid]:not([data-keep-columns]) {
+    grid-template-columns: minmax(0, 1fr) !important;
+  }
+  /* Compact numeric clusters may stay two-up, but a trailing odd card must
+     span both columns so no empty half-row is left on narrow screens. */
+  [data-keep-columns] { grid-template-columns: repeat(2, minmax(0, 1fr)) !important; }
+  [data-keep-columns] > :last-child:nth-child(odd) { grid-column: 1 / -1 !important; }
+  [data-span-all], [data-value-kind="formula"], [data-value-kind="range"] { grid-column: 1 / -1 !important; }
+  /* Horizontal flows become vertical. */
+  [class*="flow"], [class*="chain"], [class*="timeline"] { flex-direction: column !important; }
+  [class*="arrow"] { transform: rotate(90deg); min-height: 16px !important; }
+  table { font-size: 12.5px; }
+  th, td { padding: 9px 8px !important; }
+  nav { max-width: 100%; }
+  nav[data-scrollable] { overflow-x: auto; overscroll-behavior-inline: contain; scrollbar-width: thin; }
+  button, summary, [role="button"] { min-width: 44px; min-height: 44px; }
+  nav a { display: inline-flex; min-width: 44px; min-height: 44px; padding: 6px 10px !important; align-items: center; justify-content: center; font-size: 12.5px !important; }
+}
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { scroll-behavior: auto !important; animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important; }
+}
+</style>
+<style id="recording-agent-first-viewport-safety">
+body > :first-child { margin-top: 0 !important; }
+:where(body, body > main, [class*="shell"], [class*="container"]) > :where(
+  [class*="hero"], [class*="cover"], [data-hero]
+):first-child {
+  min-height: auto !important;
+  max-height: none !important;
+  margin-top: 0 !important;
+  padding-top: min(40px, 8vw) !important;
+}
+@media (max-width: 600px) {
+  :where(body, body > main, [class*="shell"], [class*="container"]) > :where(
+    [class*="hero"], [class*="cover"], [data-hero]
+  ):first-child { padding-top: 20px !important; }
+}
+</style>
+</head>
+<body>
+<div class="wrap">
+
+  <header class="page-head">
+    <p class="eyebrow">病理学 · 髓系肿瘤专题</p>
+    <h1>髓系肿瘤病理要点</h1>
+    <p class="sub">一次髓系肿瘤专题课的完整梳理，按谱系、鉴别、分型与活检逐块展开。</p>
+    <nav class="tags">
+      <a class="tag" href="#p1">谱系与标记</a>
+      <a class="tag" href="#p2">AML／ALL</a>
+      <a class="tag" href="#p3">MPN 四型</a>
+      <a class="tag" href="#p4">骨髓活检</a>
+      <a class="tag" href="#p5">分子机制</a>
+      <a class="tag" href="#p6">类白血病反应</a>
+      <a class="tag" href="#p7">LCH</a>
+    </nav>
+  </header>
+
+  <section class="part" id="p1">
+    <div class="part-head"><span class="part-no">PART 1</span><h2>总论与谱系</h2></div>
+
+    <div class="module">
+      <h3>髓系肿瘤：起源与共同后果</h3>
+      <p>起源于骨髓<strong>造血干细胞／祖细胞</strong>的一组肿瘤，主要包括：急性髓系白血病（AML）、骨髓增生性肿瘤（MPN）、骨髓增生异常综合征（MDS）、MDS／MPN 重叠、髓系肉瘤、唐氏综合征相关髓系增殖。</p>
+      <figure class="fig" data-visual-id="marrow-failure-triad" data-visual-title="骨髓被取代导致三系减少" data-visual-type="机制流程图" data-visual-relation="肿瘤细胞在骨髓内增生→取代正常造血→三系减少→贫血、感染、出血" data-visual-source="肿瘤细胞在骨髓内增生取代正常骨髓细胞，所以临床上会出现贫血、感染、出血三系的表现">
+        <div class="flow">
+          <span class="fnode">肿瘤细胞在骨髓内增生</span>
+          <span class="farr" aria-hidden="true">→</span>
+          <span class="fnode">取代正常骨髓造血</span>
+          <span class="farr" aria-hidden="true">→</span>
+          <span class="fnode hl">三系减少</span>
+          <span class="farr" aria-hidden="true">→</span>
+          <span class="fnode stack">
+            <span><b>贫血</b> · 红系减少</span>
+            <span><b>感染</b> · 白细胞减少</span>
+            <span><b>出血</b> · 血小板减少</span>
+          </span>
+        </div>
+      </figure>
+    </div>
+
+    <div class="module">
+      <h3>髓系大家族：六个谱系</h3>
+      <p>肿瘤可来自六个谱系，其中<strong>粒系最常见</strong>——这也是白血病重点讲粒细胞白血病的原因。</p>
+      <figure class="fig" data-visual-id="myeloid-family-tree" data-visual-title="髓系肿瘤谱系树" data-visual-type="树状关系图" data-visual-relation="髓系分六谱系，粒系最常见（CML、AML），各系对应不同疾病" data-visual-source="髓系是一个大家族，肿瘤可以来自粒系、红系、巨核系、单核系、嗜酸性、嗜碱性、肥大细胞；粒系最常见的是CML、AML">
+        <div class="tree">
+          <div class="tree-root"><span>髓系肿瘤</span></div>
+          <div class="tree-stub"></div>
+          <div class="tree-rail"></div>
+          <div class="tree-grid" data-grid="">
+            <div class="ln top"><b>粒系<i class="badge">最常见</i></b><span class="d">CML、AML</span></div>
+            <div class="ln"><b>红系</b><span class="d">纯红系白血病、MDS</span></div>
+            <div class="ln"><b>巨核系</b><span class="d">急性巨核细胞白血病、ET</span></div>
+            <div class="ln"><b>单核系</b><span class="d">急性单核细胞白血病</span></div>
+            <div class="ln"><b>嗜酸／嗜碱系</b><span class="d">伴嗜酸性粒细胞增多的髓系肿瘤</span></div>
+            <div class="ln"><b>肥大细胞</b><span class="d">系统性肥大细胞增生症</span></div>
+          </div>
+        </div>
+      </figure>
+    </div>
+  </section>
+
+  <section class="part" id="p2">
+    <div class="part-head"><span class="part-no">PART 2</span><h2>急性白血病：AML 与 ALL</h2></div>
+
+    <div class="module">
+      <h3>MPO：判定髓系的核心标记</h3>
+      <p>MPO 即<strong>髓过氧化物酶</strong>，是髓系细胞的酶，位于<strong>初级颗粒</strong>内——判断"是不是髓系、是不是粒系"，就看 MPO。</p>
+      <figure class="fig" data-visual-id="mpo-lineage-marker" data-visual-title="MPO 判定谱系方向" data-visual-type="判定流程图" data-visual-relation="MPO阳性提示髓系粒系来源；阴性则粒系可能性降低，考虑淋巴系、红系、巨核系" data-visual-source="MPO阳性提示髓系粒系来源，MPO阴性髓系可能性降低，考虑淋巴系、红系、巨核系，这三者的MPO是阴性">
+        <div class="mpo-row">
+          <span class="mpo-chip pos">MPO 阳性</span>
+          <span class="mpo-arr" aria-hidden="true">→</span>
+          <span class="mpo-out">提示<strong>髓系／粒系</strong>来源</span>
+        </div>
+        <div class="mpo-row">
+          <span class="mpo-chip neg">MPO 阴性</span>
+          <span class="mpo-arr" aria-hidden="true">→</span>
+          <span class="mpo-out">粒系可能性降低——考虑<strong>淋巴系、红系、巨核系</strong>（三者 MPO 均为阴性）</span>
+        </div>
+      </figure>
+      <p class="note">检测方式：MPO 化学染色（POX）、石蜡切片免疫组化、流式细胞术胞内染色。</p>
+    </div>
+
+    <div class="module">
+      <h3>AML 与 ALL 鉴别矩阵</h3>
+      <p>鉴别依靠<strong>免疫表型与特殊染色</strong>；其中 <strong>MPO 阳性是最有价值的髓系证据</strong>。</p>
+      <figure class="fig" data-visual-id="aml-all-contrast" data-visual-title="AML 与 ALL 鉴别矩阵" data-visual-type="对照矩阵" data-visual-relation="两病在年龄、染色、免疫表型与遗传学上逐一对照，MPO阳性是最有价值的髓系证据" data-visual-source="MPO阳性是最有价值的…CD13和33…CD117…TDT阳性提示原始淋巴细胞…CD19、CD20、CD79a、PAX5阳性为B淋巴系…PAS染色呈阳性块状">
+        <div class="tbl-wrap">
+          <table>
+            <thead><tr><th>维度</th><th>AML · 急性髓系白血病</th><th>ALL · 急性淋巴系白血病</th></tr></thead>
+            <tbody>
+              <tr><td class="dim">好发人群</td><td>成人更常见</td><td>儿童更常见</td></tr>
+              <tr><td class="dim">酶化学</td><td><strong>MPO（POX）阳性</strong>——最有价值的髓系证据</td><td>MPO 阴性</td></tr>
+              <tr><td class="dim">免疫表型</td><td>CD13、CD33、CD117、CD14、HLA-DR</td><td><strong>TdT 阳性</strong>（原始淋巴细胞）；T 系 CD3；B 系 CD19、CD20、CD79a、PAX5</td></tr>
+              <tr><td class="dim">特殊染色</td><td>—</td><td>PAS（糖原染色）<strong>块状阳性</strong></td></tr>
+              <tr><td class="dim">特异性遗传学</td><td>t(15;17)→APL；t(8;21) AML1-ETO→部分分化型</td><td>—</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </figure>
+    </div>
+
+    <div class="module">
+      <h3>化疗选择与 APL 急诊</h3>
+      <div class="grid2" data-grid="">
+        <div class="tx"><b>AML</b><p><strong>3+7 方案</strong>：蒽环类 3 天＋阿糖胞苷 7 天；药效不足可增加蒽环类。</p></div>
+        <div class="tx"><b>ALL</b><p><strong>VP 方案</strong>：长春新碱＋糖皮质激素。</p></div>
+      </div>
+      <div class="apl">
+        <h4>APL：必须单独记住的急诊</h4>
+        <p>急性早幼粒细胞白血病——t(15;17)／PML-RARA 融合基因；用<strong>全反式维甲酸或亚砷酸</strong>治疗，是不需化疗就能治愈的白血病代表；但它属急诊，<strong>容易早期出血死亡</strong>。</p>
+      </div>
+    </div>
+  </section>
+
+  <section class="part" id="p3">
+    <div class="part-head"><span class="part-no">PART 3</span><h2>骨髓增生性肿瘤（MPN）</h2></div>
+
+    <div class="module">
+      <h3>MPN 四类型对照</h3>
+      <p>共同特点：一系或多系<strong>有效增生</strong>——骨髓造血功能增强，产生过多成熟细胞，与 MDS 的无效造血形成对照。</p>
+      <figure class="fig" data-visual-id="mpn-four-types" data-visual-title="MPN 四类型对照" data-visual-type="对照卡片矩阵" data-visual-relation="CML、PV、ET、PMF各有特征血象与驱动基因；PV/ET/PMF共享JAK2，CML独有Ph/BCR-ABL1" data-visual-source="慢性髓系白血病…费城染色体和BCR-ABL1…JAK2 V617F突变阳性率超过95%…CALR突变为20%~25%阳性，MPL突变为5%">
+        <div class="grid2" data-grid="">
+          <article class="mpn top">
+            <div class="mpn-head"><b>慢性髓系白血病</b><span class="abbr">CML</span><i class="badge">最经典</i></div>
+            <div class="gene ph">Ph 染色体 · BCR-ABL1 融合基因</div>
+            <ul><li>白细胞显著增多，可见各阶段粒细胞</li><li>嗜酸性粒细胞增多，多伴脾大</li></ul>
+          </article>
+          <article class="mpn">
+            <div class="mpn-head"><b>真性红细胞增多症</b><span class="abbr">PV</span></div>
+            <div class="gene jak">JAK2 V617F 阳性率 &gt;95%</div>
+            <ul><li>红细胞与血红蛋白升高为主</li><li>面色潮红、头痛、瘙痒，脾大</li></ul>
+          </article>
+          <article class="mpn">
+            <div class="mpn-head"><b>原发性血小板增多症</b><span class="abbr">ET</span></div>
+            <div class="gene jak">JAK2 约 50% · CALR 20%~25% · MPL 约 5% 阳性</div>
+            <ul><li>血小板持续升高</li><li>易发生血栓与出血</li></ul>
+          </article>
+          <article class="mpn">
+            <div class="mpn-head"><b>原发性骨髓纤维化</b><span class="abbr">PMF</span></div>
+            <div class="gene jak">JAK2 突变亦可阳性</div>
+            <ul><li>骨髓纤维组织增生，脾大</li><li>外周血见幼粒、幼红细胞与泪滴状红细胞</li></ul>
+          </article>
+        </div>
+      </figure>
+    </div>
+
+    <div class="module">
+      <h3>血象分流思路</h3>
+      <figure class="fig" data-visual-id="mpn-cbc-triage" data-visual-title="血象分流思路" data-visual-type="分流流程图" data-visual-relation="三系升高伴脾大提示MPN并按主升系分流；三系减少考虑MDS、急性白血病或再障" data-visual-source="以红细胞血红蛋白升高为主考虑真性红细胞增多症…以血小板升高为主考虑原发性血小板增多症。如果三系减少，就要考虑骨髓增生异常肿瘤或急性白血病、再生障碍性贫血">
+        <div class="triage">
+          <div class="t-node">三系升高 ＋ 脾大 → 考虑 MPN</div>
+          <div class="t-split">按以哪一系升高为主分流</div>
+          <div class="t-branches" data-grid="">
+            <div class="t-card"><b>红细胞／血红蛋白为主</b><span class="to">→ 真性红细胞增多症（PV）</span></div>
+            <div class="t-card"><b>粒细胞为主</b><span class="to">→ 慢性髓系白血病（CML）</span></div>
+            <div class="t-card"><b>血小板为主</b><span class="to">→ 原发性血小板增多症（ET）</span></div>
+          </div>
+          <div class="t-node down">三系减少 → 考虑 MDS · 急性白血病 · 再生障碍性贫血</div>
+        </div>
+      </figure>
+      <p class="flag"><strong>血细胞升高 ≠ MPN</strong>：感染、炎症、缺铁、脾切除及某些药物均可引起继发性升高。鉴别看<strong>克隆性证据</strong>——MPN 有特异性基因突变（JAK2、CALR、MPL、BCR-ABL）与特征性骨髓形态，继发性升高则没有。</p>
+    </div>
+
+    <div class="module">
+      <h3>两对易混鉴别</h3>
+      <div class="grid2" data-grid="">
+        <div class="pair">
+          <h4>ET vs 反应性血小板增多</h4>
+          <ul>
+            <li>ET：血小板增多常超过 <strong>450×10<sup>9</sup>/L</strong>，且持续存在</li>
+            <li>反应性：有明确诱因（感染、缺铁、术后），诱因去除后恢复</li>
+          </ul>
+        </div>
+        <div class="pair">
+          <h4>MPN vs MDS：有效 vs 无效造血</h4>
+          <ul>
+            <li>MPN：细胞产量多、功能正常——<strong>有效造血</strong></li>
+            <li>MDS：产量不少但病态、无效——<strong>无效造血</strong></li>
+          </ul>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="part" id="p4">
+    <div class="part-head"><span class="part-no">PART 4</span><h2>骨髓活检：病理科的角色</h2></div>
+
+    <div class="module">
+      <h3>骨髓活检三件事</h3>
+      <div class="step">
+        <div class="step-no">1</div>
+        <div>
+          <h4>增生程度与细胞构成</h4>
+          <p>看造血细胞与脂肪的比例：正常成人造血细胞约 <strong>40%~60%</strong>，年龄越大脂肪越多。MPN 骨髓通常增生活跃——造血细胞比例增高、脂肪空泡减少、三系均增生。</p>
+        </div>
+      </div>
+      <div class="step">
+        <div class="step-no">2</div>
+        <div>
+          <h4>巨核细胞的形态与分布<i class="badge warn">极其重要</i></h4>
+          <p>正常散在分布，每高倍视野 <strong>2~4 个</strong>；MPN 时数量多、体积大、常成簇、形态异常。不同类型面貌不同：</p>
+          <figure class="fig" data-visual-id="megakaryo-morphology" data-visual-title="巨核细胞形态的四种面貌" data-visual-type="形态对比图" data-visual-relation="正常散在2~4个/HPF；ET大而成熟；PMF成簇异形云雾样；CML侏儒型小巨核" data-visual-source="正常骨髓里巨核细胞散在分布，每高倍视野2~4个…原发性血小板增多症大而成熟…原发性骨髓纤维化成簇异形云雾样…慢粒是侏儒型小巨核细胞">
+            <div class="mk-grid" data-grid="">
+              <div class="mk">
+                <svg viewBox="0 0 170 110" role="img" aria-label="正常巨核细胞示意"><rect x="1" y="1" width="168" height="108" rx="10" class="mg-bg"></rect><ellipse cx="76" cy="54" rx="34" ry="25" class="mg-cyto"></ellipse><g class="mg-nuc"><ellipse cx="68" cy="47" rx="10" ry="7" transform="rotate(22 68 47)"></ellipse><ellipse cx="84" cy="45" rx="9" ry="6.2" transform="rotate(-18 84 45)"></ellipse><ellipse cx="70" cy="61" rx="9" ry="6.2" transform="rotate(-24 70 61)"></ellipse><ellipse cx="85" cy="59" rx="8.5" ry="6" transform="rotate(26 85 59)"></ellipse></g></svg>
+                <div class="cap"><b>正常骨髓</b>散在分布，2~4 个/高倍视野</div>
+              </div>
+              <div class="mk">
+                <svg viewBox="0 0 170 110" role="img" aria-label="ET 巨核细胞示意"><rect x="1" y="1" width="168" height="108" rx="10" class="mg-bg"></rect><ellipse cx="85" cy="55" rx="44" ry="32" class="mg-cyto"></ellipse><g class="mg-nuc"><ellipse cx="70" cy="44" rx="11" ry="7.5" transform="rotate(15 70 44)"></ellipse><ellipse cx="88" cy="40" rx="11" ry="7.5" transform="rotate(-10 88 40)"></ellipse><ellipse cx="104" cy="50" rx="10" ry="7" transform="rotate(-30 104 50)"></ellipse><ellipse cx="104" cy="66" rx="10" ry="7" transform="rotate(25 104 66)"></ellipse><ellipse cx="88" cy="74" rx="11" ry="7.5" transform="rotate(-15 88 74)"></ellipse><ellipse cx="70" cy="70" rx="10" ry="7" transform="rotate(20 70 70)"></ellipse><ellipse cx="86" cy="57" rx="8" ry="6"></ellipse></g></svg>
+                <div class="cap"><b>ET</b>大而成熟的巨核细胞增多</div>
+              </div>
+              <div class="mk">
+                <svg viewBox="0 0 170 110" role="img" aria-label="PMF 巨核细胞示意"><rect x="1" y="1" width="168" height="108" rx="10" class="mg-bg"></rect><ellipse cx="50" cy="42" rx="28" ry="20" class="mg-cyto"></ellipse><g class="mg-nuc"><ellipse cx="44" cy="38" rx="9" ry="6" transform="rotate(30 44 38)"></ellipse><ellipse cx="56" cy="36" rx="9" ry="6" transform="rotate(-25 56 36)"></ellipse><ellipse cx="50" cy="47" rx="9" ry="6.5" transform="rotate(70 50 47)"></ellipse><ellipse cx="60" cy="46" rx="7" ry="5" transform="rotate(-50 60 46)"></ellipse></g><ellipse cx="104" cy="58" rx="30" ry="21" class="mg-cyto"></ellipse><g class="mg-nuc"><ellipse cx="98" cy="52" rx="10" ry="6.5" transform="rotate(40 98 52)"></ellipse><ellipse cx="112" cy="52" rx="9" ry="6" transform="rotate(-30 112 52)"></ellipse><ellipse cx="104" cy="63" rx="10" ry="6.5" transform="rotate(80 104 63)"></ellipse><ellipse cx="114" cy="64" rx="7" ry="5" transform="rotate(-60 114 64)"></ellipse></g><ellipse cx="70" cy="86" rx="26" ry="18" class="mg-cyto"></ellipse><g class="mg-nuc"><ellipse cx="64" cy="82" rx="8.5" ry="5.5" transform="rotate(25 64 82)"></ellipse><ellipse cx="76" cy="80" rx="8" ry="5.5" transform="rotate(-35 76 80)"></ellipse><ellipse cx="69" cy="90" rx="8" ry="5.5" transform="rotate(65 69 90)"></ellipse></g></svg>
+                <div class="cap"><b>PMF</b>成簇、异形，呈云雾样</div>
+              </div>
+              <div class="mk">
+                <svg viewBox="0 0 170 110" role="img" aria-label="CML 侏儒型小巨核示意"><rect x="1" y="1" width="168" height="108" rx="10" class="mg-bg"></rect><ellipse cx="62" cy="54" rx="18" ry="14" class="mg-cyto"></ellipse><ellipse cx="62" cy="54" rx="12" ry="9" class="mg-nuc"></ellipse><ellipse cx="102" cy="66" rx="14" ry="11" class="mg-cyto"></ellipse><ellipse cx="102" cy="66" rx="9.5" ry="7" class="mg-nuc"></ellipse></svg>
+                <div class="cap"><b>CML</b>侏儒型小巨核细胞增多</div>
+              </div>
+            </div>
+            <figcaption class="figcap">巨核细胞形态对比（示意图）。</figcaption>
+          </figure>
+        </div>
+      </div>
+      <div class="step">
+        <div class="step-no">3</div>
+        <div>
+          <h4>纤维化分级<i class="badge">最核心贡献</i></h4>
+          <p>用网状纤维银染把网状纤维染成黑色，按 MF0~MF3 分级：</p>
+          <figure class="fig" data-visual-id="mf-grading-scale" data-visual-title="骨髓纤维化 MF0–MF3 分级" data-visual-type="分级标尺图" data-visual-relation="MF0正常→MF1轻度局灶→MF2弥漫网状纤维增多伴少量胶原→MF3大量胶原形成" data-visual-source="MF0是正常，MF1是轻度的局灶纤维化，MF2是弥漫性的网状纤维增多伴少量的胶原，MF3是大量的胶原纤维形成">
+            <div class="mf-grid" data-grid="">
+              <div><div class="mf-panel mf0"></div><div class="mf-lab"><b>MF0</b> 正常</div></div>
+              <div><div class="mf-panel mf1"></div><div class="mf-lab"><b>MF1</b> 轻度局灶纤维化</div></div>
+              <div><div class="mf-panel mf2"></div><div class="mf-lab"><b>MF2</b> 弥漫网状纤维＋少量胶原</div></div>
+              <div><div class="mf-panel mf3"></div><div class="mf-lab"><b>MF3</b> 大量胶原纤维形成</div></div>
+            </div>
+            <figcaption class="figcap">网状纤维银染呈黑色；MF2 起伴胶原，可由 Masson 三色显示为蓝色。</figcaption>
+          </figure>
+          <p class="flag"><strong>干抽提示</strong>：穿刺抽不出骨髓、只能抽到血，要高度怀疑骨髓纤维化——纤维化使骨髓液无法吸出，此时必须改用<strong>骨髓活检</strong>。</p>
+          <p class="insight">这套流程把病理发现与临床操作直接联系起来，是本章少见的<strong>病理能直接指导临床操作</strong>的例子。</p>
+        </div>
+      </div>
+    </div>
+
+    <div class="module">
+      <h3>形态学陷阱：成簇 ≠ 浸润</h3>
+      <p>增生骨髓中造血细胞丰富、巨核细胞成簇，<strong>不要误认为白血病浸润</strong>——MPN 的巨核系成簇是成熟、功能正常的增生。判断白血病，要看<strong>原始细胞是否超过 20%</strong>。</p>
+    </div>
+  </section>
+
+  <section class="part" id="p5">
+    <div class="part-head"><span class="part-no">PART 5</span><h2>分子机制与检测</h2></div>
+
+    <div class="module">
+      <h3>BCR-ABL：机制与检测</h3>
+      <figure class="fig" data-visual-id="bcr-abl-mechanism" data-visual-title="BCR-ABL 致病通路" data-visual-type="机制流程图" data-visual-relation="Ph染色体→BCR-ABL→持续活化酪氨酸激酶→RAS/PI3K/STAT→增殖与抗凋亡" data-visual-source="融合基因编码的蛋白质是持续活化的酪氨酸激酶…持续激活下游的RAS、PI3K、STAT等增生和抗凋亡的通路">
+        <div class="flow">
+          <span class="fnode">费城染色体（Ph）</span>
+          <span class="farr" aria-hidden="true">→</span>
+          <span class="fnode">BCR-ABL 融合基因</span>
+          <span class="farr" aria-hidden="true">→</span>
+          <span class="fnode hl">持续活化的酪氨酸激酶<small>无需上游信号 · 自动磷酸化底物</small></span>
+          <span class="farr" aria-hidden="true">→</span>
+          <span class="fnode">RAS · PI3K · STAT</span>
+          <span class="farr" aria-hidden="true">→</span>
+          <span class="fnode warnn">持续增殖 ＋ 抗凋亡</span>
+        </div>
+      </figure>
+      <h4 style="margin-top:16px">检测方法</h4>
+      <figure class="fig" data-visual-id="bcr-abl-detection" data-visual-title="BCR-ABL 检测方法对比" data-visual-type="对照表" data-visual-relation="qPCR灵敏度最高为金标准，FISH中等用于快速确认，显带核型最低用于初诊筛查" data-visual-source="使用QPCR灵敏度最高是临床检测的金标准…FISH又称双色双融合探针灵敏度偏中…显带染色体核型分析灵敏度最低">
+        <div class="tbl-wrap">
+          <table style="min-width:560px">
+            <thead><tr><th>方法</th><th>灵敏度</th><th>用途</th></tr></thead>
+            <tbody>
+              <tr><td><strong>qPCR</strong></td><td>最高——临床<strong>金标准</strong></td><td>定量检测 BCR-ABL 转录本</td></tr>
+              <tr><td>FISH（双色双融合探针）</td><td>中等</td><td>快速确认是否存在融合</td></tr>
+              <tr><td>G 显带染色体核型分析</td><td>最低</td><td>初诊时查看有无其他染色体异常</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </figure>
+    </div>
+
+    <div class="module">
+      <h3>JAK2 与两家 MPN</h3>
+      <p>JAK2 属 <strong>Janus 激酶家族</strong>，在红细胞生成素（EPO）、血小板生成素（TPO）、粒细胞集落刺激因子（G-CSF）等细胞因子的信号转导中起核心作用——由此把 MPN 分成两家：</p>
+      <figure class="fig" data-visual-id="mpn-two-families" data-visual-title="MPN 的两条分子家族线" data-visual-type="分组图" data-visual-relation="PV/ET/PMF共享JAK2突变，CML独有Ph/BCR-ABL1融合" data-visual-source="共同有JAK2…基因突变，而CML都是费城染色体PH和BCR-ABL1的融合基因的特点">
+        <div class="fam" data-grid="">
+          <div class="fam-card jak"><b>JAK2 家族</b><span class="types">PV · ET · PMF</span><p>共享 JAK2 突变</p></div>
+          <div class="fam-card ph"><b>Ph 家族</b><span class="types">CML</span><p>费城染色体 · BCR-ABL1 融合基因</p></div>
+        </div>
+      </figure>
+    </div>
+  </section>
+
+  <section class="part" id="p6">
+    <div class="part-head"><span class="part-no">PART 6</span><h2>类白血病反应</h2><i class="badge warn">高频考点</i></div>
+
+    <div class="module">
+      <h3>定义与临床处理</h3>
+      <p>由各种原因引起外周血白细胞显著升高并出现<strong>幼稚细胞</strong>——最常见于<strong>严重感染</strong>，其次为溶血、大出血、恶性肿瘤、药物中毒。看起来像白血病，本质是<strong>反应性、非肿瘤性</strong>的。</p>
+      <p class="flag"><strong>临床处理</strong>：严重感染后白细胞明显升高、可见中幼粒／晚幼粒细胞时，<strong>按类白血病反应处理</strong>、治疗原发感染，而不是按白血病处理——此时已有明确诱因。</p>
+    </div>
+
+    <div class="module">
+      <h3>与白血病的六点鉴别</h3>
+      <figure class="fig" data-visual-id="leukemoid-vs-leukemia" data-visual-title="类白血病反应与白血病鉴别" data-visual-type="对照矩阵" data-visual-relation="两病在诱因、病程、形态、遗传学、NAP积分与脾脏六方面对照，NAP积分是经典区分点" data-visual-source="类白血病反应有明确的诱因…原发病去除之后血象能够恢复…中性粒细胞碱性磷酸酶NAP积分明显升高，而慢性髓系白血病的NAP积分明显降低">
+        <div class="tbl-wrap">
+          <table style="min-width:640px">
+            <thead><tr><th>维度</th><th>类白血病反应</th><th>白血病</th></tr></thead>
+            <tbody>
+              <tr><td class="dim">诱因</td><td>明确：严重感染最常见，溶血、大出血、恶性肿瘤、药物中毒也可</td><td>无明确诱因</td></tr>
+              <tr><td class="dim">病程</td><td>原发病去除后血象恢复</td><td>血象异常持续存在并进展</td></tr>
+              <tr><td class="dim">细胞形态</td><td>幼稚细胞形态正常；胞浆可见<strong>中毒颗粒</strong>或 <strong>Döhle 小体</strong>（提示严重感染）</td><td>细胞常有异形，<strong>核浆发育不平衡</strong></td></tr>
+              <tr><td class="dim">遗传学</td><td>无克隆性染色体异常</td><td>常有特异性异常，如 Ph 染色体、t(15;17) PML-RARA</td></tr>
+              <tr><td class="dim">NAP 积分</td><td><strong>明显升高</strong></td><td>慢性髓系白血病<strong>明显降低</strong>——经典区分点</td></tr>
+              <tr><td class="dim">脾脏</td><td>不肿大（非肿瘤性）</td><td>慢性髓系白血病脾脏肿大</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </figure>
+    </div>
+  </section>
+
+  <section class="part" id="p7">
+    <div class="part-head"><span class="part-no">PART 7</span><h2>朗格汉斯细胞组织细胞增生症（LCH）</h2></div>
+
+    <div class="module">
+      <h3>朗格汉斯细胞：来源与形态</h3>
+      <p>归属<strong>组织细胞与树突细胞肿瘤</strong>大类。来源是朗格汉斯细胞——表皮内的<strong>树突细胞</strong>，属抗原提呈细胞，正常功能是捕捉、处理抗原并提呈给 T 细胞。</p>
+      <div class="lch-cols" data-grid="">
+        <div>
+          <ul>
+            <li><strong>核</strong>：不规则折叠、有深核沟，呈<strong>咖啡豆样</strong>或肾形</li>
+            <li><strong>胞浆</strong>：丰富、轻度嗜酸性、边界不清</li>
+            <li><strong>背景</strong>：常混有数量不等的嗜酸性粒细胞——与其他组织细胞病变的区别点</li>
+            <li><strong>超微</strong>：电镜下见特征性 <strong>Birbeck 颗粒</strong>，网球拍状，是超微结构的诊断标志</li>
+          </ul>
+        </div>
+        <figure class="fig" data-visual-id="lch-morphology" data-visual-title="LCH 细胞形态示意" data-visual-type="形态示意图" data-visual-relation="咖啡豆样核与深核沟、胞浆丰富淡嗜酸、背景嗜酸性粒细胞、电镜下网球拍状Birbeck颗粒" data-visual-source="核常呈现不规则的折叠，有深的核沟，像咖啡豆…电镜下看到特征性的Birbeck颗粒呈现网球拍状">
+          <svg viewBox="0 0 360 232" role="img" aria-label="朗格汉斯细胞形态示意">
+            <rect x="1" y="1" width="358" height="230" rx="14" class="figbg"></rect>
+            <ellipse cx="116" cy="128" rx="82" ry="64" class="lch-cyto"></ellipse>
+            <g transform="rotate(-16 110 114)">
+              <ellipse cx="110" cy="114" rx="36" ry="25" class="lch-nuc"></ellipse>
+              <path d="M76 116 Q110 100 144 116" class="lch-groove"></path>
+            </g>
+            <g>
+              <ellipse cx="258" cy="96" rx="17" ry="14" class="eos-cyto"></ellipse>
+              <ellipse cx="253" cy="93" rx="7.5" ry="4.5" transform="rotate(-25 253 93)" class="lch-nuc"></ellipse>
+              <ellipse cx="263" cy="97" rx="7.5" ry="4.5" transform="rotate(22 263 97)" class="lch-nuc"></ellipse>
+              <circle cx="250" cy="103" r="2.4" class="eos-g"></circle><circle cx="258" cy="107" r="2.4" class="eos-g"></circle><circle cx="266" cy="101" r="2.4" class="eos-g"></circle><circle cx="255" cy="88" r="2.2" class="eos-g"></circle><circle cx="266" cy="90" r="2.2" class="eos-g"></circle>
+            </g>
+            <g>
+              <ellipse cx="300" cy="164" rx="15" ry="12" class="eos-cyto"></ellipse>
+              <ellipse cx="296" cy="161" rx="6.5" ry="4" transform="rotate(-25 296 161)" class="lch-nuc"></ellipse>
+              <ellipse cx="305" cy="165" rx="6.5" ry="4" transform="rotate(22 305 165)" class="lch-nuc"></ellipse>
+              <circle cx="294" cy="170" r="2.1" class="eos-g"></circle><circle cx="302" cy="173" r="2.1" class="eos-g"></circle><circle cx="308" cy="167" r="2.1" class="eos-g"></circle><circle cx="299" cy="156" r="2" class="eos-g"></circle>
+            </g>
+            <rect x="204" y="10" width="142" height="58" rx="10" class="inset"></rect>
+            <g class="bir">
+              <line x1="218" y1="50" x2="240" y2="38"></line>
+              <ellipse cx="254" cy="30" rx="15" ry="9" transform="rotate(-28 254 30)"></ellipse>
+              <line x1="247" y1="23" x2="260" y2="37" class="bir-thin"></line>
+              <line x1="252" y1="21" x2="264" y2="34" class="bir-thin"></line>
+            </g>
+            <text x="274" y="33" class="svg-lab">Birbeck 颗粒</text>
+            <text x="274" y="49" class="svg-sub">网球拍状 · 电镜</text>
+            <text x="14" y="30" class="svg-lab">咖啡豆样核（深核沟）</text>
+            <line x1="60" y1="37" x2="100" y2="90" class="leader"></line>
+            <text x="14" y="218" class="svg-lab">胞浆丰富、淡嗜酸、边界不清</text>
+            <line x1="86" y1="207" x2="102" y2="186" class="leader"></line>
+            <text x="228" y="136" class="svg-lab">背景嗜酸性粒细胞</text>
+            <line x1="252" y1="127" x2="256" y2="112" class="leader"></line>
+            <line x1="288" y1="145" x2="296" y2="152" class="leader"></line>
+          </svg>
+          <figcaption class="figcap">LCH 细胞与背景要点（示意图）。</figcaption>
+        </figure>
+      </div>
+    </div>
+
+    <div class="module">
+      <h3>四个核心标记</h3>
+      <div class="grid2" data-grid="">
+        <div class="mk2"><b>CD1a <i class="badge">最常用</i></b><p>表达于朗格汉斯细胞与皮质胸腺细胞；石蜡切片可染，是诊断本病最常用的标记。</p></div>
+        <div class="mk2"><b>Langerin（CD207）<i class="badge">特异性更高</i></b><p>朗格汉斯细胞特异的凝集素，与 Birbeck 颗粒的形成直接相关。</p></div>
+        <div class="mk2"><b>S100 <i class="badge warn">特异性差</i></b><p>阳性，但神经来源、黑色素来源肿瘤及部分组织细胞病变也表达，单凭 S100 不能诊断。</p></div>
+        <div class="mk2"><b>Birbeck 颗粒 <i class="badge">仅电镜</i></b><p>只在电镜下可见，很少作为常规诊断手段。</p></div>
+      </div>
+    </div>
+
+    <div class="module">
+      <h3>病变分布与分型</h3>
+      <figure class="fig" data-visual-id="lch-distribution" data-visual-title="LCH 病变分布四型" data-visual-type="分型分布图" data-visual-relation="单灶（嗜酸性肉芽肿）、多灶（三联症）、播散（婴幼儿）、肺局限（年轻吸烟者）" data-visual-source="可以是单个骨病灶嗜酸性肉芽肿…多灶性…三联症…全身播散…肺朗格汉斯细胞组织细胞增多症">
+        <div class="grid2" style="gap:10px" data-grid="">
+          <div class="pair"><h4>单灶</h4><ul style="padding-left:18px"><li>嗜酸性肉芽肿——最常见于儿童</li><li>好发颅骨、长骨、肋骨</li></ul></div>
+          <div class="pair"><h4>多灶</h4><ul style="padding-left:18px"><li>三联症：<strong>颅骨缺损 · 突眼 · 尿崩症</strong></li><li>颅骨缺损处可摸到柔软区域</li></ul></div>
+          <div class="pair"><h4>播散</h4><ul style="padding-left:18px"><li>多见于婴幼儿</li><li>皮疹、肝脾肿大、淋巴结肿大、骨髓受累</li></ul></div>
+          <div class="pair"><h4>肺局限</h4><ul style="padding-left:18px"><li>肺 LCH</li><li>多见于年轻吸烟者</li></ul></div>
+        </div>
+      </figure>
+      <p class="note">骨骼最常受累（尤其颅骨），还见于股骨、骨盆、肋骨；皮肤呈脂溢性皮炎样皮疹；垂体受累引起尿崩症。考点：主要考<strong>形态与标记</strong>，临床分型记住单灶／多灶／播散三种即可，不必背历史名称。</p>
+    </div>
+
+    <div class="module">
+      <h3>易诊断的三个理由与两个陷阱</h3>
+      <h4>为什么病理上相对容易诊断</h4>
+      <ol>
+        <li><strong>形态有辨识性</strong>——咖啡豆样核＋深核沟，加上丰富的嗜酸性粒细胞，在儿童骨病变／皮肤病变的背景里可直接指向本病</li>
+        <li><strong>标记特异</strong>——CD1a 与 Langerin 的组合特异性很高</li>
+        <li><strong>影像与临床配合</strong>——儿童颅骨溶骨性病变＋皮疹＋尿崩症，把鉴别范围缩得很小</li>
+      </ol>
+      <h4 style="margin-top:14px">两个陷阱</h4>
+      <ol>
+        <li>播散型可出现明显<strong>异形性与较多核分裂</strong>，容易被当作恶性</li>
+        <li>累及淋巴结时需与<strong>淋巴瘤</strong>鉴别——CD1a、Langerin 阳性可明确</li>
+      </ol>
+    </div>
+  </section>
+
+</div>
+
+<template id="share-cover"><svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512"><rect width="512" height="512" fill="#f4f7f8"></rect><ellipse cx="225" cy="262" rx="150" ry="128" fill="#f6e4e0" stroke="#e6c8c1" stroke-width="6"></ellipse><g transform="rotate(-18 225 258)"><ellipse cx="225" cy="258" rx="64" ry="46" fill="#6f5b8e"></ellipse><path d="M163 258 Q225 236 287 258" stroke="#f6e4e0" stroke-width="9" fill="none" stroke-linecap="round"></path></g><ellipse cx="388" cy="150" rx="34" ry="28" fill="#f3d2ca" stroke="#e6c8c1" stroke-width="4"></ellipse><ellipse cx="380" cy="146" rx="9" ry="6" fill="#6f5b8e" transform="rotate(-20 380 146)"></ellipse><ellipse cx="396" cy="152" rx="9" ry="6" fill="#6f5b8e" transform="rotate(15 396 152)"></ellipse><circle cx="376" cy="162" r="3.5" fill="#d46a5f"></circle><circle cx="392" cy="166" r="3.5" fill="#d46a5f"></circle><circle cx="384" cy="136" r="3.5" fill="#d46a5f"></circle><ellipse cx="120" cy="112" rx="40" ry="30" fill="#ddeeea" stroke="#bfe0da" stroke-width="4"></ellipse><ellipse cx="120" cy="112" rx="14" ry="10" fill="#0f766e"></ellipse><ellipse cx="136" cy="104" rx="10" ry="7" fill="#0f766e" opacity=".8"></ellipse><ellipse cx="106" cy="120" rx="9" ry="6" fill="#0f766e" opacity=".8"></ellipse><line x1="330" y1="392" x2="368" y2="368" stroke="#0f766e" stroke-width="7" stroke-linecap="round"></line><ellipse cx="390" cy="354" rx="26" ry="15" transform="rotate(-30 390 354)" fill="none" stroke="#0f766e" stroke-width="6"></ellipse><line x1="378" y1="344" x2="402" y2="366" stroke="#0f766e" stroke-width="3" opacity=".7"></line><circle cx="96" cy="396" r="10" fill="#d46a5f" opacity=".85"></circle><circle cx="126" cy="420" r="8" fill="#d46a5f" opacity=".65"></circle><circle cx="150" cy="400" r="6" fill="#d46a5f" opacity=".5"></circle></svg></template>
+
+</body></html>

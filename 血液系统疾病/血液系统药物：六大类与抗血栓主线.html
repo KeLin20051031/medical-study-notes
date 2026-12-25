@@ -1,0 +1,926 @@
+<!DOCTYPE html><html lang="zh-CN" data-recap-state="ok"><head><script>(function (measureRoot) {
+  var RESIZE = 'voice-recorder:resize';
+  var MEASURE = 'voice-recorder:measure';
+  var SCROLL = 'voice-recorder:scroll';
+  var STATE_ATTRIBUTE = 'data-recap-state';
+  var DEFAULT_STATE = 'ok';
+  var MEASURE_FALLBACK_DELAY = 120;
+  var pending = false;
+  var pendingTimer = null;
+  var lastHeight = 0;
+  var lastBackgroundColor;
+  var lastViewportHeight = window.innerHeight;
+  var expanding = 0;
+  var raf = window.requestAnimationFrame
+    || window.webkitRequestAnimationFrame
+    || function (callback) { return setTimeout(callback, 16); };
+
+  function readState() {
+    try {
+      return document.documentElement.getAttribute(STATE_ATTRIBUTE) || DEFAULT_STATE;
+    } catch (error) {
+      return DEFAULT_STATE;
+    }
+  }
+
+  function isBlankColor(color) {
+    return !color || color === 'transparent' || /^rgba\([^)]*,\s*0\s*\)$/.test(color);
+  }
+
+  function readBackgroundColor() {
+    try {
+      var elements = [document.body, document.documentElement];
+      for (var i = 0; i < elements.length; i += 1) {
+        if (!elements[i]) continue;
+        var color = getComputedStyle(elements[i]).backgroundColor;
+        if (isBlankColor(color)) continue;
+        // 半透明色无法直接作为外层底色，交给现有主题默认色兜底。
+        if (/^rgba\(/.test(color) && !/,\s*1\s*\)$/.test(color)) return '';
+        return color;
+      }
+    } catch (error) {
+      // 取色失败不影响高度同步。
+    }
+    return '';
+  }
+
+  function measure() {
+    pending = false;
+    if (pendingTimer) {
+      clearTimeout(pendingTimer);
+      pendingTimer = null;
+    }
+    var body = document.body;
+    if (!body) return;
+    var style = getComputedStyle(body);
+    var height = Math.ceil(Math.max(body.scrollHeight, body.offsetHeight)
+      + (parseFloat(style.marginTop) || 0) + (parseFloat(style.marginBottom) || 0));
+    // 纪要只量 body。html 的百分比高度会跟随 iframe，叠加内边距后会反复撑高。
+    if (measureRoot) {
+      // 图文网页还要包含折叠到 body 外的首尾边距和小数像素。
+      var root = document.documentElement;
+      var rootHeight = root.getBoundingClientRect ? root.getBoundingClientRect().height : root.offsetHeight;
+      height = Math.max(height, Math.ceil(rootHeight || 0));
+      // 例如 100vh 封面后还有正文，iframe 每次扩高都会让封面再变高。
+      var resizedByParent = window.innerHeight !== lastViewportHeight && window.innerHeight === lastHeight;
+      lastViewportHeight = window.innerHeight;
+      expanding = resizedByParent && height > lastHeight ? expanding + 1 : 0;
+    }
+    var backgroundColor = readBackgroundColor();
+    if (height <= 0 || (height === lastHeight && backgroundColor === lastBackgroundColor)) return;
+    lastHeight = height;
+    lastBackgroundColor = backgroundColor;
+    var layout = {
+      type: RESIZE,
+      height: height,
+      backgroundColor: backgroundColor,
+      state: readState(),
+    };
+    if (expanding >= 2) layout.useViewportHeight = true;
+    window.parent.postMessage(layout, '*');
+  }
+
+  function reportHeight() {
+    if (pending) return;
+    pending = true;
+    // rAF 在后台标签或被节流时可能长期不触发，用定时器兜底解锁，避免闩锁永久卡住。
+    pendingTimer = setTimeout(measure, MEASURE_FALLBACK_DELAY);
+    raf(measure);
+  }
+
+  window.addEventListener('message', function (event) {
+    if (event.source !== window.parent || !event.data || event.data.type !== MEASURE) return;
+    lastHeight = 0;
+    reportHeight();
+  });
+
+  function scrollToAnchor(hash) {
+    if (window.parent === window || !hash || hash.charAt(0) !== '#') return;
+    // 保留原生导航，直接读取浏览器选中的目标；ID 编码、旧式 name 和 :target 语义均由浏览器处理。
+    var target = document.querySelector(':target');
+    if (!target) {
+      var name = hash.slice(1);
+      try { name = decodeURIComponent(name); } catch (error) { /* 保留非标准编码的 ID。 */ }
+      if (name && name.toLowerCase() !== 'top') return;
+    }
+    if (target && !target.getClientRects().length) return;
+    // :target 或正文 hashchange 处理可能展开内容，先同步高度，避免父页按旧高度截断坐标。
+    measure();
+    // 使用正文文档坐标：原生导航可能先滚动旧尺寸的 iframe，全文扩高后内部滚动会归零。
+    var top = target ? target.getBoundingClientRect().top + (window.pageYOffset || 0) : 0;
+    if (target) top -= parseFloat(getComputedStyle(target).scrollMarginTop) || 0;
+    if (!isFinite(top)) return;
+    window.parent.postMessage({ type: SCROLL, top: Math.max(0, top) }, '*');
+  }
+
+  if (document.addEventListener) {
+    document.addEventListener('click', function (event) {
+      if (event.defaultPrevented || event.button !== 0
+        || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+      var link = event.target;
+      while (link && (!link.tagName || link.tagName.toLowerCase() !== 'a')) link = link.parentNode;
+      if (!link || window.parent === window) return;
+      var previousURL = window.location.href;
+      // 捕获阶段只观察。等正文的 document/window 委托及默认动作完成后再检查是否被取消。
+      setTimeout(function () {
+        if (event.defaultPrevented || window.location.href !== previousURL || link.hasAttribute('download')) return;
+        var base = document.querySelector('base[target]');
+        var target = link.getAttribute('target') || (base && base.getAttribute('target'));
+        if (target && target.toLowerCase() !== '_self') return;
+        var href = link.href;
+        if (typeof href !== 'string' || href !== previousURL) return;
+        var separator = href.indexOf('#');
+        // 只补同一 URL 的重复点击；新的 fragment 由原生导航和 hashchange 处理。
+        if (separator >= 0) scrollToAnchor(href.slice(separator));
+      }, 0);
+    }, true);
+  }
+  window.addEventListener('hashchange', function () {
+    var href = window.location.href;
+    setTimeout(function () {
+      if (window.location.href !== href) return;
+      var separator = href.indexOf('#');
+      // location.hash 无法区分没有 fragment 和空 #；前者保留浏览器的历史位置恢复。
+      if (separator >= 0) scrollToAnchor(href.slice(separator));
+    }, 0);
+  });
+
+  function watchImages() {
+    var images = document.images || [];
+    for (var i = 0; i < images.length; i += 1) {
+      if (images[i].complete || !images[i].addEventListener) continue;
+      images[i].addEventListener('load', reportHeight);
+      images[i].addEventListener('error', reportHeight);
+    }
+  }
+
+  function observe() {
+    if (window.ResizeObserver) {
+      var sizeObserver = new ResizeObserver(reportHeight);
+      sizeObserver.observe(document.documentElement);
+      if (document.body) sizeObserver.observe(document.body);
+    }
+    if (window.MutationObserver) {
+      // 子树变化也要观察：未标注宽高的图片和异步样式都会改变正文高度。
+      new MutationObserver(reportHeight).observe(document.documentElement, {
+        attributes: true,
+        attributeFilter: ['class', 'style', 'data-theme'],
+        childList: true,
+        subtree: true,
+      });
+    }
+    if (window.matchMedia) {
+      var theme = window.matchMedia('(prefers-color-scheme: dark)');
+      if (theme.addEventListener) theme.addEventListener('change', reportHeight);
+      else if (theme.addListener) theme.addListener(reportHeight);
+    }
+    watchImages();
+    reportHeight();
+    if (document.fonts && document.fonts.ready && document.fonts.ready.then) {
+      document.fonts.ready.then(reportHeight);
+    }
+  }
+
+  if (document.readyState === 'loading' && document.addEventListener) {
+    document.addEventListener('DOMContentLoaded', observe);
+  } else {
+    observe();
+  }
+  window.addEventListener('load', reportHeight);
+  window.addEventListener('resize', reportHeight);
+})(false);</script>
+<meta charset="utf-8">
+<meta content="width=device-width, initial-scale=1" name="viewport">
+<meta content="substantive" name="content-status">
+<title>血液系统药物：六大类与抗血栓主线</title>
+<meta content="doc" name="artifact-kind">
+<noscript><style>#toc{display:block;position:static;box-shadow:none;max-height:none}</style></noscript>
+<style>
+:root{
+  --font:-apple-system,BlinkMacSystemFont,"PingFang SC","Hiragino Sans GB","Microsoft YaHei","Segoe UI",Roboto,sans-serif;
+  --page-bg:#eef3f6; --surface:#ffffff; --surface-2:#f5f9fb; --text:#16262e; --muted:#5b6f7a;
+  --accent:#0e7490; --accent-strong:#0a5d74; --accent-soft:#e2f0f5; --accent-bd:#b7d9e2; --accent-contrast:#ffffff;
+  --border:#d8e2e8; --border-strong:#bccbd3;
+  --red:#c2453c; --red-soft:#faecea; --red-bd:#e6c3bf; --red-contrast:#ffffff;
+  --slate:#5f7484; --slate-soft:#edf1f4; --slate-bd:#d2dde4;
+  --ok:#177a4c; --ok-soft:#e6f4ec; --ok-bd:#bfe0cd;
+  --warn:#8a6414; --warn-soft:#f9f1dc; --warn-bd:#e3d2a4;
+  --bad:#b13a30; --bad-soft:#faecea; --bad-bd:#e6c3bf;
+  --radius:14px;
+}
+@media (prefers-color-scheme: dark){
+  :root{
+    --page-bg:#101a20; --surface:#18252c; --surface-2:#1d2b33; --text:#e7eef2; --muted:#93a7b1;
+    --accent:#4cc3dd; --accent-strong:#82d5e8; --accent-soft:#12333f; --accent-bd:#27566a; --accent-contrast:#07222a;
+    --border:#2c3d47; --border-strong:#3b505c;
+    --red:#e69088; --red-soft:#3a2322; --red-bd:#673b37; --red-contrast:#33201e;
+    --slate:#a9bcc9; --slate-soft:#232f38; --slate-bd:#3c4e59;
+    --ok:#7fd6a6; --ok-soft:#16342a; --ok-bd:#2c5545;
+    --warn:#e0bd7d; --warn-soft:#372d18; --warn-bd:#5e4d29;
+    --bad:#e69088; --bad-soft:#3a2322; --bad-bd:#673b37;
+  }
+}
+*{box-sizing:border-box;margin:0;padding:0}
+html{color-scheme:light dark;scroll-behavior:smooth}
+@media (prefers-reduced-motion: reduce){html{scroll-behavior:auto}}
+html,body{background-color:var(--page-bg)}
+body{font-family:var(--font);color:var(--text);font-size:16px;line-height:1.72;padding:0 16px 90px}
+[id]{scroll-margin-top:80px}
+a{color:var(--accent)}
+a:focus-visible,button:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+p{margin:8px 0}
+.muted{color:var(--muted)}
+.small{font-size:12.5px}
+.center{text-align:center}
+.hl{color:var(--accent-strong);font-weight:600}
+@media (prefers-color-scheme: dark){.hl{color:var(--accent-strong)}}
+ul.list{margin:6px 0 10px 20px}
+ul.list li{margin:4px 0}
+
+/* 顶栏与目录 */
+.topbar{position:sticky;top:0;z-index:60;background:var(--surface);border-bottom:1px solid var(--border)}
+@media (min-width:720px){.topbar{background:var(--surface)}}
+.topbar-inner{max-width:860px;margin:0 auto;display:flex;align-items:center;justify-content:space-between;gap:12px;padding:10px 16px}
+.brand{display:flex;align-items:center;gap:8px;font-weight:700;font-size:14.5px;letter-spacing:.02em}
+.brand-dot{width:9px;height:9px;border-radius:3px;background:var(--accent);flex:none}
+#tocToggle{display:flex;align-items:center;gap:6px;border:1px solid var(--border-strong);background:var(--surface-2);color:var(--text);border-radius:10px;padding:6px 12px;font-size:13.5px;font-family:var(--font);cursor:pointer}
+#tocToggle:hover{border-color:var(--accent);color:var(--accent)}
+#toc{display:none;position:absolute;left:0;right:0;top:100%;background:var(--surface);border-bottom:1px solid var(--border);box-shadow:0 18px 44px rgba(10,30,40,.16);max-height:min(62vh,540px);overflow:auto}
+#toc.open{display:block}
+.toc-inner{max-width:860px;margin:0 auto;padding:16px 18px 20px;display:grid;grid-template-columns:1fr;gap:16px 28px}
+@media (min-width:720px){.toc-inner{grid-template-columns:1fr 1fr}}
+.toc-part .tp{display:block;font-size:11.5px;font-weight:800;letter-spacing:.14em;color:var(--accent);margin-bottom:4px}
+.toc-part a{display:block;padding:4px 8px;margin-left:-8px;border-radius:8px;color:var(--text);text-decoration:none;font-size:14px}
+.toc-part a.sub{padding-left:20px;margin-left:-8px;color:var(--muted);font-size:13.5px}
+.toc-part a:hover{background:var(--surface-2);color:var(--accent)}
+.toc-part a.active{background:var(--accent-soft);color:var(--accent-strong);font-weight:600}
+#prog{position:absolute;left:0;bottom:-1px;height:2px;width:0;background:var(--accent);transition:width .1s linear}
+
+/* 头部 */
+.hero{padding:34px 0 6px;max-width:760px}
+.kicker{font-size:12.5px;font-weight:700;letter-spacing:.18em;color:var(--accent);margin-bottom:8px}
+h1{font-size:clamp(26px,5.4vw,34px);line-height:1.28;letter-spacing:.01em}
+.lead{margin-top:10px;color:var(--muted);font-size:15px;max-width:660px}
+
+/* Part 分区 */
+.part{display:flex;align-items:center;gap:12px;margin:42px 0 10px}
+.part .no{font-size:11.5px;font-weight:800;letter-spacing:.1em;color:var(--accent);background:var(--accent-soft);border:1px solid var(--accent-bd);padding:3px 10px;border-radius:999px;white-space:nowrap}
+.part h2{font-size:20px;font-weight:800}
+.part .rule{flex:1;height:1px;background:var(--border)}
+
+/* 模块卡片 */
+.card{background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);padding:20px 18px;margin:14px 0}
+@media (min-width:720px){.card{padding:24px 28px}}
+.card>h3{font-size:19px;font-weight:800;margin-bottom:8px;letter-spacing:.01em}
+.card>h3 .num{color:var(--accent);font-size:14px;margin-right:8px;font-variant-numeric:tabular-nums}
+.card h4{font-size:16px;font-weight:700;margin:20px 0 6px;padding-left:10px;border-left:3px solid var(--accent)}
+.card.pending{background:transparent;border-style:dashed;color:var(--muted)}
+.card.pending h3 .num{color:var(--muted)}
+
+/* 图形容器 */
+figure.viz{margin:16px 0 6px;border:1px solid var(--border);border-radius:12px;background:var(--surface-2);padding:14px 12px}
+figure.viz>*{margin:0}
+.scroll-x{overflow-x:auto;-webkit-overflow-scrolling:touch}
+
+/* 通用节点 / 箭头 */
+.fnode{background:var(--surface);border:1px solid var(--border);border-radius:10px;padding:7px 11px;font-size:13.5px;text-align:center;line-height:1.45}
+.fnode small{display:block;font-size:11.5px;color:var(--muted);font-weight:400;margin-top:2px}
+.fnode.fin{background:var(--red-soft);border-color:var(--red-bd);color:var(--red);font-weight:600}
+.fnode.good{background:var(--ok-soft);border-color:var(--ok-bd);color:var(--ok);font-weight:600}
+.fnode.act{background:var(--accent-soft);border-color:var(--accent-bd);color:var(--accent-strong);font-weight:600}
+.farr{display:flex;flex-direction:column;align-items:center;justify-content:center;color:var(--accent);font-size:15px;line-height:1.15;padding:2px 4px;text-align:center}
+.farr small{font-size:11px;color:var(--muted);line-height:1.3}
+.hchain{display:flex;align-items:stretch;justify-content:center;gap:6px;flex-wrap:wrap}
+
+/* 框架图 */
+.fm-row{display:flex;flex-wrap:wrap;justify-content:center;gap:8px}
+.fm-chip{position:relative;border:1px solid var(--border);border-radius:999px;padding:6px 14px;font-size:14px;background:var(--surface)}
+.fm-chip.main{background:var(--accent);border-color:var(--accent);color:var(--accent-contrast);font-weight:700}
+.fm-badge{position:absolute;top:-10px;right:-8px;font-size:10.5px;font-weight:700;background:var(--red);color:var(--red-contrast);padding:1px 7px;border-radius:999px}
+.fm-chip.hot{background:var(--accent-soft);border-color:var(--accent-bd);color:var(--accent-strong);font-weight:600}
+.fm-link{display:flex;flex-direction:column;align-items:center;margin:6px 0}
+.fm-link::before,.fm-link::after{content:"";width:2px;height:12px;background:var(--border-strong)}
+.fm-link span{font-size:12px;color:var(--muted);padding:2px 0}
+
+/* 两种血栓对比 */
+.duo{display:grid;gap:12px}
+@media (min-width:640px){.duo{grid-template-columns:1fr 1fr}}
+.duo-col{border:1px solid;border-radius:12px;padding:12px}
+.duo-col.red{background:var(--red-soft);border-color:var(--red-bd)}
+.duo-col.slate{background:var(--slate-soft);border-color:var(--slate-bd)}
+.duo-head{display:flex;align-items:center;gap:8px;font-weight:700;font-size:15px}
+.glyph{width:46px;height:27px;flex:none}
+.duo-sub{font-size:12px;color:var(--muted);margin:2px 0 8px}
+.duo-col .steps{display:flex;flex-direction:column}
+.duo-col .fnode{width:100%}
+.mapband{display:grid;gap:10px;margin-top:14px}
+@media (min-width:640px){.mapband{grid-template-columns:repeat(3,1fr)}}
+.mchip{border:1px solid var(--border);border-radius:10px;padding:9px 11px;background:var(--surface);font-size:13px;line-height:1.5}
+.dot{display:inline-block;width:9px;height:9px;border-radius:50%;margin-right:4px;vertical-align:1px}
+.dot.r{background:var(--red)} .dot.s{background:var(--slate)}
+
+/* 凝血链 */
+.cg{display:flex;flex-direction:column}
+.cg-node{background:var(--surface);border:1.5px solid var(--border-strong);border-radius:10px;padding:8px 12px;text-align:center;font-size:14.5px;font-weight:600;width:100%;max-width:440px;margin:0 auto;line-height:1.5}
+.cg-node .ss{display:block;font-size:12px;color:var(--muted);font-weight:400}
+.cg-node.fin{background:var(--red-soft);border-color:var(--red-bd);color:var(--red)}
+.cg-note{max-width:440px;width:100%;margin:5px auto 0;background:var(--accent-soft);border:1px dashed var(--accent-bd);border-radius:9px;padding:5px 10px;font-size:12.5px;line-height:1.55}
+.tri{color:var(--accent);font-weight:800;margin-right:4px}
+
+/* 时间线 */
+.evo{display:grid;gap:10px}
+.evo-item{background:var(--surface);border:1px solid var(--border);border-radius:12px;padding:12px 14px;font-size:13.5px}
+.era{display:inline-block;font-size:11.5px;font-weight:800;color:var(--accent);background:var(--accent-soft);padding:1px 9px;border-radius:999px;margin-bottom:6px;letter-spacing:.06em}
+.evo-item b{display:block;font-size:15px;margin-bottom:3px}
+.evo-item p{margin:0}
+@media (min-width:660px){
+  .evo{grid-template-columns:repeat(3,1fr);gap:12px}
+}
+
+/* 时间窗 */
+.tw-bar{display:flex;height:38px;border-radius:9px;overflow:hidden;border:1px solid var(--border-strong);font-size:12.5px;font-weight:600}
+.tw-in{flex:2;display:flex;align-items:center;justify-content:center;background:var(--ok-soft);color:var(--ok);padding:0 6px;text-align:center}
+.tw-out{flex:3;display:flex;align-items:center;justify-content:center;background:var(--bad-soft);color:var(--bad);padding:0 6px;text-align:center}
+.tw-scale{display:flex;justify-content:space-between;font-size:11.5px;color:var(--muted);margin-top:4px}
+
+/* 抗血小板分类 */
+.ap-grid{display:grid;gap:12px}
+@media (min-width:680px){.ap-grid{grid-template-columns:1fr 1fr}}
+.ap-item{border:1px solid var(--border);border-radius:12px;padding:12px 14px;background:var(--surface);font-size:13.5px}
+.ap-item.main{border-color:var(--accent-bd)}
+.ap-item p{margin:4px 0}
+.tag{font-size:11.5px;font-weight:800;letter-spacing:.08em;color:var(--accent)}
+.ap-name{font-weight:700;font-size:15px;margin:2px 0 5px}
+.pathline{margin-top:8px;background:var(--accent-soft);border:1px solid var(--accent-bd);border-radius:8px;padding:6px 9px;font-size:12.5px;line-height:1.55}
+.badge{display:inline-block;font-size:11.5px;font-weight:600;background:var(--bad-soft);color:var(--bad);border:1px solid var(--bad-bd);border-radius:999px;padding:0 8px;margin-right:6px}
+
+/* 小结条 */
+.strip{margin:16px 0;background:var(--accent-soft);border:1px solid var(--accent-bd);border-radius:12px;padding:12px 16px;font-size:14.5px}
+.strip b{color:var(--accent-strong)}
+
+/* 洞察 */
+.insight{margin-top:16px;background:var(--surface-2);border-left:3px solid var(--accent);border-radius:0 10px 10px 0;padding:10px 14px;font-size:13.5px;color:var(--text)}
+.insight .tag{display:block;font-size:12px;font-weight:800;letter-spacing:.06em;color:var(--accent);margin-bottom:4px}
+.insight p{margin:0}
+
+/* 维生素K */
+.vk-grid{display:grid;gap:10px;margin-top:10px}
+@media (min-width:620px){.vk-grid{grid-template-columns:repeat(3,1fr)}}
+.vk-card{background:var(--surface);border:1px solid var(--border);border-radius:10px;padding:10px 12px;font-size:13px;line-height:1.55}
+.vk-card b{display:block;margin-bottom:2px}
+.vk-card span{color:var(--muted)}
+
+/* 缺铁链 */
+.ir-src{display:grid;grid-template-columns:1fr 1fr;gap:10px;max-width:440px;margin:0 auto;width:100%}
+.ir-src .fnode{width:100%}
+.cg .ir-src{margin:0 auto}
+.chain-wrap{display:flex;flex-direction:column;max-width:440px;margin:0 auto;width:100%}
+
+/* 补铁交互 */
+.fe-groups{display:grid;gap:12px;margin-top:6px}
+@media (min-width:640px){.fe-groups{grid-template-columns:1fr 1fr 1fr}}
+.fe-gt{display:inline-block;font-size:12px;font-weight:700;padding:1px 9px;border-radius:999px;margin-bottom:7px}
+.fe-gt.ok{background:var(--ok-soft);color:var(--ok)}
+.fe-gt.warn{background:var(--warn-soft);color:var(--warn)}
+.fe-gt.bad{background:var(--bad-soft);color:var(--bad)}
+.fe-chips{display:flex;flex-wrap:wrap;gap:6px}
+.chip{border:1px solid var(--border-strong);background:var(--surface);color:var(--text);border-radius:999px;padding:5px 12px;font-size:13.5px;font-family:var(--font);cursor:pointer}
+.chip:hover{border-color:var(--accent);color:var(--accent)}
+.chip.sel-ok{background:var(--ok-soft);border-color:var(--ok);color:var(--ok);font-weight:700}
+.chip.sel-warn{background:var(--warn-soft);border-color:var(--warn);color:var(--warn);font-weight:700}
+.chip.sel-bad{background:var(--bad-soft);border-color:var(--bad);color:var(--bad);font-weight:700}
+.fe-result{margin-top:14px;border-radius:10px;border:1px solid var(--border);background:var(--surface-2);padding:10px 12px;font-size:14px;min-height:44px}
+.fe-result.ok{background:var(--ok-soft);border-color:var(--ok-bd)}
+.fe-result.warn{background:var(--warn-soft);border-color:var(--warn-bd)}
+.fe-result.bad{background:var(--bad-soft);border-color:var(--bad-bd)}
+
+/* 对照表 */
+table.tbl{width:100%;min-width:620px;border-collapse:collapse;font-size:14px}
+.tbl th{font-size:13px;font-weight:700;color:var(--muted);text-align:left;border-bottom:2px solid var(--border-strong);padding:8px 10px;white-space:nowrap}
+.tbl td{border-bottom:1px solid var(--border);padding:8px 10px;vertical-align:top}
+.tbl td:first-child{font-weight:600;white-space:nowrap;color:var(--muted);font-size:13px}
+
+/* 代血浆谱 */
+.pl-spec{display:flex;border-radius:10px;overflow:hidden;border:1px solid var(--border-strong)}
+.pl-seg{flex:1;padding:10px 8px;text-align:center;font-size:12.5px;line-height:1.5;display:flex;flex-direction:column;justify-content:center;gap:2px}
+.pl-seg b{font-size:13.5px}
+.pl-seg span{color:var(--muted);font-size:11.5px}
+.pl-seg.low{background:var(--accent-soft)}
+.pl-seg.mid{background:var(--surface)}
+.pl-seg.high{background:var(--slate-soft)}
+</style>
+<style id="recording-agent-mobile-safety">
+/* Component-name-agnostic mobile safety net.
+   Structural guarantees are expressed against CSS Grid/Flex behaviour and
+   generic attribute hooks rather than a fixed class vocabulary, so generating
+   models may invent component names freely for any recording type. */
+*, *::before, *::after { box-sizing: border-box; }
+html { width: 100%; min-width: 0; -webkit-text-size-adjust: 100%; text-size-adjust: 100%; }
+body { width: 100%; min-width: 0; margin: 0; overflow-wrap: break-word; }
+main, header, footer, nav, section, article, aside, figure, div, ul, ol, li, dl, dd, details { min-width: 0; }
+img, picture, video, canvas, svg { display: block; max-width: 100%; height: auto; }
+pre, code, kbd, samp { max-width: 100%; overflow-wrap: anywhere; word-break: break-word; }
+h1, h2, h3, h4, h5, h6, p, li, td, th, dt, dd, blockquote, figcaption { overflow-wrap: anywhere; }
+input, textarea, select, button { max-width: 100%; font: inherit; }
+/* Any table gets a scroll container by intent or by generic hook. */
+.table-scroll, .table-wrap, .matrix-wrap, [data-table-scroll], [data-scroll-x] {
+  max-width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch;
+}
+.table-scroll > table, .table-wrap > table, .matrix-wrap > table,
+[data-table-scroll] > table, [data-scroll-x] > table { margin: 0; }
+/* Numbered step rows: keep body copy out of the counter track. */
+.step-item, [data-step-item] { grid-template-columns: 32px minmax(0, 1fr) !important; }
+.step-item::before, [data-step-item]::before { grid-column: 1 !important; grid-row: 1 !important; }
+.step-item > :empty, [data-step-item] > :empty { display: none !important; }
+.step-item > *, [data-step-item] > * { grid-column: 2 !important; min-width: 0 !important; }
+.data-value, .metric-value, [data-value] { max-width: 100%; font-variant-numeric: tabular-nums; }
+/* A single surviving child of ANY grid spans the full row. Applied to every
+   element that declares a grid, so unknown component names are covered too. */
+[class*="grid"] > :only-child,
+[class*="board"] > :only-child,
+[class*="cluster"] > :only-child,
+[class*="row"] > :only-child,
+[class*="split"] > :only-child,
+[class*="cols"] > :only-child,
+[class*="columns"] > :only-child,
+[class*="layout"] > :only-child,
+[class*="panel"] > :only-child,
+[data-grid] > :only-child,
+[data-cols] > :only-child {
+  grid-column: 1 / -1 !important;
+  width: 100% !important;
+}
+@media (max-width: 600px) {
+  body { font-size: 14.5px !important; line-height: 1.62 !important; }
+  :where(body > main, body > .report-shell, body > .report, body > .container, body > [data-shell]) {
+    width: calc(100% - 40px) !important;
+    max-width: 100% !important;
+    margin-inline: auto !important;
+  }
+  h1 { font-size: 29px !important; line-height: 1.22 !important; letter-spacing: 0 !important; }
+  h2 { font-size: 22px !important; line-height: 1.3 !important; letter-spacing: 0 !important; }
+  h3 { font-size: 16px !important; line-height: 1.42 !important; letter-spacing: 0 !important; }
+  /* Generic collapse: every multi-column grid becomes single column unless it
+     explicitly opts into staying paired (data-keep-columns) or is a table. */
+  [class*="grid"]:not([data-keep-columns]),
+  [class*="board"]:not([data-keep-columns]),
+  [class*="split"]:not([data-keep-columns]),
+  [class*="cols"]:not([data-keep-columns]),
+  [class*="columns"]:not([data-keep-columns]),
+  [class*="layout"]:not([data-keep-columns]),
+  [data-grid]:not([data-keep-columns]) {
+    grid-template-columns: minmax(0, 1fr) !important;
+  }
+  /* Compact numeric clusters may stay two-up, but a trailing odd card must
+     span both columns so no empty half-row is left on narrow screens. */
+  [data-keep-columns] { grid-template-columns: repeat(2, minmax(0, 1fr)) !important; }
+  [data-keep-columns] > :last-child:nth-child(odd) { grid-column: 1 / -1 !important; }
+  [data-span-all], [data-value-kind="formula"], [data-value-kind="range"] { grid-column: 1 / -1 !important; }
+  /* Horizontal flows become vertical. */
+  [class*="flow"], [class*="chain"], [class*="timeline"] { flex-direction: column !important; }
+  [class*="arrow"] { transform: rotate(90deg); min-height: 16px !important; }
+  table { font-size: 12.5px; }
+  th, td { padding: 9px 8px !important; }
+  nav { max-width: 100%; }
+  nav[data-scrollable] { overflow-x: auto; overscroll-behavior-inline: contain; scrollbar-width: thin; }
+  button, summary, [role="button"] { min-width: 44px; min-height: 44px; }
+  nav a { display: inline-flex; min-width: 44px; min-height: 44px; padding: 6px 10px !important; align-items: center; justify-content: center; font-size: 12.5px !important; }
+}
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { scroll-behavior: auto !important; animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important; }
+}
+</style>
+<style id="recording-agent-first-viewport-safety">
+body > :first-child { margin-top: 0 !important; }
+:where(body, body > main, [class*="shell"], [class*="container"]) > :where(
+  [class*="hero"], [class*="cover"], [data-hero]
+):first-child {
+  min-height: auto !important;
+  max-height: none !important;
+  margin-top: 0 !important;
+  padding-top: min(40px, 8vw) !important;
+}
+@media (max-width: 600px) {
+  :where(body, body > main, [class*="shell"], [class*="container"]) > :where(
+    [class*="hero"], [class*="cover"], [data-hero]
+  ):first-child { padding-top: 20px !important; }
+}
+</style>
+<style>@media (max-width:600px){body > main{width:100% !important;max-width:100% !important;margin-left:0 !important;margin-right:0 !important}}</style></head>
+<body>
+<header class="topbar">
+<div class="topbar-inner">
+<div class="brand"><span class="brand-dot"></span>血液系统药物 · 纪要</div>
+<button aria-controls="toc" aria-expanded="false" id="tocToggle"><span>展开目录</span></button>
+</div>
+<nav aria-label="页面目录" id="toc">
+<div class="toc-inner" data-grid="">
+<div class="toc-part">
+<span class="tp">01 总览框架</span>
+<a href="#overview">1.1 六大类与五驾马车</a>
+<a href="#thrombus-types">1.2 两种血栓，两种对策</a>
+</div>
+<div class="toc-part">
+<span class="tp">02 抗血栓药物</span>
+<a href="#coag">2.1 抗凝血药·总机制</a>
+<a class="sub" href="#heparin">肝素</a>
+<a class="sub" href="#lmwh">低分子肝素</a>
+<a class="sub" href="#warfarin">华法林（香豆素类）</a>
+<a class="sub" href="#dic-insight">DIC 时的抗凝反思</a>
+<a class="sub" href="#novel-anticoag">新型口服抗凝药</a>
+<a href="#fibrinolysis">2.2 纤溶药·通路</a>
+<a class="sub" href="#thrombolytics">三代溶栓药</a>
+<a class="sub" href="#time-window">时间窗：约 3 小时</a>
+<a href="#antiplatelet">2.3 抗血小板药</a>
+</div>
+<div class="toc-part">
+<span class="tp">03 止血与抗贫血</span>
+<a href="#vitamin-k">3.1 促凝血药·维生素K</a>
+<a href="#anemia">3.2 抗贫血药·分型与治疗</a>
+<a href="#iron">3.3 缺铁性贫血·补铁规则</a>
+</div>
+<div class="toc-part">
+<span class="tp">04 扩容与待讲</span>
+<a href="#plasma">4.1 血容量扩充剂·代血浆</a>
+<a href="#pending">4.2 抗肿瘤药物（待讲）</a>
+</div>
+</div>
+</nav>
+<div id="prog"></div>
+</header>
+<main>
+<section class="hero">
+<p class="kicker">药理学 · 课堂纪要</p>
+<h1>血液系统药物：六大类与抗血栓主线</h1>
+<p class="lead">六大类中，抗凝、纤溶、抗血小板三类构成抗血栓药，是心脑血管疾病治疗"五驾马车"之一。本篇按"机制 → 代表药 → 用药要点"整理；点右上角「目录」可展开分级导航、点击跳转。</p>
+</section>
+<div class="part"><span class="no">PART 01</span><h2>总览框架</h2><span class="rule"></span></div>
+<section class="card" data-spy="" id="overview">
+<h3><span class="num">1.1</span>六大类与五驾马车</h3>
+<p>血液系统药物分<strong>六大类</strong>：抗凝血药、纤溶药、抗血小板药、促凝血药、抗贫血药、血容量扩充剂。前三类有共同架构——<span class="hl">抗血栓药物</span>。心脑血管疾病是第一大慢病，其治疗概括为"五驾马车"：<strong>降压、降糖、调脂、抗血栓、患者宣教</strong>。抗血栓药物由此融入心脑血管治疗，是本课重点所在。</p>
+<figure class="viz" data-visual-id="framework-map" data-visual-relation="六大类中前三类构成抗血栓药，抗血栓居心脑血管治疗五驾马车之一" data-visual-source="血液系统药物分成六大类……五驾马车，分别是降压、降糖、调脂、抗血栓、患者宣教" data-visual-title="六大类与五驾马车框架" data-visual-type="分类结构图">
+<div class="fm-row">
+<div class="fm-chip">降压</div>
+<div class="fm-chip">降糖</div>
+<div class="fm-chip">调脂</div>
+<div class="fm-chip main">抗血栓<span class="fm-badge">重点</span></div>
+<div class="fm-chip">患者宣教</div>
+</div>
+<div class="fm-link"><span>由六大类中的前三类构成</span></div>
+<div class="fm-row">
+<div class="fm-chip hot">抗凝血药</div>
+<div class="fm-chip hot">纤溶药</div>
+<div class="fm-chip hot">抗血小板药</div>
+<div class="fm-chip">促凝血药</div>
+<div class="fm-chip">抗贫血药</div>
+<div class="fm-chip">血容量扩充剂</div>
+</div>
+</figure>
+</section>
+<section class="card" data-spy="" id="thrombus-types">
+<h3><span class="num">1.2</span>两种血栓，两种对策</h3>
+<figure class="viz" data-visual-id="thrombus-two-types" data-visual-relation="红色血栓：血流变慢→纤维蛋白网罗红细胞→静脉·突然发生；白色血栓：内皮损伤→血小板聚集失控→动脉·进行性；抗凝抗红、抗血小板抗白、纤溶溶刚生成血栓" data-visual-source="红色血栓是在血液流速变慢的时候……白色血栓……抗凝药物影响纤维蛋白的形成……纤溶药物则溶解刚刚生成的血栓" data-visual-title="两种血栓机制与药物靶点" data-visual-type="对比示意图">
+<div class="duo" data-grid="">
+<div class="duo-col red">
+<div class="duo-head">
+<svg aria-hidden="true" class="glyph" viewBox="0 0 52 30"><rect fill="none" height="12" opacity=".4" rx="6" stroke="currentColor" stroke-width="2" width="48" x="2" y="9"></rect><circle cx="22" cy="15" fill="var(--red)" r="4.2"></circle><circle cx="29.5" cy="13.5" fill="var(--red)" r="4.2"></circle><circle cx="26" cy="20" fill="var(--red)" opacity=".85" r="4.2"></circle></svg>
+<span>红色血栓</span>
+</div>
+<div class="duo-sub">静脉系统 · 突然发生 · 随血流游走</div>
+<div class="steps">
+<div class="fnode">血流流速变慢<small>心缩减慢 · 血管弹性差 · 黏稠度高 · 受压</small></div>
+<div class="farr">↓</div>
+<div class="fnode">纤维蛋白交织成网</div>
+<div class="farr">↓</div>
+<div class="fnode">网罗大量红细胞，栓子越滚越大</div>
+<div class="farr">↓</div>
+<div class="fnode">随血流卡住即堵——塞到哪里、哪里发作</div>
+</div>
+</div>
+<div class="duo-col slate">
+<div class="duo-head">
+<svg aria-hidden="true" class="glyph" viewBox="0 0 52 30"><rect fill="none" height="12" opacity=".4" rx="6" stroke="currentColor" stroke-width="2" width="48" x="2" y="9"></rect><circle cx="36" cy="15" fill="var(--slate)" r="3"></circle><circle cx="41" cy="13" fill="var(--slate)" r="3"></circle><circle cx="41" cy="18" fill="var(--slate)" opacity=".85" r="3"></circle><circle cx="45.5" cy="15.5" fill="var(--slate)" opacity=".7" r="2.6"></circle><circle cx="31.5" cy="15.5" fill="var(--slate)" opacity=".55" r="2.4"></circle></svg>
+<span>白色血栓</span>
+</div>
+<div class="duo-sub">动脉系统 · 进行性发展 · 原位增大</div>
+<div class="steps">
+<div class="fnode">血管内皮损伤</div>
+<div class="farr">↓</div>
+<div class="fnode">血小板粘附聚集，修补伤口</div>
+<div class="farr">↓</div>
+<div class="fnode">调控异常：补完仍继续聚集</div>
+<div class="farr">↓</div>
+<div class="fnode">原位不断增大，堵死血管</div>
+</div>
+</div>
+</div>
+<div class="mapband" data-grid="">
+<div class="mchip"><span class="dot r"></span><b>抗凝药</b>　阻止纤维蛋白形成 → 对抗红色血栓</div>
+<div class="mchip"><span class="dot s"></span><b>抗血小板药</b>　抑制粘附聚集 → 对抗白色血栓</div>
+<div class="mchip"><span class="dot r"></span><span class="dot s"></span><b>纤溶药</b>　溶解刚生成的血栓（两类皆可）</div>
+</div>
+</figure>
+<p class="muted small">形成机制完全不同——一个在"血流速度"，一个在"内皮调节"。分清类型，才能选对药物。</p>
+</section>
+<div class="part"><span class="no">PART 02</span><h2>抗血栓药物</h2><span class="rule"></span></div>
+<section class="card" data-spy="" id="coag">
+<h3><span class="num">2.1</span>抗凝血药：阻断纤维蛋白骨架</h3>
+<p>抗凝血药是通过影响凝血因子、阻止血液凝固过程的一类药物，最主要的两族是<strong>肝素类</strong>与<strong>香豆素类</strong>。已知凝血因子约 <span class="hl">12 种</span>：凝血因子激活<strong>凝血酶</strong>，凝血酶把纤维蛋白原变为<strong>纤维蛋白多聚体</strong>，再网络血细胞形成血栓、完成止血。抗凝血药阻止凝血因子与凝血酶的形成，掐断的正是<strong>红色血栓的骨架</strong>——它只抑制凝血过程，<span class="hl">对已形成的血栓没有纤溶作用</span>。完整凝血链条见凝血生理章节。</p>
+<figure class="viz" data-visual-id="coagulation-drug-map" data-visual-relation="凝血因子→Ⅹa→Ⅱa→纤维蛋白多聚体；华法林阻断因子成熟，肝素激活抗凝血酶，沙班抑制Ⅹa，达比加群酯/水蛭素抑制Ⅱa" data-visual-source="已知的凝血因子大约有12种……激活凝血酶……直接抑制凝血酶的药物……利伐沙班" data-visual-title="凝血过程与各类抗凝药作用位置" data-visual-type="机制示意">
+<div class="cg">
+<div class="cg-node">凝血因子 Ⅱ Ⅶ Ⅸ Ⅹ<span class="ss">依赖活性型维生素K · γ-羧化后成熟</span></div>
+<div class="cg-note"><span class="tri">▲</span><b>华法林</b>：抑制维生素K环氧化物还原酶，因子无法成熟（体内有效、体外无效）</div>
+<div class="farr">↓</div>
+<div class="cg-node">活化 Ⅹa</div>
+<div class="cg-note"><span class="tri">▲</span><b>沙班类</b>：直接抑制 Ⅹa（利伐沙班用得最多）</div>
+<div class="farr">↓</div>
+<div class="cg-node">凝血酶 Ⅱa</div>
+<div class="cg-note"><span class="tri">▲</span><b>肝素</b>：激活抗凝血酶，使 Ⅱa Ⅸ Ⅹ Ⅺ Ⅻ 活性中心失活（体内体外均有效）</div>
+<div class="cg-note"><span class="tri">▲</span><b>达比加群酯 / 水蛭素</b>：直接抑制凝血酶</div>
+<div class="farr">↓</div>
+<div class="cg-node">纤维蛋白原 → 纤维蛋白多聚体</div>
+<div class="farr">↓</div>
+<div class="cg-node fin">红色血栓骨架</div>
+</div>
+</figure>
+<h4 data-spy="" id="heparin">肝素</h4>
+<p>因最早在<strong>肝脏</strong>中发现而得名，现多为人工制备。理化特征：<span class="hl">负电、强酸性</span>。三个特点：</p>
+<ul class="list">
+<li>口服不吸收，<strong>只能注射</strong>起效；</li>
+<li><strong>体内、体外</strong>均有抗凝作用；</li>
+<li>起效快、失效也快，作用强。</li>
+</ul>
+<p><b>临床三用途：</b></p>
+<ul class="list">
+<li><strong>血栓栓塞性疾病的防治</strong>——注意是"防"：既防红色血栓形成，也防已有血栓（红、白皆可）继续扩大；</li>
+<li><strong>DIC 早期</strong>——弥漫性血管内凝血早期处于凝血功能亢进阶段，此时用肝素抑制凝血，有望在早期缓解，避免走向多器官功能衰竭；</li>
+<li><strong>体外抗凝</strong>——血液透析、体外循环。</li>
+</ul>
+<p><b>不良反应与解救：</b>过量主要表现为<span class="hl">出血</span>；肝素能<strong>透过胎盘屏障</strong>，孕妇长期使用可致早产、胎儿死亡；长期使用致<strong>骨质疏松</strong>。特效解药是<span class="hl">鱼精蛋白</span>——此前在 3P 试验（鱼精蛋白副凝试验）中出现过：它与纤维蛋白降解产物（FDP）亲和力很高。</p>
+<h4 data-spy="" id="lmwh">低分子肝素</h4>
+<p>肝素的<strong>降解产物</strong>，结构与分子量均不同于肝素。机制也不同：选择性抑制<strong>凝血因子Ⅹ</strong>（共同途径），对其他因子影响小——作用更精准直接，<strong>出血更少</strong>。两个关键差异：①过量时<strong>鱼精蛋白解救效果差</strong>——由此可反推，鱼精蛋白针对的是肝素分子负电强酸的特征本身；②<strong>不透过胎盘</strong>——孕妇需要抗凝而肝素用不了时，可改用低分子肝素，保护胎儿。代表药：<strong>依诺肝素</strong>。</p>
+<h4 data-spy="" id="warfarin">华法林（香豆素类）</h4>
+<p><strong>口服</strong>抗凝药，这是它与肝素的第一个区别。机制：抑制<strong>维生素K环氧化物还原酶</strong> → 活性型（还原态）维生素K无法生成 → 凝血因子 <span class="hl">Ⅱ、Ⅶ、Ⅸ、Ⅹ</span> 的谷氨酸不能γ-羧化为γ-羧基谷氨酸、无法与钙桥结合，不能参与凝血。</p>
+<ul class="list">
+<li>可口服；</li>
+<li><strong>缓效</strong>：需消化吸收，且血浆蛋白结合率高——起效慢，但药效持久；</li>
+<li><strong>体内有效、体外无效</strong>：作用环节在肝脏，体外不存在这一环节（对比肝素——抗凝血酶对因子活性中心的作用在体外依然存在）。</li>
+</ul>
+<p>临床用于血栓栓塞性疾病的防治。比肝素少两项用途：<span class="hl">不用于 DIC</span>（起效慢、不够应急，不适合进展性疾病），<span class="hl">不用于体外抗凝</span>。</p>
+<figure class="viz" data-visual-id="anticoagulant-contrast" data-visual-relation="三药在给药、起效、体外有效性、机制、出血解救与胎盘透过上的差异" data-visual-source="肝素只能注射……华法林……可以口服……低分子肝素……没有办法像肝素一样去穿透血胎屏障" data-visual-title="肝素 / 低分子肝素 / 华法林对照" data-visual-type="对比表">
+<div class="scroll-x">
+<table class="tbl">
+<thead><tr><th>对比项</th><th>肝素</th><th>低分子肝素</th><th>华法林</th></tr></thead>
+<tbody>
+<tr><td>给药</td><td>只能注射</td><td>—</td><td>口服</td></tr>
+<tr><td>起效</td><td>快，失效也快，作用强</td><td>—</td><td>缓效：需吸收＋高血浆蛋白结合，起效慢而持久</td></tr>
+<tr><td>体外抗凝</td><td>有效</td><td>—</td><td>无效（作用在肝脏环节）</td></tr>
+<tr><td>机制</td><td>激活抗凝血酶 → Ⅱa Ⅸ Ⅹ Ⅺ Ⅻ 失活</td><td>选择性抑制 Ⅹ（共同途径）</td><td>拮抗维生素K → Ⅱ Ⅶ Ⅸ Ⅹ 不成熟</td></tr>
+<tr><td>过量出血</td><td>常见；鱼精蛋白解救</td><td>较少；鱼精蛋白解救效果差</td><td>—</td></tr>
+<tr><td>胎盘</td><td>可透过；孕妇长期用 → 早产、胎儿死亡</td><td>不透过；孕妇抗凝可选</td><td>—</td></tr>
+<tr><td>代表药</td><td>普通肝素</td><td>依诺肝素</td><td>华法林</td></tr>
+</tbody>
+</table>
+</div>
+</figure>
+<div class="insight" data-spy="" id="dic-insight">
+<span class="tag">洞察 · DIC 时的抗凝反思</span>
+<p>肝素与华法林都只抑制血栓形成，不能解决<strong>凝血因子的消耗</strong>。DIC 后期凝血因子已耗竭，此时再抗凝反而加速耗竭，更快进入低凝状态与继发性纤溶亢进。华法林起效慢、根本来不及；肝素若用也不宜大量、持续——<strong>DIC 不同分期，治疗原则不同</strong>。</p>
+</div>
+<h4 data-spy="" id="novel-anticoag">新型口服抗凝药（仅了解）</h4>
+<p>两类：直接凝血酶抑制剂——<strong>达比加群酯</strong>、水蛭素；直接Ⅹa抑制剂——"<strong>沙班</strong>"类，如<strong>利伐沙班</strong>（用得最多）。</p>
+</section>
+<section class="card" data-spy="" id="fibrinolysis">
+<h3><span class="num">2.2</span>纤溶药：溶解已生成的血栓</h3>
+<p>人体自带溶栓体系：<strong>纤溶酶原</strong>在<strong>纤溶酶原激活物</strong>作用下变成<strong>纤溶酶</strong>，纤溶酶降解纤维蛋白、把血栓结构拆散。纤溶药正是沿这条通路工作——但<span class="hl">对已机化（老化）的血栓无效</span>。</p>
+<figure class="viz" data-visual-id="fibrinolysis-pathway" data-visual-relation="纤溶酶原经激活物变为纤溶酶，降解纤维蛋白、溶解血栓；对已机化血栓无效" data-visual-source="纤溶酶原，在这个纤溶酶原激活物的作用下就会变成纤溶酶……对于已经激化的血栓并没有作用" data-visual-title="纤溶系统溶栓通路" data-visual-type="机制示意">
+<div class="hchain">
+<div class="fnode">纤溶酶原</div>
+<div class="farr"><small>纤溶酶原激活物</small>→<small>溶栓药在此</small></div>
+<div class="fnode">纤溶酶</div>
+<div class="farr"><small>降解</small>→</div>
+<div class="fnode">纤维蛋白</div>
+<div class="farr">→</div>
+<div class="fnode good">血栓溶解</div>
+</div>
+</figure>
+<h4 data-spy="" id="thrombolytics">三代溶栓药</h4>
+<figure class="viz" data-visual-id="thrombolytic-evolution" data-visual-relation="链激酶（异种蛋白易过敏）→尿激酶（人蛋白过敏大减）→tPA阿替普酶（半衰期短需住院，持续优化）" data-visual-source="最早的溶栓药从链霉菌的代谢产物中提取……尿激酶……组织型纤溶酶原激活物，最常用的是阿替普酶" data-visual-title="溶栓药三代演进" data-visual-type="时间线">
+<div class="evo" data-grid="">
+<div class="evo-item"><span class="era">第一代</span><b>链激酶</b><p>自<strong>链霉菌</strong>代谢产物提取。对人体是异种蛋白——易过敏；形成抗原抗体复合物后<span class="hl">一年之内不可再用</span>，再用即再过敏。</p></div>
+<div class="evo-item"><span class="era">第二代</span><b>尿激酶</b><p>从<strong>肾脏</strong>发现类似物，最初自尿液中提取，现可基因重组制备。人的蛋白质——<strong>过敏反应大大降低</strong>。</p></div>
+<div class="evo-item"><span class="era">第三代</span><b>组织型纤溶酶原激活物 tPA</b><p>激活血浆中固有的纤溶酶原。最常用<strong>阿替普酶</strong>：半衰期很短，只能住院期间使用；结构修饰持续进行，优化靶向性与半衰期，衍生出一系列药物。</p></div>
+</div>
+</figure>
+<h4 data-spy="" id="time-window">时间窗：约 3 小时</h4>
+<figure class="viz" data-visual-id="lysis-time-window" data-visual-relation="约3小时内可溶栓；超窗后老血栓溶不掉、新血栓被溶，导致出血性疾病" data-visual-source="这个时间窗普遍是3个小时，超过3个小时就不建议使用溶栓药……新的血栓拼命的溶解就会出现出血性疾病" data-visual-title="溶栓时间窗约3小时" data-visual-type="时间窗示意">
+<div class="tw-bar">
+<div class="tw-in"><span>0 → 约3h：可溶栓</span></div>
+<div class="tw-out"><span>超过约3h：不建议溶栓</span></div>
+</div>
+<div class="tw-scale"><span>0h</span><span>≈3h</span><span>之后</span></div>
+</figure>
+<p>溶栓只对<strong>刚生成</strong>的血栓有效，时间窗<span class="hl">普遍约 3 小时</span>。超过之后：老血栓溶不掉，新血栓却被拼命溶解——出现<strong>出血性疾病</strong>。</p>
+</section>
+<section class="card" data-spy="" id="antiplatelet">
+<h3><span class="num">2.3</span>抗血小板药：抑制粘附 · 聚集 · 释放</h3>
+<p>对付<strong>白色血栓</strong>的一线药物，共四类，临床以<strong>前两类</strong>为主。</p>
+<figure class="viz" data-visual-id="antiplatelet-classes" data-visual-relation="阿司匹林阻COX-1→TXA2；氯吡格雷/替格瑞洛阻P2Y12→Ca²⁺；非班类最强限住院；双嘧达莫等抑磷酸二酯酶、少用" data-visual-source="阿司匹林会抑制环氧合酶1……替格瑞洛……非班结尾……双嘧达莫西洛他唑" data-visual-title="四类抗血小板药与两条通路" data-visual-type="分类对照">
+<div class="ap-grid" data-grid="">
+<div class="ap-item main">
+<span class="tag">主流 Ⅰ</span>
+<div class="ap-name">血栓烷 A2（TXA2）合成抑制剂</div>
+<p>经典代表：<strong>阿司匹林</strong>。</p>
+<div class="pathline">抑制环氧合酶 COX-1 → TXA2 合成↓ → 血小板活化受限</div>
+</div>
+<div class="ap-item main">
+<span class="tag">主流 Ⅱ</span>
+<div class="ap-name">ADP·P2Y12 受体阻断剂</div>
+<p><strong>氯吡格雷</strong>（噻吩并吡啶类）：前药，本身无活性，须经肝脏 <span class="hl">CYP2C19</span> 酶催化才起效。<br><strong>替格瑞洛</strong>（非噻吩并吡啶类）：活性药物，不需代谢活化。</p>
+<div class="pathline">ADP 升高血小板内 Ca²⁺ → 阻断 P2Y12 即阻断这一升高</div>
+<p class="muted small">合用干扰 2C19 酶系的药物、氯吡格雷活化受影响时，可改用替格瑞洛——后者正逐渐成为抗血小板主流。</p>
+</div>
+<div class="ap-item">
+<span class="tag">Ⅲ</span>
+<div class="ap-name">GP Ⅱb/Ⅲa 受体阻断剂</div>
+<p>药名以"<strong>非班</strong>"结尾，是<span class="hl">目前最强的血小板抑制剂</span>。<span class="badge">仅住院使用</span>药效不易控制，不宜带回家自用——药量失控会导致出血。</p>
+</div>
+<div class="ap-item">
+<span class="tag">Ⅳ · 其他</span>
+<div class="ap-name">磷酸二酯酶抑制剂</div>
+<p><strong>双嘧达莫、西洛他唑</strong>，通过抑制磷酸二酯酶抗血小板。用得较少，作为一个门类存在。</p>
+</div>
+</div>
+</figure>
+</section>
+<div class="strip"><b>小结</b>　抗凝血药＋纤溶药＋抗血小板药 ＝ <span class="hl">抗血栓药</span>：阻止血栓形成、化解刚生成的血栓——心脑血管疾病治疗的五驾马车之一。</div>
+<div class="part"><span class="no">PART 03</span><h2>止血与抗贫血</h2><span class="rule"></span></div>
+<section class="card" data-spy="" id="vitamin-k">
+<h3><span class="num">3.1</span>促凝血药：维生素K</h3>
+<p>促凝血药即<strong>止血药</strong>，代表是<strong>维生素K</strong>（K1—K4 药理作用相同）：促进肝脏合成凝血因子 <span class="hl">Ⅱ、Ⅶ、Ⅸ、Ⅹ</span>——恰是华法林抑制的那几个因子，一促一拮，正好对上。</p>
+<figure class="viz" data-visual-id="vitamin-k-flow" data-visual-relation="大肠杆菌持续合成维生素K，促进肝合成Ⅱ Ⅶ Ⅸ Ⅹ；新生儿、肠道梗阻、长期口服抗菌药者需补充" data-visual-source="共同药理作用就是促进肝脏形成凝血因子二七九十……人的大肠杆菌每一分每一秒都在合成维生素K供人使用" data-visual-title="维生素K来源与需补人群" data-visual-type="流程与人群示意">
+<div class="hchain">
+<div class="fnode">大肠杆菌<small>肠道内 · 持续合成</small></div>
+<div class="farr">→</div>
+<div class="fnode">维生素K</div>
+<div class="farr">→</div>
+<div class="fnode act">肝合成 Ⅱ Ⅶ Ⅸ Ⅹ</div>
+</div>
+<p class="muted small center" style="margin-top:10px">常人不需要额外补充——大肠杆菌每一分每一秒都在合成维生素K。需要补充的只有三类人：</p>
+<div class="vk-grid" data-grid="">
+<div class="vk-card"><b>新生儿</b><span>肠道还没有大肠杆菌</span></div>
+<div class="vk-card"><b>肠道梗阻者</b><span>大肠杆菌合成的维生素K是脂溶性，吸收需胆汁参与——梗阻时胆汁帮不上忙</span></div>
+<div class="vk-card"><b>长期口服抗菌药者</b><span>肠道大肠杆菌被杀灭，来源中断</span></div>
+</div>
+</figure>
+</section>
+<section class="card" data-spy="" id="anemia">
+<h3><span class="num">3.2</span>抗贫血药：先分型，再用药</h3>
+<p><strong>贫血</strong>＝循环血液中<strong>红细胞数和血红蛋白低于正常</strong>。按发病机制分许多类型：有的难以用药物治愈——<strong>再生障碍性贫血</strong>最好的方法是<strong>骨髓移植</strong>；能用药物治疗的主要是下面三种，其中<strong>缺铁性贫血最常见</strong>。</p>
+<figure class="viz" data-visual-id="anemia-comparison" data-visual-relation="缺铁贫补铁、巨幼贫补叶酸、恶性贫血补B12并同补叶酸、再生障碍性贫血首选骨髓移植" data-visual-source="能够用药物治疗的主要是缺铁贫巨幼贫和恶性贫血……再生障碍性贫血最好的方法就是骨髓移植" data-visual-title="贫血类型与治疗对照" data-visual-type="对比表">
+<div class="scroll-x">
+<table class="tbl">
+<thead><tr><th>类型</th><th>核心缺乏</th><th>治疗与要点</th></tr></thead>
+<tbody>
+<tr><td>缺铁性贫血（最常见）</td><td>铁离子</td><td>轻度可食疗；补铁须守住"二价"规则（见 3.3）</td></tr>
+<tr><td>巨幼细胞性贫血</td><td>叶酸</td><td>诊断明确后补叶酸即可；叶酸 60℃ 即被破坏、烫食习惯使其易缺——孕妇确诊怀孕后常规补充</td></tr>
+<tr><td>恶性贫血</td><td>维生素 B12</td><td>补 B12，注射或口服均有效；B12 代谢消耗大量叶酸，须同补叶酸</td></tr>
+<tr><td>再生障碍性贫血</td><td>—</td><td>药物难以治愈，首选骨髓移植</td></tr>
+</tbody>
+</table>
+</div>
+</figure>
+<p class="muted small">补充两点：巨幼贫的红细胞形态上体积大、细胞核不成熟、无生理功能；B12 依赖胃壁分泌的<strong>内因子</strong>才能吸收，胃部疾病可致 B12 缺乏。</p>
+</section>
+<section class="card" data-spy="" id="iron">
+<h3><span class="num">3.3</span>缺铁性贫血与补铁规则</h3>
+<p>核心链路：<strong>红细胞的核心是血红蛋白，血红蛋白的核心是卟啉铁（血红素，含铁离子）</strong>。铁进得少或丢得多，血红素缺铁，血红蛋白合成原料不足——红细胞数与血红蛋白量随之低于正常。</p>
+<figure class="viz" data-visual-id="iron-deficiency-chain" data-visual-relation="摄入少或丢失多→血红素缺铁→血红蛋白原料不足→红细胞数与血红蛋白低于正常" data-visual-source="血红蛋白的核心部分叫做卟啉铁……铁的摄入减少或损失过多会导致缺铁性贫血" data-visual-title="缺铁性贫血成因链" data-visual-type="流程示意">
+<div class="chain-wrap">
+<div class="ir-src" data-grid="">
+<div class="fnode">进的少<small>摄入不足 · 长期素食偏食 · 营养不良</small></div>
+<div class="fnode">出的多<small>慢性失血：消化道出血 · 月经过多 · 寄生虫感染</small></div>
+</div>
+<div class="farr">↓</div>
+<div class="fnode">血红素缺铁离子</div>
+<div class="farr">↓</div>
+<div class="fnode">血红蛋白合成原料不足</div>
+<div class="farr">↓</div>
+<div class="fnode fin">红细胞数 · 血红蛋白量 低于正常</div>
+</div>
+</figure>
+<p><b>轻度先食疗</b>：食物<span class="hl">颜色越黑含铁越高</span>——黑米、黑豆、黑芝麻、海带等"黑五类"；动物性食物<span class="hl">血供越丰富含铁越高</span>（铁主要藏在血液里），如动物肝脏。</p>
+<p><b>补铁考点：<span class="hl">只有二价铁（Fe²⁺）才能被吸收</span></b>。同服什么很重要，点选试试：</p>
+<figure class="viz" data-visual-id="iron-rules-demo" data-visual-relation="还原性物质助二价铁吸收；钙镁锌竞争同一通道需间隔约2小时；鞣酸、四环素、草酸与铁络合碍吸收" data-visual-source="补铁的时候一定要跟还原性的东西一起吃……二价的金属离子竞争……四环素这些一起吃" data-visual-title="补铁同服规则演示" data-visual-type="交互选择器" id="ironDemo">
+<div class="fe-groups" data-grid="">
+<div class="fe-group">
+<span class="fe-gt ok">还原性 · 助吸收</span>
+<div class="fe-chips">
+<button class="chip" data-kind="ok" data-name="维生素C" type="button">维生素C</button>
+<button class="chip" data-kind="ok" data-name="胃酸" type="button">胃酸</button>
+<button class="chip" data-kind="ok" data-name="半胱氨酸" type="button">半胱氨酸</button>
+<button class="chip" data-kind="ok" data-name="谷胱甘肽" type="button">谷胱甘肽</button>
+<button class="chip" data-kind="ok" data-name="果糖" type="button">果糖</button>
+</div>
+</div>
+<div class="fe-group">
+<span class="fe-gt warn">二价金属 · 竞争通道</span>
+<div class="fe-chips">
+<button class="chip" data-kind="warn" data-name="钙剂" type="button">钙剂</button>
+<button class="chip" data-kind="warn" data-name="镁剂" type="button">镁剂</button>
+<button class="chip" data-kind="warn" data-name="锌剂" type="button">锌剂</button>
+</div>
+</div>
+<div class="fe-group">
+<span class="fe-gt bad">易络合 · 碍吸收</span>
+<div class="fe-chips">
+<button class="chip" data-kind="bad" data-name="浓茶（鞣酸）" type="button">浓茶（鞣酸）</button>
+<button class="chip" data-kind="bad" data-name="四环素类" type="button">四环素类</button>
+<button class="chip" data-kind="bad" data-name="草酸多的蔬菜" type="button">草酸多的蔬菜</button>
+</div>
+</div>
+</div>
+<div aria-live="polite" class="fe-result" id="feResult" role="status">点选一个同服物品，查看它对补铁的影响。</div>
+<p class="muted small" style="margin-top:10px">原因：二价铁被氧化成三价铁后就无法吸收。过去流行的"钙铁锌硒镁一片补五样"类产品——所有二价金属离子共用同一吸收通道、互相竞争，很可能样样都补不进去。</p>
+</figure>
+</section>
+<div class="part"><span class="no">PART 04</span><h2>扩容与待讲</h2><span class="rule"></span></div>
+<section class="card" data-spy="" id="plasma">
+<h3><span class="num">4.1</span>血容量扩充剂：代血浆</h3>
+<p>血容量下降又<strong>无法输血</strong>时（国内用得较多，与血荒背景有关），必须维持血压——此时用<strong>代血浆</strong>，提高血浆容量与血压。原理：输入<span class="hl">分子量大</span>的物质，在血浆中长期存在、提高血浆渗透压，组织间液向血管内渗透，血容量回升。</p>
+<p><b>代血浆的三个要求：</b>①分子量大到一定程度——既提升渗透压，又不从血管流失；②<span class="hl">无药理作用与毒性</span>，只提供渗透压；③无热原、不激活单核-巨噬细胞系统——否则被吞噬、机体发热。最理想的是<strong>葡萄糖的聚合物</strong>。</p>
+<figure class="viz" data-visual-id="plasma-spectrum" data-visual-relation="葡萄糖聚合物按分子量分工：小分子进更小血管改善微循环，大分子存留久维持血压" data-visual-source="分子量小的适合改善微循环障碍……分子量大的在体内的时间更长，更适合用来维持血压" data-visual-title="代血浆分子量分工" data-visual-type="分布示意">
+<div class="pl-spec">
+<div class="pl-seg low"><b>低分子</b><span>进入更小血管<br>改善微循环</span></div>
+<div class="pl-seg mid"><b>中分子</b><span>介于两者之间</span></div>
+<div class="pl-seg high"><b>高分子</b><span>体内存留久<br>维持血压</span></div>
+</div>
+<div class="tw-scale"><span>分子量小</span><span>分子量大</span></div>
+</figure>
+<p class="muted small">定位是<strong>权宜之计</strong>：它没有任何生理效应，只维持血浆容量——所以才叫"代"血浆。</p>
+</section>
+<section class="card pending" data-spy="" id="pending">
+<h3><span class="num">4.2</span>抗肿瘤药物（待讲）</h3>
+<p>本节课完整题目是"血液系统药物与抗肿瘤药物"。抗肿瘤药物的总论安排在<strong>白血病、浆细胞肿瘤</strong>等内容之后回补，本篇暂只覆盖血液系统药物部分。</p>
+</section>
+</main>
+<template id="share-cover"><svg height="512" viewBox="0 0 512 512" width="512" xmlns="http://www.w3.org/2000/svg"><rect fill="#f2f7f9" height="512" width="512"></rect><circle cx="256" cy="262" fill="#e2eff3" r="196"></circle><path d="M256 84 C244 150 146 216 146 308 C146 368 196 418 256 418 C316 418 366 368 366 308 C366 216 268 150 256 84 Z" fill="#0e7490"></path><clipPath id="dc"><path d="M256 84 C244 150 146 216 146 308 C146 368 196 418 256 418 C316 418 366 368 366 308 C366 216 268 150 256 84 Z"></path></clipPath><g clip-path="url(#dc)" stroke="#ffffff" stroke-linecap="round" stroke-opacity="0.55" stroke-width="6"><line x1="130" x2="382" y1="278" y2="252"></line><line x1="138" x2="380" y1="340" y2="356"></line><line x1="190" x2="330" y1="230" y2="398"></line><line x1="332" x2="182" y1="222" y2="392"></line></g><g clip-path="url(#dc)"><circle cx="216" cy="300" fill="#cf5a50" r="17"></circle><circle cx="301" cy="322" fill="#cf5a50" r="14"></circle><circle cx="259" cy="259" fill="#d96a60" r="12"></circle></g></svg></template>
+<script>
+(function(){
+  var toc=document.getElementById('toc');
+  var btn=document.getElementById('tocToggle');
+  var label=btn.querySelector('span');
+  function setToc(open){
+    toc.classList.toggle('open',open);
+    btn.setAttribute('aria-expanded',String(open));
+    label.textContent=open?'收起目录':'展开目录';
+  }
+  btn.addEventListener('click',function(e){e.stopPropagation();setToc(!toc.classList.contains('open'));});
+  document.addEventListener('click',function(e){
+    if(toc.classList.contains('open')&&!toc.contains(e.target)&&!btn.contains(e.target))setToc(false);
+  });
+  Array.prototype.forEach.call(toc.querySelectorAll('a'),function(a){
+    a.addEventListener('click',function(){setToc(false);});
+  });
+
+  var prog=document.getElementById('prog');
+  var spyEls=Array.prototype.slice.call(document.querySelectorAll('[data-spy]'));
+  var links=Array.prototype.slice.call(document.querySelectorAll('#toc a'));
+  function onScroll(){
+    var doc=document.documentElement;
+    var max=doc.scrollHeight-window.innerHeight;
+    prog.style.width=(max>0?Math.min(100,(window.scrollY/max)*100):0)+'%';
+    var base=window.scrollY+100,cur=spyEls.length?spyEls[0].id:null;
+    for(var i=0;i<spyEls.length;i++){
+      var top=spyEls[i].getBoundingClientRect().top+window.scrollY;
+      if(top<=base)cur=spyEls[i].id;
+    }
+    links.forEach(function(a){a.classList.toggle('active',a.getAttribute('href')==='#'+cur);});
+  }
+  var tick=false;
+  window.addEventListener('scroll',function(){
+    if(!tick){tick=true;requestAnimationFrame(function(){onScroll();tick=false;});}
+  },{passive:true});
+  onScroll();
+
+  var feMsg={
+    ok:'✓ <b>%s</b>：具还原性，可以同服——帮助铁保持二价状态，而只有二价铁才能被吸收。',
+    warn:'⚠ <b>%s</b>：与铁同为二价金属离子，共用同一吸收通道，同服会互相竞争；确需都补时，间隔约 2 小时分开服。',
+    bad:'✗ <b>%s</b>：易与铁发生络合，形成难以吸收的结合物，降低铁的吸收，不宜与铁剂同服。'
+  };
+  var res=document.getElementById('feResult');
+  Array.prototype.forEach.call(document.querySelectorAll('#ironDemo .chip'),function(ch){
+    ch.addEventListener('click',function(){
+      Array.prototype.forEach.call(document.querySelectorAll('#ironDemo .chip'),function(c){
+        c.classList.remove('sel-ok','sel-warn','sel-bad');
+      });
+      var k=ch.getAttribute('data-kind');
+      ch.classList.add('sel-'+k);
+      res.className='fe-result '+k;
+      res.innerHTML=feMsg[k].replace('%s',ch.getAttribute('data-name'));
+    });
+  });
+})();
+</script>
+
+</body></html>

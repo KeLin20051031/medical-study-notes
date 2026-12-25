@@ -1,0 +1,1342 @@
+<!DOCTYPE html><html lang="zh-CN" data-recap-state="ok"><head><script>(function (measureRoot) {
+  var RESIZE = 'voice-recorder:resize';
+  var MEASURE = 'voice-recorder:measure';
+  var SCROLL = 'voice-recorder:scroll';
+  var STATE_ATTRIBUTE = 'data-recap-state';
+  var DEFAULT_STATE = 'ok';
+  var MEASURE_FALLBACK_DELAY = 120;
+  var pending = false;
+  var pendingTimer = null;
+  var lastHeight = 0;
+  var lastBackgroundColor;
+  var lastViewportHeight = window.innerHeight;
+  var expanding = 0;
+  var raf = window.requestAnimationFrame
+    || window.webkitRequestAnimationFrame
+    || function (callback) { return setTimeout(callback, 16); };
+
+  function readState() {
+    try {
+      return document.documentElement.getAttribute(STATE_ATTRIBUTE) || DEFAULT_STATE;
+    } catch (error) {
+      return DEFAULT_STATE;
+    }
+  }
+
+  function isBlankColor(color) {
+    return !color || color === 'transparent' || /^rgba\([^)]*,\s*0\s*\)$/.test(color);
+  }
+
+  function readBackgroundColor() {
+    try {
+      var elements = [document.body, document.documentElement];
+      for (var i = 0; i < elements.length; i += 1) {
+        if (!elements[i]) continue;
+        var color = getComputedStyle(elements[i]).backgroundColor;
+        if (isBlankColor(color)) continue;
+        // 半透明色无法直接作为外层底色，交给现有主题默认色兜底。
+        if (/^rgba\(/.test(color) && !/,\s*1\s*\)$/.test(color)) return '';
+        return color;
+      }
+    } catch (error) {
+      // 取色失败不影响高度同步。
+    }
+    return '';
+  }
+
+  function measure() {
+    pending = false;
+    if (pendingTimer) {
+      clearTimeout(pendingTimer);
+      pendingTimer = null;
+    }
+    var body = document.body;
+    if (!body) return;
+    var style = getComputedStyle(body);
+    var height = Math.ceil(Math.max(body.scrollHeight, body.offsetHeight)
+      + (parseFloat(style.marginTop) || 0) + (parseFloat(style.marginBottom) || 0));
+    // 纪要只量 body。html 的百分比高度会跟随 iframe，叠加内边距后会反复撑高。
+    if (measureRoot) {
+      // 图文网页还要包含折叠到 body 外的首尾边距和小数像素。
+      var root = document.documentElement;
+      var rootHeight = root.getBoundingClientRect ? root.getBoundingClientRect().height : root.offsetHeight;
+      height = Math.max(height, Math.ceil(rootHeight || 0));
+      // 例如 100vh 封面后还有正文，iframe 每次扩高都会让封面再变高。
+      var resizedByParent = window.innerHeight !== lastViewportHeight && window.innerHeight === lastHeight;
+      lastViewportHeight = window.innerHeight;
+      expanding = resizedByParent && height > lastHeight ? expanding + 1 : 0;
+    }
+    var backgroundColor = readBackgroundColor();
+    if (height <= 0 || (height === lastHeight && backgroundColor === lastBackgroundColor)) return;
+    lastHeight = height;
+    lastBackgroundColor = backgroundColor;
+    var layout = {
+      type: RESIZE,
+      height: height,
+      backgroundColor: backgroundColor,
+      state: readState(),
+    };
+    if (expanding >= 2) layout.useViewportHeight = true;
+    window.parent.postMessage(layout, '*');
+  }
+
+  function reportHeight() {
+    if (pending) return;
+    pending = true;
+    // rAF 在后台标签或被节流时可能长期不触发，用定时器兜底解锁，避免闩锁永久卡住。
+    pendingTimer = setTimeout(measure, MEASURE_FALLBACK_DELAY);
+    raf(measure);
+  }
+
+  window.addEventListener('message', function (event) {
+    if (event.source !== window.parent || !event.data || event.data.type !== MEASURE) return;
+    lastHeight = 0;
+    reportHeight();
+  });
+
+  function scrollToAnchor(hash) {
+    if (window.parent === window || !hash || hash.charAt(0) !== '#') return;
+    // 保留原生导航，直接读取浏览器选中的目标；ID 编码、旧式 name 和 :target 语义均由浏览器处理。
+    var target = document.querySelector(':target');
+    if (!target) {
+      var name = hash.slice(1);
+      try { name = decodeURIComponent(name); } catch (error) { /* 保留非标准编码的 ID。 */ }
+      if (name && name.toLowerCase() !== 'top') return;
+    }
+    if (target && !target.getClientRects().length) return;
+    // :target 或正文 hashchange 处理可能展开内容，先同步高度，避免父页按旧高度截断坐标。
+    measure();
+    // 使用正文文档坐标：原生导航可能先滚动旧尺寸的 iframe，全文扩高后内部滚动会归零。
+    var top = target ? target.getBoundingClientRect().top + (window.pageYOffset || 0) : 0;
+    if (target) top -= parseFloat(getComputedStyle(target).scrollMarginTop) || 0;
+    if (!isFinite(top)) return;
+    window.parent.postMessage({ type: SCROLL, top: Math.max(0, top) }, '*');
+  }
+
+  if (document.addEventListener) {
+    document.addEventListener('click', function (event) {
+      if (event.defaultPrevented || event.button !== 0
+        || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+      var link = event.target;
+      while (link && (!link.tagName || link.tagName.toLowerCase() !== 'a')) link = link.parentNode;
+      if (!link || window.parent === window) return;
+      var previousURL = window.location.href;
+      // 捕获阶段只观察。等正文的 document/window 委托及默认动作完成后再检查是否被取消。
+      setTimeout(function () {
+        if (event.defaultPrevented || window.location.href !== previousURL || link.hasAttribute('download')) return;
+        var base = document.querySelector('base[target]');
+        var target = link.getAttribute('target') || (base && base.getAttribute('target'));
+        if (target && target.toLowerCase() !== '_self') return;
+        var href = link.href;
+        if (typeof href !== 'string' || href !== previousURL) return;
+        var separator = href.indexOf('#');
+        // 只补同一 URL 的重复点击；新的 fragment 由原生导航和 hashchange 处理。
+        if (separator >= 0) scrollToAnchor(href.slice(separator));
+      }, 0);
+    }, true);
+  }
+  window.addEventListener('hashchange', function () {
+    var href = window.location.href;
+    setTimeout(function () {
+      if (window.location.href !== href) return;
+      var separator = href.indexOf('#');
+      // location.hash 无法区分没有 fragment 和空 #；前者保留浏览器的历史位置恢复。
+      if (separator >= 0) scrollToAnchor(href.slice(separator));
+    }, 0);
+  });
+
+  function watchImages() {
+    var images = document.images || [];
+    for (var i = 0; i < images.length; i += 1) {
+      if (images[i].complete || !images[i].addEventListener) continue;
+      images[i].addEventListener('load', reportHeight);
+      images[i].addEventListener('error', reportHeight);
+    }
+  }
+
+  function observe() {
+    if (window.ResizeObserver) {
+      var sizeObserver = new ResizeObserver(reportHeight);
+      sizeObserver.observe(document.documentElement);
+      if (document.body) sizeObserver.observe(document.body);
+    }
+    if (window.MutationObserver) {
+      // 子树变化也要观察：未标注宽高的图片和异步样式都会改变正文高度。
+      new MutationObserver(reportHeight).observe(document.documentElement, {
+        attributes: true,
+        attributeFilter: ['class', 'style', 'data-theme'],
+        childList: true,
+        subtree: true,
+      });
+    }
+    if (window.matchMedia) {
+      var theme = window.matchMedia('(prefers-color-scheme: dark)');
+      if (theme.addEventListener) theme.addEventListener('change', reportHeight);
+      else if (theme.addListener) theme.addListener(reportHeight);
+    }
+    watchImages();
+    reportHeight();
+    if (document.fonts && document.fonts.ready && document.fonts.ready.then) {
+      document.fonts.ready.then(reportHeight);
+    }
+  }
+
+  if (document.readyState === 'loading' && document.addEventListener) {
+    document.addEventListener('DOMContentLoaded', observe);
+  } else {
+    observe();
+  }
+  window.addEventListener('load', reportHeight);
+  window.addEventListener('resize', reportHeight);
+})(false);</script>
+<meta charset="utf-8">
+<meta content="width=device-width, initial-scale=1" name="viewport">
+<meta content="substantive" name="content-status">
+<meta content="doc" name="artifact-kind">
+<meta content="多发性骨髓瘤学习笔记：发病机制、临床表现、实验室检查、诊断分型、分期预后与治疗策略。" name="description">
+<title>多发性骨髓瘤</title>
+<style>
+:root{
+  --page-bg:#f3f6f7; --surface:#ffffff; --surface2:#eef4f4;
+  --text:#17272b; --muted:#5b7076; --border:#dbe4e6;
+  --accent:#0f766e; --accent-soft:#e2f1ef; --accent-line:#9ec8c2;
+  --warn:#b4540a; --warn-soft:#fbeee2; --warn-line:#e2bd93;
+  --plasma:#6d4fa1;
+  --rbc-fill:#f2c3b9; --rbc-stroke:#b95a49;
+  --marrow-bg:#f6ebe7;
+  --body-sil:#dfe8ea;
+  --shadow:0 1px 3px rgba(23,39,43,.05);
+  color-scheme:light dark;
+}
+@media (prefers-color-scheme: dark){
+  :root{
+    --page-bg:#0d1416; --surface:#141e21; --surface2:#1a272b;
+    --text:#e3ecee; --muted:#8fa5aa; --border:#25343a;
+    --accent:#35c2b4; --accent-soft:#12312e; --accent-line:#2b5b55;
+    --warn:#e8a265; --warn-soft:#33261a; --warn-line:#5b4326;
+    --plasma:#a68ede;
+    --rbc-fill:#7c4038; --rbc-stroke:#c98d80;
+    --marrow-bg:#231a1c;
+    --body-sil:#1c2a2e;
+    --shadow:none;
+  }
+}
+*{box-sizing:border-box}
+html{scroll-behavior:smooth}
+html,body{background-color:var(--page-bg)}
+body{margin:0; font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Hiragino Sans GB","Microsoft YaHei","Noto Sans SC",sans-serif; color:var(--text); font-size:15px; line-height:1.7;}
+h1,h2,h3,h4{line-height:1.35}
+b{font-weight:650}
+b.hl{color:var(--accent)}
+b.wr{color:var(--warn)}
+p{margin:8px 0}
+ul,ol{margin:8px 0; padding-left:22px}
+li{margin:4px 0}
+li::marker{color:var(--accent)}
+/* ---------- hero ---------- */
+.hero{padding:42px 0 22px;}
+.hero-inner{max-width:880px; margin:0 auto; padding:0 18px;}
+.eyebrow{font-size:12.5px; font-weight:700; letter-spacing:.14em; color:var(--accent); text-transform:uppercase;}
+h1{font-size:clamp(26px,5.4vw,34px); margin:6px 0 4px; letter-spacing:.01em;}
+.hero-sub{color:var(--muted); font-size:14px; margin:2px 0 0;}
+.hero-sub em{font-style:normal; color:var(--muted); opacity:.8;}
+.hbadges{display:flex; flex-wrap:wrap; gap:8px; margin-top:16px;}
+/* ---------- nav ---------- */
+.topnav{position:sticky; top:0; z-index:60; background:color-mix(in srgb, var(--page-bg) 86%, transparent); backdrop-filter:blur(10px); -webkit-backdrop-filter:blur(10px); border-bottom:1px solid var(--border); margin-top:10px;}
+.nav-inner{max-width:880px; margin:0 auto; display:flex; gap:6px; overflow-x:auto; padding:8px 14px; scrollbar-width:none;}
+.nav-inner::-webkit-scrollbar{display:none}
+.nav-inner a{flex:0 0 auto; font-size:13.5px; font-weight:600; padding:6px 14px; border-radius:999px; color:var(--muted); text-decoration:none; border:1px solid transparent; white-space:nowrap; transition:.2s;}
+.nav-inner a:hover{color:var(--text); border-color:var(--border);}
+.nav-inner a.on{background:var(--accent-soft); color:var(--accent); border-color:var(--accent-line);}
+/* ---------- layout ---------- */
+main{max-width:880px; margin:0 auto; padding:0 18px 64px;}
+section.part{margin-top:42px; scroll-margin-top:64px;}
+.part-tag{display:flex; align-items:center; gap:12px; color:var(--accent); font-weight:700; font-size:12.5px; letter-spacing:.14em;}
+.part-tag::after{content:""; flex:1; height:1px; background:var(--border);}
+.part h2{font-size:21px; margin:8px 0 2px;}
+.plead{font-size:13.5px; color:var(--muted); margin:4px 0 0;}
+.module{background:var(--surface); border:1px solid var(--border); border-radius:14px; padding:20px 22px 18px; margin:16px 0; box-shadow:var(--shadow);}
+.module h3{font-size:17px; margin:0 0 10px; padding-left:11px; border-left:3px solid var(--accent);}
+h4.subh{display:flex; align-items:center; gap:8px; font-size:14.5px; font-weight:700; margin:18px 0 6px;}
+h4.subh:first-child{margin-top:4px}
+h4.subh::before{content:""; width:7px; height:7px; border-radius:2px; background:var(--accent); flex:none;}
+/* ---------- figure ---------- */
+figure{margin:14px 0 6px;}
+figure.pre{opacity:0; transform:translateY(10px);}
+figure{transition:opacity .5s ease, transform .5s ease;}
+figure.vis{opacity:1; transform:none;}
+figcaption{font-size:12.5px; color:var(--muted); margin-top:9px; line-height:1.6;}
+figcaption b{color:var(--text); font-weight:650;}
+svg{display:block; width:100%; height:auto;}
+svg text{font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Hiragino Sans GB","Microsoft YaHei","Noto Sans SC",sans-serif;}
+.fb{fill:var(--surface2); stroke:var(--border); stroke-width:1;}
+.fa{fill:var(--accent-soft); stroke:var(--accent); stroke-width:1.2;}
+.fw{fill:var(--warn-soft); stroke:var(--warn); stroke-width:1.2;}
+.ft{fill:var(--text); font-size:14px; font-weight:650;}
+.ft2{fill:var(--text); font-size:13.5px; font-weight:600;}
+.fs{fill:var(--muted); font-size:11.5px;}
+.fh{fill:var(--accent); font-size:21px; font-weight:800;}
+.fhz{fill:var(--warn); font-size:12.5px; font-weight:650;}
+.mk{fill:var(--muted);}
+.ln{stroke:var(--muted); stroke-width:1.4; fill:none;}
+.lnd{stroke:var(--accent-line); stroke-width:1.1; fill:none;}
+/* ---------- components ---------- */
+.chips{display:flex; flex-wrap:wrap; gap:8px; margin:10px 0;}
+.chip{font-size:12.5px; padding:4px 12px; border-radius:999px; background:var(--surface2); border:1px solid var(--border);}
+.chip.hl{background:var(--accent-soft); color:var(--accent); border-color:var(--accent-line); font-weight:650;}
+.kcard{border:1px solid var(--accent-line); background:var(--accent-soft); border-radius:10px; padding:13px 15px; margin:14px 0; font-size:13.5px; line-height:1.65;}
+.kcard .ktag{display:inline-block; font-size:11px; font-weight:700; color:var(--page-bg); background:var(--accent); border-radius:5px; padding:2px 9px; margin-bottom:7px; letter-spacing:.08em;}
+.insight{margin-top:14px; font-size:12.8px; color:var(--muted); background:var(--surface2); border-radius:8px; padding:9px 13px; line-height:1.6;}
+.insight b{color:var(--text);}
+.flow{display:flex; flex-direction:column; margin:12px 0;}
+.fstep{background:var(--surface2); border:1px solid var(--border); border-radius:10px; padding:9px 14px; font-size:14px; text-align:center;}
+.fstep.strong{background:var(--accent); border-color:var(--accent); color:#fff; font-weight:650;}
+.farrow{align-self:center; width:0; height:18px; border-left:2px solid var(--accent-line); position:relative; margin:2px 0;}
+.farrow::after{content:""; position:absolute; bottom:-2px; left:50%; transform:translateX(-50%); border:5px solid transparent; border-top-color:var(--accent-line);}
+.tablewrap{overflow-x:auto; margin:12px 0 4px; border:1px solid var(--border); border-radius:10px;}
+table{border-collapse:collapse; width:100%; min-width:560px; font-size:13.3px; background:var(--surface);}
+th,td{border-bottom:1px solid var(--border); padding:9px 12px; text-align:left; vertical-align:top; line-height:1.55;}
+tr:last-child td{border-bottom:none;}
+th{background:var(--surface2); font-weight:650; white-space:nowrap; font-size:13px;}
+tbody tr:hover{background:var(--surface2);}
+/* bars */
+.bars{margin:12px 0 6px;}
+.bar{display:flex; align-items:center; gap:10px; margin:8px 0;}
+.bl{flex:0 0 86px; font-size:13px; text-align:right; color:var(--muted);}
+.btrack{flex:1; height:22px; background:var(--surface2); border:1px solid var(--border); border-radius:6px; overflow:hidden;}
+.bfill{height:100%; background:var(--accent);}
+.bfill.dim{opacity:.45;}
+.bv{flex:0 0 74px; font-size:13px; font-weight:700;}
+.bv i{font-style:normal; font-size:11px; color:var(--muted); font-weight:400; margin-left:2px;}
+/* fig row */
+.fig-row{display:flex; flex-wrap:wrap; gap:18px; align-items:center;}
+.fig-media{flex:0 0 250px; min-width:230px;}
+.fig-side{flex:1 1 190px; min-width:180px;}
+.fig-side .fst{font-weight:700; font-size:14px; margin-bottom:4px;}
+.fig-side ul{font-size:13px; color:var(--muted); padding-left:20px;}
+/* crab */
+.crab{display:grid; grid-template-columns:repeat(2,1fr); gap:10px;}
+@media(max-width:540px){.crab{grid-template-columns:1fr}}
+.crab .cell{border:1px solid var(--border); border-radius:10px; padding:11px 15px; background:var(--surface2);}
+.crab .lt{font-size:25px; font-weight:800; color:var(--accent); line-height:1.1;}
+.crab .nm{font-weight:700; font-size:14px; margin:2px 0 4px;}
+.crab .nm span{font-weight:400; font-size:11.5px; color:var(--muted); margin-left:5px;}
+.crab .ct{font-size:12.8px; color:var(--muted); line-height:1.55;}
+/* diagnosis */
+.dx{display:grid; grid-template-columns:1fr 1fr; gap:14px; align-items:start;}
+@media(max-width:680px){.dx{grid-template-columns:1fr}}
+.dxcard{border:1px solid var(--border); border-radius:12px; overflow:hidden;}
+.dxcard.primary{border-color:var(--accent-line);}
+.dxhead{padding:9px 14px; font-weight:700; font-size:14px; background:var(--surface2); line-height:1.45;}
+.dxhead small{display:block; font-weight:400; font-size:11.5px; color:var(--muted);}
+.dxcard.primary .dxhead{background:var(--accent); color:#fff;}
+.dxcard.primary .dxhead small{color:rgba(255,255,255,.85);}
+.dxbody{padding:12px 14px; font-size:13.3px; display:flex; flex-direction:column;}
+.cond{border:1px solid var(--border); background:var(--surface2); border-radius:8px; padding:8px 12px; line-height:1.55;}
+.cond b{color:var(--accent); margin-right:4px;}
+.op{text-align:center; font-size:12px; font-weight:700; color:var(--muted); padding:3px 0;}
+.sub{margin-top:8px; border:1px dashed var(--accent-line); border-radius:8px; padding:9px 13px; font-size:12.6px; line-height:1.6;}
+.sub>div{margin:4px 0;}
+.sub ul{margin:3px 0 9px; padding-left:17px;}
+.sub b{color:var(--accent); font-size:13px;}
+.formula{font-size:12.8px; color:var(--muted); margin:12px 0 0; text-align:center;}
+.formula code{font-family:ui-monospace,SFMono-Regular,Consolas,monospace; background:var(--surface2); border:1px solid var(--border); border-radius:5px; padding:1px 7px; font-size:12.3px;}
+/* staging */
+.st3{display:grid; grid-template-columns:1fr .62fr 1fr; gap:10px;}
+@media(max-width:620px){.st3{grid-template-columns:1fr}}
+.stc{border:1px solid var(--border); border-radius:10px; overflow:hidden;}
+.sth{background:var(--surface2); padding:7px 12px; font-weight:700; font-size:13.5px;}
+.stc.i .sth{background:var(--accent-soft); color:var(--accent);}
+.stc.iii .sth{background:var(--warn-soft); color:var(--warn);}
+.stc ul{margin:9px 0; padding:0 13px 10px 27px; font-size:12.7px;}
+.stc .stx{padding:9px 13px 11px; font-size:12.7px; color:var(--muted);}
+.subbar{margin-top:10px; border:1px solid var(--border); border-left:3px solid var(--accent); border-radius:8px; padding:9px 13px; font-size:12.8px; line-height:1.6;}
+/* risk */
+.risk2{display:grid; grid-template-columns:1.25fr 1fr; gap:12px;}
+@media(max-width:560px){.risk2{grid-template-columns:1fr}}
+.rk{border:1px solid var(--border); border-radius:10px; overflow:hidden;}
+.rk .rkh{padding:7px 13px; font-weight:700; font-size:13.5px; color:#fff;}
+.rk.high .rkh{background:var(--warn);}
+.rk.std .rkh{background:var(--accent);}
+.rk ul{margin:9px 0; padding:0 13px 10px 26px; font-size:12.8px;}
+/* treatment path */
+.tpsplit{display:grid; grid-template-columns:1fr 1fr; gap:12px;}
+@media(max-width:600px){.tpsplit{grid-template-columns:1fr}}
+.tpbranch{border:1px solid var(--border); border-radius:10px; overflow:hidden;}
+.tbh{padding:8px 13px; background:var(--surface2); font-weight:700; font-size:13.5px;}
+.tpbranch.primary .tbh{background:var(--accent-soft); color:var(--accent);}
+.tpbranch ol{margin:9px 0; padding:0 13px 9px 34px; font-size:12.9px;}
+.tpbranch li{margin:4px 0;}
+/* response ladder */
+.ladv{margin:14px 0 4px;}
+.ladv .lr{display:flex; align-items:center; gap:10px; margin:5px 0;}
+.ladv b{font-size:13px; width:46px; flex:none;}
+.ladv i{display:block; height:19px; border-radius:5px; background:var(--surface2); border:1px solid var(--border); flex:none;}
+.ladv i.w{background:var(--warn-soft); border-color:var(--warn-line);}
+.ladv i.a{background:var(--accent); border-color:var(--accent);}
+.ladv em{font-style:normal; font-size:12.5px; color:var(--muted); white-space:nowrap;}
+/* detection steps */
+.dlist{margin:12px 0 2px; padding:0; list-style:none; counter-reset:d;}
+.dlist li{counter-increment:d; position:relative; padding:9px 13px 9px 46px; border:1px solid var(--border); border-radius:10px; margin:7px 0; font-size:13.3px; background:var(--surface2); line-height:1.6;}
+.dlist li::before{content:counter(d); position:absolute; left:13px; top:50%; transform:translateY(-50%); width:22px; height:22px; border-radius:50%; background:var(--accent); color:#fff; font-size:12px; font-weight:700; display:flex; align-items:center; justify-content:center;}
+@media(max-width:480px){
+  .module{padding:17px 15px 15px;}
+  .fig-media{flex:1 1 100%;}
+}
+</style>
+<style id="recording-agent-mobile-safety">
+/* Component-name-agnostic mobile safety net.
+   Structural guarantees are expressed against CSS Grid/Flex behaviour and
+   generic attribute hooks rather than a fixed class vocabulary, so generating
+   models may invent component names freely for any recording type. */
+*, *::before, *::after { box-sizing: border-box; }
+html { width: 100%; min-width: 0; -webkit-text-size-adjust: 100%; text-size-adjust: 100%; }
+body { width: 100%; min-width: 0; margin: 0; overflow-wrap: break-word; }
+main, header, footer, nav, section, article, aside, figure, div, ul, ol, li, dl, dd, details { min-width: 0; }
+img, picture, video, canvas, svg { display: block; max-width: 100%; height: auto; }
+pre, code, kbd, samp { max-width: 100%; overflow-wrap: anywhere; word-break: break-word; }
+h1, h2, h3, h4, h5, h6, p, li, td, th, dt, dd, blockquote, figcaption { overflow-wrap: anywhere; }
+input, textarea, select, button { max-width: 100%; font: inherit; }
+/* Any table gets a scroll container by intent or by generic hook. */
+.table-scroll, .table-wrap, .matrix-wrap, [data-table-scroll], [data-scroll-x] {
+  max-width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch;
+}
+.table-scroll > table, .table-wrap > table, .matrix-wrap > table,
+[data-table-scroll] > table, [data-scroll-x] > table { margin: 0; }
+/* Numbered step rows: keep body copy out of the counter track. */
+.step-item, [data-step-item] { grid-template-columns: 32px minmax(0, 1fr) !important; }
+.step-item::before, [data-step-item]::before { grid-column: 1 !important; grid-row: 1 !important; }
+.step-item > :empty, [data-step-item] > :empty { display: none !important; }
+.step-item > *, [data-step-item] > * { grid-column: 2 !important; min-width: 0 !important; }
+.data-value, .metric-value, [data-value] { max-width: 100%; font-variant-numeric: tabular-nums; }
+/* A single surviving child of ANY grid spans the full row. Applied to every
+   element that declares a grid, so unknown component names are covered too. */
+[class*="grid"] > :only-child,
+[class*="board"] > :only-child,
+[class*="cluster"] > :only-child,
+[class*="row"] > :only-child,
+[class*="split"] > :only-child,
+[class*="cols"] > :only-child,
+[class*="columns"] > :only-child,
+[class*="layout"] > :only-child,
+[class*="panel"] > :only-child,
+[data-grid] > :only-child,
+[data-cols] > :only-child {
+  grid-column: 1 / -1 !important;
+  width: 100% !important;
+}
+@media (max-width: 600px) {
+  body { font-size: 14.5px !important; line-height: 1.62 !important; }
+  :where(body > main, body > .report-shell, body > .report, body > .container, body > [data-shell]) {
+    width: calc(100% - 40px) !important;
+    max-width: 100% !important;
+    margin-inline: auto !important;
+  }
+  h1 { font-size: 29px !important; line-height: 1.22 !important; letter-spacing: 0 !important; }
+  h2 { font-size: 22px !important; line-height: 1.3 !important; letter-spacing: 0 !important; }
+  h3 { font-size: 16px !important; line-height: 1.42 !important; letter-spacing: 0 !important; }
+  /* Generic collapse: every multi-column grid becomes single column unless it
+     explicitly opts into staying paired (data-keep-columns) or is a table. */
+  [class*="grid"]:not([data-keep-columns]),
+  [class*="board"]:not([data-keep-columns]),
+  [class*="split"]:not([data-keep-columns]),
+  [class*="cols"]:not([data-keep-columns]),
+  [class*="columns"]:not([data-keep-columns]),
+  [class*="layout"]:not([data-keep-columns]),
+  [data-grid]:not([data-keep-columns]) {
+    grid-template-columns: minmax(0, 1fr) !important;
+  }
+  /* Compact numeric clusters may stay two-up, but a trailing odd card must
+     span both columns so no empty half-row is left on narrow screens. */
+  [data-keep-columns] { grid-template-columns: repeat(2, minmax(0, 1fr)) !important; }
+  [data-keep-columns] > :last-child:nth-child(odd) { grid-column: 1 / -1 !important; }
+  [data-span-all], [data-value-kind="formula"], [data-value-kind="range"] { grid-column: 1 / -1 !important; }
+  /* Horizontal flows become vertical. */
+  [class*="flow"], [class*="chain"], [class*="timeline"] { flex-direction: column !important; }
+  [class*="arrow"] { transform: rotate(90deg); min-height: 16px !important; }
+  table { font-size: 12.5px; }
+  th, td { padding: 9px 8px !important; }
+  nav { max-width: 100%; }
+  nav[data-scrollable] { overflow-x: auto; overscroll-behavior-inline: contain; scrollbar-width: thin; }
+  button, summary, [role="button"] { min-width: 44px; min-height: 44px; }
+  nav a { display: inline-flex; min-width: 44px; min-height: 44px; padding: 6px 10px !important; align-items: center; justify-content: center; font-size: 12.5px !important; }
+}
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { scroll-behavior: auto !important; animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important; }
+}
+</style>
+<style id="recording-agent-first-viewport-safety">
+body > :first-child { margin-top: 0 !important; }
+:where(body, body > main, [class*="shell"], [class*="container"]) > :where(
+  [class*="hero"], [class*="cover"], [data-hero]
+):first-child {
+  min-height: auto !important;
+  max-height: none !important;
+  margin-top: 0 !important;
+  padding-top: min(40px, 8vw) !important;
+}
+@media (max-width: 600px) {
+  :where(body, body > main, [class*="shell"], [class*="container"]) > :where(
+    [class*="hero"], [class*="cover"], [data-hero]
+  ):first-child { padding-top: 20px !important; }
+}
+</style>
+<style>@media(max-width:600px){.ladv .lr i{flex:0 1 auto!important;min-width:0!important}.ladv .lr em{flex:0 0 auto!important;white-space:nowrap!important}}</style></head>
+<body>
+<svg aria-hidden="true" height="0" style="position:absolute" width="0"><defs>
+<marker id="mArr" markerHeight="7" markerWidth="7" orient="auto-start-reverse" refX="8.5" refY="5" viewBox="0 0 10 10"><path class="mk" d="M0 0L10 5L0 10z"></path></marker>
+</defs></svg>
+<header class="hero">
+<div class="hero-inner">
+<div class="eyebrow">血液系统肿瘤 · 学习笔记</div>
+<h1>多发性骨髓瘤</h1>
+<p class="hero-sub">Multiple Myeloma<em>（MM）</em> · 从发病机制到全程治疗的系统整理</p>
+<div class="hbadges">
+<span class="chip hl">恶性浆细胞疾病中最常见</span>
+<span class="chip hl">核心线索：M 蛋白 → 靶器官损害</span>
+<span class="chip hl">诊疗主线：CRAB / SLiM</span>
+</div>
+<p class="hero-sub" style="margin-top:12px">本篇按「机制 → 临床 → 检查 → 诊断 → 分期 → 治疗」组织，可用顶部导航快速跳转。</p>
+</div>
+</header>
+<nav aria-label="章节导航" class="topnav">
+<div class="nav-inner">
+<a href="#overview">概述</a>
+<a href="#mechanism">发病机制</a>
+<a href="#clinical">临床表现</a>
+<a href="#lab">实验室检查</a>
+<a href="#diagnosis">诊断与鉴别</a>
+<a href="#staging">分期与预后</a>
+<a href="#treatment">治疗策略</a>
+<a href="#support">支持治疗</a>
+</div>
+</nav>
+<main>
+<!-- ==================== Part 1 概述 ==================== -->
+<section class="part" id="overview">
+<div class="part-tag">PART 01 · 认识疾病</div>
+<h2>多发性骨髓瘤是什么</h2>
+<article class="module">
+<h3>概念与疾病核心链条</h3>
+<p><b>多发性骨髓瘤（multiple myeloma, MM）</b>是<b class="hl">浆细胞恶性增殖性疾病</b>，为恶性浆细胞疾病中最常见的类型。特征是骨髓中<b>单克隆浆细胞恶性增殖</b>，并大量分泌单克隆免疫球蛋白及其片段——<b class="hl">M 蛋白</b>，导致相关靶细胞或组织损伤。</p>
+<figure data-visual-id="mm-pathogenesis-flow" data-visual-relation="单克隆浆细胞恶性增殖→分泌M蛋白及片段→靶细胞组织损伤→骨病变、贫血、肾损害、高钙、感染等表现" data-visual-source="骨髓中单克隆浆细胞恶性增殖，并大量分泌单克隆免疫球蛋白以及其片段，又称M蛋白，导致相关靶细胞或者组织损伤" data-visual-title="疾病核心链条：从增殖到靶器官损伤" data-visual-type="机制流程图">
+<div class="flow">
+<div class="fstep"><b>骨髓中单克隆浆细胞恶性增殖</b></div>
+<div class="farrow"></div>
+<div class="fstep">大量分泌<b>单克隆免疫球蛋白及其片段（M 蛋白）</b></div>
+<div class="farrow"></div>
+<div class="fstep">靶细胞 / 组织损伤</div>
+<div class="farrow"></div>
+<div class="fstep strong">骨病变 · 贫血 · 肾功能损害 · 高钙血症 · 感染……</div>
+</div>
+<figcaption>M 蛋白又称骨髓瘤蛋白，是多数临床表现的共同根源。</figcaption>
+</figure>
+</article>
+<article class="module">
+<h3>流行病学与病因</h3>
+<figure data-visual-id="mm-incidence-bars" data-visual-relation="我国发病率1~2.5/10万，低于西方发达国家的4/10万" data-visual-source="我国发病率为1~2.5每10万人，西方工业发达国家为4每10万人" data-visual-title="我国与西方发达国家发病率对比" data-visual-type="条形对比图">
+<div class="bars">
+<div class="bar"><span class="bl">我国</span><div class="btrack"><div class="bfill" style="width:62.5%"></div></div><span class="bv">1~2.5<i>/10万</i></span></div>
+<div class="bar"><span class="bl">西方发达国家</span><div class="btrack"><div class="bfill dim" style="width:100%"></div></div><span class="bv">4<i>/10万</i></span></div>
+</div>
+<figcaption>条长按每 10 万人发病率绘制（概数），我国为区间值，条长按上限 2.5 示意。</figcaption>
+</figure>
+<div class="chips">
+<span class="chip hl">占全部恶性肿瘤 1%</span>
+<span class="chip hl">占血液系统肿瘤 10%</span>
+<span class="chip">50~60 岁高发</span>
+<span class="chip">男女 1.5 : 1</span>
+<span class="chip">发病率近年逐年上升</span>
+</div>
+<p><b>病因迄今未完全阐明。</b>相关研究发现，电离辐射、接触工业或农业毒物、慢性细菌及病毒感染、慢性抗原刺激以及遗传突变，与多发性骨髓瘤的发生、发展相关。</p>
+</article>
+</section>
+<!-- ==================== Part 2 发病机制 ==================== -->
+<section class="part" id="mechanism">
+<div class="part-tag">PART 02 · 发病机制</div>
+<h2>五条机制线</h2>
+<p class="plead">MM 的发病是多阶段的复杂过程。研究集中在分子遗传学异常、细胞因子作用、骨髓微环境与骨髓瘤细胞的相互作用；骨髓瘤骨病与表观遗传学另成两条线索。</p>
+<article class="module">
+<h3>机制一：分子遗传学异常</h3>
+<figure data-visual-id="mm-cytogenetics-map" data-visual-relation="原发14号染色体IGH易位与继发缺失等改变→细胞因子失衡＋癌基因激活→与发生发展及耐药相关" data-visual-source="14号染色体异常是最常见的结构异常……继发分子遗传学改变，如17号染色体的P段丢失……导致细胞因子分泌失衡，并且激活癌基因" data-visual-title="遗传学异常层次与后果" data-visual-type="机制层次图">
+<svg aria-label="遗传学异常层次与后果" role="img" viewBox="0 0 480 286">
+<rect class="fb" height="98" rx="10" width="222" x="14" y="14"></rect>
+<text class="ft" x="25" y="36">原发异常（IGH 易位为主）</text>
+<text class="fs" x="25" y="58">14 号染色体异常最常见</text>
+<text class="fs" x="25" y="76">伙伴染色体与 14 号 IGH 基因易位</text>
+<text class="ft2" fill="#0f766e" style="fill:var(--accent)" x="25" y="97">t(4;14) · t(14;16) · t(14;20)</text>
+<rect class="fb" height="98" rx="10" width="222" x="244" y="14"></rect>
+<text class="ft" x="255" y="36">继发异常</text>
+<text class="fs" x="255" y="58">17p 缺失 · 13q 缺失</text>
+<text class="fs" x="255" y="76">1q21 扩增</text>
+<text class="fs" x="255" y="94">17 号染色体结构异常等</text>
+<line class="ln" marker-end="url(#mArr)" x1="125" x2="212" y1="112" y2="138"></line>
+<line class="ln" marker-end="url(#mArr)" x1="355" x2="268" y1="112" y2="138"></line>
+<rect class="fb" height="42" rx="10" width="244" x="118" y="142"></rect>
+<text class="ft2" text-anchor="middle" x="240" y="169">细胞因子分泌失衡 · 癌基因激活</text>
+<line class="ln" marker-end="url(#mArr)" x1="240" x2="240" y1="184" y2="204"></line>
+<rect class="fa" height="58" rx="10" width="352" x="64" y="208"></rect>
+<text class="ft" text-anchor="middle" x="240" y="231">与 MM 的发生发展密切相关</text>
+<text class="fs" text-anchor="middle" x="240" y="252">参与耐药 · 已用于风险分层与预后评估</text>
+</svg>
+<figcaption>遗传学改变在恶性浆细胞疾病中的作用越来越重要。</figcaption>
+</figure>
+<p><b class="hl">90% 以上</b>的患者可经 FISH 等检测方法发现染色体异常，包括<b>数目异常与结构改变</b>两类。<b>14 号染色体异常是最常见的结构异常</b>，绝大多数由伙伴染色体与 14 号染色体发生 IGH 基因易位所致。</p>
+<div class="kcard">
+<span class="ktag">知识卡片 · FISH</span><br>
+<b>荧光原位杂交（fluorescence in situ hybridization）</b>：用荧光标记的核酸探针与染色体上特定序列结合，在荧光显微镜下直接显示染色体的数目与结构异常。MM 细胞增殖率低、细胞周期长，常规核型分析容易漏检；FISH 不依赖细胞处于分裂期，灵敏度更高，是 MM 遗传学检查的主要手段。
+    </div>
+</article>
+<article class="module">
+<h3>机制二·三：细胞因子与骨髓微环境</h3>
+<h4 class="subh">细胞因子的作用 —— 以 IL-6 为核心</h4>
+<figure data-visual-id="mm-cytokine-network" data-visual-relation="IL-6关系最密切且可自分泌，VEGF、TNF-α、HGF等多种因子经不同环节共同促进骨髓瘤发生发展" data-visual-source="白介素6的高表达与多发性骨髓瘤的关系最为密切……其他细胞因子包括血管内皮生长因子……通过不同机制、不同环节共同促进" data-visual-title="细胞因子网络：IL-6 为核心" data-visual-type="关系网络图">
+<svg aria-label="以 IL-6 为核心的细胞因子网络" role="img" viewBox="0 0 480 372">
+<g class="lnd" opacity=".8">
+<line x1="240" x2="240" y1="140" y2="49"></line>
+<line x1="198" x2="130" y1="158" y2="118"></line>
+<line x1="282" x2="350" y1="158" y2="118"></line>
+<line x1="184" x2="108" y1="192" y2="192"></line>
+<line x1="296" x2="372" y1="192" y2="192"></line>
+<line x1="198" x2="130" y1="226" y2="266"></line>
+<line x1="282" x2="350" y1="226" y2="266"></line>
+<line x1="240" x2="240" y1="248" y2="331"></line>
+</g>
+<circle class="fa" cx="240" cy="192" r="56"></circle>
+<text class="fh" text-anchor="middle" x="240" y="191">IL-6</text>
+<text class="fs" text-anchor="middle" x="240" y="213">关系最密切</text>
+<g>
+<rect class="fb" height="26" rx="13" width="108" x="186" y="23"></rect><text class="ft2" text-anchor="middle" x="240" y="40">VEGF</text>
+<rect class="fb" height="26" rx="13" width="108" x="44" y="97"></rect><text class="ft2" text-anchor="middle" x="98" y="114">TNF-α</text>
+<rect class="fb" height="26" rx="13" width="108" x="328" y="97"></rect><text class="ft2" text-anchor="middle" x="382" y="114">HGF</text>
+<rect class="fb" height="26" rx="13" width="96" x="12" y="179"></rect><text class="ft2" text-anchor="middle" x="60" y="196">SDF-1</text>
+<rect class="fb" height="26" rx="13" width="96" x="372" y="179"></rect><text class="ft2" text-anchor="middle" x="420" y="196">MIP-1α</text>
+<rect class="fb" height="26" rx="13" width="108" x="44" y="261"></rect><text class="ft2" text-anchor="middle" x="98" y="278">IL-1β</text>
+<rect class="fb" height="26" rx="13" width="108" x="328" y="261"></rect><text class="ft2" text-anchor="middle" x="382" y="278">IL-10</text>
+<rect class="fb" height="26" rx="13" width="120" x="180" y="331"></rect><text class="ft2" text-anchor="middle" x="240" y="348">IL-15 · IL-21</text>
+</g>
+</svg>
+<figcaption>VEGF＝血管内皮生长因子，HGF＝肝细胞生长因子，SDF-1＝基质细胞衍生因子。</figcaption>
+</figure>
+<p>B 细胞增殖、分化、成熟至浆细胞的过程受多种细胞因子调控。其中<b class="hl">白介素-6（IL-6）与 MM 关系最密切</b>：MM 细胞可<b>自分泌 IL-6</b>，高表达 IL-6 的骨髓瘤细胞恶性程度更高、增殖更快、更容易产生耐药。IL-6 异常升高提示其分泌调节异常可能与 MM 的发病和进展有关；其余因子经不同机制、不同环节共同促进疾病发生发展。</p>
+<h4 class="subh">骨髓微环境与骨髓瘤细胞的相互作用</h4>
+<figure data-visual-id="mm-microenvironment" data-visual-relation="骨髓瘤细胞经粘附与直接接触同BMSCs及免疫细胞相互作用，释放以IL-6为核心的多种细胞因子，促进增殖存活并形成粘附介导耐药" data-visual-source="骨髓微环境包括细胞外基质蛋白，骨髓基质细胞，成骨细胞和破骨细胞……促进细胞因子趋化因子等释放……导致粘附介导的药物耐药形成" data-visual-title="骨髓微环境与细胞因子网络" data-visual-type="关系网络图">
+<svg aria-label="骨髓微环境与骨髓瘤细胞的相互作用" role="img" viewBox="0 0 480 348">
+<rect class="fw" height="66" rx="10" width="168" x="14" y="26"></rect>
+<text class="ft" text-anchor="middle" x="98" y="55">骨髓瘤细胞</text>
+<text class="fs" text-anchor="middle" x="98" y="76">通过粘附 / 接触发出信号</text>
+<rect class="fb" height="66" rx="10" width="168" x="298" y="26"></rect>
+<text class="ft" text-anchor="middle" x="382" y="52">BMSCs</text>
+<text class="fs" text-anchor="middle" x="382" y="70">骨髓基质细胞 · 巨噬细胞</text>
+<text class="fs" text-anchor="middle" x="382" y="86">树突状细胞等免疫细胞</text>
+<line class="ln" marker-end="url(#mArr)" marker-start="url(#mArr)" x1="186" x2="294" y1="59" y2="59"></line>
+<text class="fs" text-anchor="middle" x="240" y="44">粘附分子 / 细胞直接接触</text>
+<line class="ln" marker-end="url(#mArr)" x1="98" x2="200" y1="96" y2="126"></line>
+<line class="ln" marker-end="url(#mArr)" x1="382" x2="280" y1="96" y2="126"></line>
+<rect class="fa" height="64" rx="10" width="260" x="110" y="130"></rect>
+<text class="ft2" text-anchor="middle" x="240" y="152">触发多种细胞因子转录与分泌</text>
+<text class="fs" text-anchor="middle" x="240" y="171">IL-6 · VEGF · HGF · TNF-α · SDF-1</text>
+<text class="fs" text-anchor="middle" x="240" y="186">相互促进，形成庞大网络</text>
+<line class="ln" marker-end="url(#mArr)" x1="240" x2="240" y1="194" y2="214"></line>
+<rect class="fa" height="50" rx="10" width="360" x="60" y="218"></rect>
+<text class="ft2" text-anchor="middle" x="240" y="239">促进和维持骨髓瘤细胞的增殖与存活</text>
+<text class="fs" text-anchor="middle" x="240" y="258">与骨髓瘤骨病的发生密切相关</text>
+<line class="ln" marker-end="url(#mArr)" x1="240" x2="240" y1="268" y2="286"></line>
+<rect class="fw" height="42" rx="10" width="360" x="60" y="290"></rect>
+<text class="ft2" style="fill:var(--warn)" text-anchor="middle" x="240" y="316">与细胞外基质蛋白互作 → 形成粘附介导的药物耐药</text>
+</svg>
+<figcaption>骨髓微环境由细胞外基质蛋白、骨髓基质细胞、成骨细胞与破骨细胞共同构成。</figcaption>
+</figure>
+</article>
+<article class="module">
+<h3>机制四·五：骨病与表观遗传学</h3>
+<h4 class="subh">骨髓瘤骨病：破骨激活、成骨抑制</h4>
+<figure data-visual-id="mm-bone-lesion-mechanism" data-visual-relation="骨髓瘤细胞分泌RANKL等因子→激活破骨细胞、抑制成骨细胞→骨代谢失衡→溶骨性破坏为主" data-visual-source="并非主要因为多发性骨髓瘤细胞直接侵蚀骨质形成……激活破骨细胞抑制成骨细胞所致，最终导致骨代谢的失衡" data-visual-title="骨病机制：破骨激活、成骨抑制" data-visual-type="机制示意图">
+<svg aria-label="骨髓瘤骨病发生机制" role="img" viewBox="0 0 480 300">
+<rect class="fb" height="58" rx="10" width="260" x="110" y="12"></rect>
+<text class="ft" text-anchor="middle" x="240" y="33">骨髓瘤细胞分泌因子</text>
+<text class="fs" text-anchor="middle" x="240" y="54">RANKL · IL-1 · 淋巴毒素 · TNF · OAF</text>
+<line class="ln" marker-end="url(#mArr)" x1="200" x2="135" y1="70" y2="110"></line>
+<line class="ln" marker-end="url(#mArr)" x1="280" x2="345" y1="70" y2="110"></line>
+<rect class="fw" height="64" rx="10" width="206" x="24" y="114"></rect>
+<text class="ft" text-anchor="middle" x="127" y="141">破骨细胞</text>
+<text class="ft2" style="fill:var(--warn)" text-anchor="middle" x="127" y="163">激活 ↑</text>
+<rect class="fb" height="64" rx="10" width="206" x="250" y="114"></rect>
+<text class="ft" text-anchor="middle" x="353" y="141">成骨细胞</text>
+<text class="fs" text-anchor="middle" x="353" y="163">活性受抑制 ↓</text>
+<line class="ln" marker-end="url(#mArr)" x1="127" x2="205" y1="182" y2="224"></line>
+<line class="ln" marker-end="url(#mArr)" x1="353" x2="275" y1="182" y2="224"></line>
+<rect class="fa" height="58" rx="10" width="300" x="90" y="228"></rect>
+<text class="ft" text-anchor="middle" x="240" y="251">骨代谢失衡</text>
+<text class="fs" text-anchor="middle" x="240" y="271">以溶骨性破坏为主，少有成骨性破坏</text>
+</svg>
+<figcaption>RANKL＝NF-κB 受体激活蛋白配体，OAF＝破骨细胞激活因子；骨破坏<b>并非瘤细胞直接侵蚀骨质</b>所致。</figcaption>
+</figure>
+<p>间歇性的溶骨性病变是 MM 的重要特征之一。瘤细胞分泌的上述因子激活破骨细胞、抑制成骨细胞，最终导致骨代谢失衡——因此 MM 的骨质破坏以<b class="hl">溶骨性为主、少有成骨性</b>，与实体肿瘤骨转移不同。</p>
+<h4 class="subh">表观遗传学</h4>
+<p>与大多数癌症一样，表观遗传学是 MM 的重要致病机制：</p>
+<ul>
+<li><b>DNA 甲基化</b>：CpG 岛启动子区高甲基化导致抑制因子表观沉默，且甲基化水平随疾病进展明显增强。</li>
+<li><b>组蛋白修饰</b>：乙酰化失调导致多条信号通路紊乱；组蛋白去乙酰化酶 3（HDAC3）在 MM 呈过表达，是促进瘤细胞增殖的关键因素；组蛋白甲基转移酶（HMTs）被认为是发病机制中的驱动因素。</li>
+<li><b>非编码 RNA</b>：长链非编码 RNA（lncRNA）与 MM 的相互关系非常复杂，有待进一步研究。</li>
+</ul>
+</article>
+</section>
+<!-- ==================== Part 3 临床表现 ==================== -->
+<section class="part" id="clinical">
+<div class="part-tag">PART 03 · 临床表现</div>
+<h2>CRAB 与靶器官损害</h2>
+<p class="plead">MM 发病常较隐匿，临床表现主要与骨髓瘤细胞增殖及 M 蛋白导致的靶器官功能异常有关。</p>
+<article class="module">
+<h3>CRAB：四类靶器官损害</h3>
+<figure data-visual-id="mm-crab-features" data-visual-relation="C高钙血症、R肾功能损害、A贫血、B骨病变，各项均给出诊断切点" data-visual-source="临床常见的临床表现为高钙血症、肾功能损害、贫血、骨病变……C是校正的血清钙大于2.75mmol/L……肌酐清除率小于40ml/min或者肌酐大于177μmol/L" data-visual-title="CRAB 四类靶器官损害" data-visual-type="特征矩阵图">
+<div class="crab" data-grid="">
+<div class="cell"><div class="lt">C</div><div class="nm">高钙血症<span>Hypercalcemia</span></div><div class="ct">校正血清钙 &gt;2.75 mmol/L</div></div>
+<div class="cell"><div class="lt">R</div><div class="nm">肾功能损害<span>Renal</span></div><div class="ct">肌酐清除率 &lt;40 ml/min，或血肌酐 &gt;177 μmol/L</div></div>
+<div class="cell"><div class="lt">A</div><div class="nm">贫血<span>Anemia</span></div><div class="ct">Hb 低于正常下限 20 g/L，或 &lt;100 g/L</div></div>
+<div class="cell"><div class="lt">B</div><div class="nm">骨病变<span>Bone</span></div><div class="ct">影像学（X 线 / CT / PET-CT）示一处或多处溶骨性病变</div></div>
+</div>
+<figcaption>CRAB 切点同时也是活动性 MM 的诊断依据；SLiM 三项补充指标见「诊断标准」模块。</figcaption>
+</figure>
+</article>
+<article class="module">
+<h3>骨病变：最常见早期表现</h3>
+<figure class="fig-row" data-visual-id="mm-bone-pain-map" data-visual-relation="腰骶部最多见，胸肋次之，四肢长骨可伴病理性骨折" data-visual-source="骨痛是常见的早期症状，以腰骶部的最多见，其次是胸肋，四肢长骨可伴发病理性的骨折" data-visual-title="骨痛好发部位示意" data-visual-type="部位定位示意图">
+<div class="fig-media">
+<svg aria-label="骨痛好发部位示意图" role="img" viewBox="0 0 340 440">
+<g fill="var(--body-sil)" stroke="var(--border)">
+<circle cx="105" cy="46" r="23"></circle>
+<rect height="14" width="16" x="97" y="66"></rect>
+<rect height="150" rx="18" stroke-width="1" width="48" x="81" y="76"></rect>
+</g>
+<path d="M83 88 L56 200" fill="none" stroke="var(--body-sil)" stroke-linecap="round" stroke-width="17"></path>
+<path d="M127 88 L154 200" fill="none" stroke="var(--body-sil)" stroke-linecap="round" stroke-width="17"></path>
+<path d="M95 224 L88 408" fill="none" stroke="var(--body-sil)" stroke-linecap="round" stroke-width="23"></path>
+<path d="M115 224 L122 408" fill="none" stroke="var(--body-sil)" stroke-linecap="round" stroke-width="23"></path>
+<circle cx="105" cy="224" fill="var(--warn)" opacity=".9" r="10"></circle>
+<circle cx="105" cy="140" fill="var(--warn)" opacity=".65" r="8"></circle>
+<circle cx="59" cy="168" fill="var(--warn)" opacity=".5" r="6"></circle>
+<circle cx="89" cy="330" fill="var(--warn)" opacity=".5" r="7"></circle>
+<path class="ln" d="M110 220 C150 130, 160 60, 192 54" style="stroke-width:1"></path>
+<path class="ln" d="M108 138 C140 132, 165 126, 192 124" style="stroke-width:1"></path>
+<path class="ln" d="M93 330 C130 326, 165 320, 192 334" style="stroke-width:1"></path>
+<text class="ft2" style="font-size:12.5px" x="196" y="52">腰骶部</text>
+<text class="fs" x="196" y="68">最多见</text>
+<text class="ft2" style="font-size:12.5px" x="196" y="122">胸肋</text>
+<text class="fs" x="196" y="138">次之</text>
+<text class="ft2" style="font-size:12.5px" x="196" y="332">四肢长骨</text>
+<text class="fs" x="196" y="348">可伴病理性骨折</text>
+</svg>
+</div>
+<div class="fig-side">
+<div class="fst">好发部位与程度</div>
+<ul>
+<li><b>腰骶部</b>：骨痛最常见的好发部位</li>
+<li><b>胸肋</b>：次之</li>
+<li><b>四肢长骨</b>：可伴发病理性骨折</li>
+</ul>
+</div>
+<figcaption>标记反映相对好发程度，非解剖比例图。</figcaption>
+</figure>
+<p><b>骨痛是常见早期症状。</b>机制：瘤细胞在骨髓腔内增殖，导致<b>弥漫性骨质疏松</b>与<b>局限性骨质破坏</b>。<b class="hl">70%~80%</b> 的患者最终发生骨病，是<b>疾病进展的标志</b>。</p>
+</article>
+<article class="module">
+<h3>贫血与出血</h3>
+<h4 class="subh">贫血：另一常见首发症状</h4>
+<p>就诊时常已有不同程度贫血：早期轻中度，后期可发展为重度，表现为渐进性乏力、头晕、耳鸣。主因骨髓瘤细胞累及骨髓、<b>影响正常造血功能</b>；肾功能不全、反复感染、营养不良和化疗也会造成或加重贫血。</p>
+<h4 class="subh">出血：以皮肤黏膜为主</h4>
+<p>多见皮肤紫癜及鼻出血，严重者可出现内脏及颅内出血。机制包括：瘤细胞累及骨髓使<b>血小板生成减少</b>；<b>M 蛋白包绕血小板表面</b>、影响血小板功能；M 蛋白与纤维蛋白单体结合、影响纤维蛋白多聚化，并影响凝血因子活性；高免疫球蛋白血症与淀粉样变性损害血管壁。</p>
+</article>
+<article class="module">
+<h3>肾功能损害</h3>
+<figure data-visual-id="mm-renal-cast-flow" data-visual-relation="游离轻链超过近端小管重吸收阈值→远端小管与尿调节素结合形成管型→管型肾病" data-visual-source="超过肾小管的吸收阈值的轻链在远端肾小管与尿调节素结合，形成管型，损伤肾功能" data-visual-title="管型肾病形成机制" data-visual-type="机制示意图">
+<svg aria-label="管型肾病形成机制" role="img" viewBox="0 0 480 306">
+<path d="M20 96 C70 70, 130 130, 200 96 C260 70, 320 130, 390 104 C430 116, 446 150, 440 192" fill="none" stroke="var(--border)" stroke-linecap="round" stroke-width="16"></path>
+<path d="M20 96 C70 70, 130 130, 200 96 C260 70, 320 130, 390 104 C430 116, 446 150, 440 192" fill="none" stroke="var(--surface)" stroke-linecap="round" stroke-width="11"></path>
+<circle class="fhl" cx="20" cy="96" r="6" style="fill:var(--accent)"></circle>
+<text class="fs" x="30" y="40">原尿中的游离轻链</text>
+<text class="fs" x="30" y="56">（超过近端小管重吸收阈值）</text>
+<text class="fs" text-anchor="middle" x="240" y="48">远端小管：轻链与尿调节素结合</text>
+<ellipse cx="418" cy="146" fill="var(--plasma)" rx="15" ry="6"></ellipse>
+<ellipse cx="410" cy="166" fill="var(--plasma)" rx="15" ry="6"></ellipse>
+<text class="fs" text-anchor="middle" x="428" y="126">管型</text>
+<line class="ln" marker-end="url(#mArr)" x1="438" x2="372" y1="196" y2="206"></line>
+<rect class="fb" height="86" rx="10" width="205" x="20" y="210"></rect>
+<text class="ft2" text-anchor="middle" x="122" y="234">其他致肾损伤因素</text>
+<text class="fs" text-anchor="middle" x="122" y="254">高钙 · 高尿酸 · 高粘滞血症</text>
+<text class="fs" text-anchor="middle" x="122" y="272">淀粉样变 · 轻链沉积病</text>
+<text class="fs" text-anchor="middle" x="122" y="288">骨髓瘤细胞浸润</text>
+<rect class="fa" height="86" rx="10" width="205" x="255" y="210"></rect>
+<text class="ft" text-anchor="middle" x="357" y="236">管型肾病</text>
+<text class="fs" text-anchor="middle" x="357" y="258">最常见的肾损伤类型</text>
+<text class="fs" text-anchor="middle" x="357" y="278">致肾功能受损</text>
+</svg>
+<figcaption>游离轻链分子量小，易从肾小球滤过进入原尿。</figcaption>
+</figure>
+<p><b class="hl">30%~50%</b> 的患者就诊时已有不同程度、不同类型的肾损伤。临床表现为蛋白尿、血尿、管型尿，可被误诊为慢性肾炎、间质性肾炎或肾病综合征。</p>
+<ul>
+<li>约 <b class="hl">50%</b> 管型肾病所致的肾功能不全<b>可逆</b>；</li>
+<li>肾功能不全<b>超过 6 个月</b>，恢复可能性小；</li>
+<li>淀粉样变性及轻链沉积病所致肾病<b class="wr">往往难以逆转</b>；</li>
+<li>多数肾损害呈慢性过程；脱水、感染、静脉肾盂造影、误服肾毒性药物可诱发急性肾衰竭。</li>
+</ul>
+</article>
+<article class="module">
+<h3>高钙血症与高尿酸血症</h3>
+<h4 class="subh">高钙血症</h4>
+<p>表现为恶心、厌食、烦渴、多尿、心律失常<b class="wr">甚至昏迷</b>。机制：骨破坏使钙盐进入血液、破骨细胞骨钙吸收增加，肾功能不全又使钙清除能力下降；广泛溶骨性病变可致血钙、尿钙升高。</p>
+<h4 class="subh">高尿酸血症</h4>
+<p>由血钙升高及大量骨髓瘤细胞裂解引起，虽少有明显临床症状，但可能导致加重肾功能损害等严重后果。</p>
+</article>
+<article class="module">
+<h3>感染：主要并发症与致死原因</h3>
+<p>MM 患者伴不同程度<b>体液免疫功能缺陷</b>，常伴 <b>T 细胞功能异常</b>，因此极易并发感染（细菌、真菌、病毒及少见病原体）且不易控制，是<b class="wr">治疗的主要并发症和致死的主要原因</b>。以细菌性肺炎、尿路感染、带状疱疹多见，严重者可发展为败血症。感染风险还受治疗方式（细胞毒药物、糖皮质激素、干细胞移植）、疗程、年龄及伴随疾病影响。</p>
+</article>
+<article class="module">
+<h3>高粘滞血症</h3>
+<figure data-visual-id="mm-hyperviscosity-flow" data-visual-relation="大量M蛋白入血→血液粘滞性增高→血流减慢→心肺脑肾等器官功能障碍" data-visual-source="血清中的多发性骨髓瘤细胞产生大量的M蛋白，增高血液的粘滞性，导致血液流速减慢。心、肺、脑、肾等器官功能障碍" data-visual-title="高粘滞血症发生链条" data-visual-type="机制流程图">
+<div class="flow">
+<div class="fstep">骨髓瘤细胞产生<b>大量 M 蛋白</b>入血</div>
+<div class="farrow"></div>
+<div class="fstep">血液<b>粘滞性增高</b> → 血流速度减慢</div>
+<div class="farrow"></div>
+<div class="fstep strong">心、肺、脑、肾等器官功能障碍</div>
+</div>
+<figcaption>症状严重程度与脏器功能、免疫球蛋白水平及种类相关。</figcaption>
+</figure>
+<p>约 <b class="hl">10%</b> 的患者伴发高粘滞血症，其中 <b>IgA 型与 IgM 型最易引发</b>；M 蛋白为冷球蛋白时可致微循环障碍，出现雷诺现象。</p>
+<div class="chips">
+<span class="chip">头晕</span><span class="chip">目眩</span><span class="chip">耳鸣</span><span class="chip">手足麻木</span><span class="chip">胸闷</span><span class="chip">气急</span>
+<span class="chip" style="border-color:var(--warn-line); color:var(--warn)">严重：意识障碍 · 充血性心力衰竭</span>
+</div>
+</article>
+<article class="module">
+<h3>神经病变、髓外病变与淀粉样变</h3>
+<h4 class="subh">神经病变</h4>
+<p><b>瘤块压迫、骨折累及脊髓或神经</b>是最常见原因；瘤细胞浸润、高钙血症与高粘滞血症也可引起。多发神经炎多由淀粉样物质在神经或血管周围沉淀所致，呈<b>非对称性</b>运动与感觉神经病变：肌无力、麻木、疼痛、感觉迟钝。</p>
+<h4 class="subh">髓外病变</h4>
+<p>发生率 <b class="hl">3.9%~19%</b>，初诊时即可合并，也可在疾病进展时出现。两种形式：</p>
+<ul>
+<li><b>骨相关性浆细胞瘤</b>：累及脊柱、肋骨、颅骨、胸骨、骨盆等中轴骨，骨髓内恶性细胞破坏骨皮质后向外生长；</li>
+<li><b>血行播散的软组织浆细胞瘤</b>：多位于远离骨髓的部位，以脾脏、肾脏、淋巴结多见，也可累及肝、皮肤、中枢神经系统、胸腔、胸膜、脑膜、乳房等。</li>
+</ul>
+<p>该类疾病<b class="wr">往往预后不良</b>，常规治疗疗效不佳，多伴复杂遗传学异常、高肿瘤负荷或高度恶性的细胞形态。</p>
+<h4 class="subh">淀粉样变</h4>
+<p>发生率 <b class="hl">10%~25%</b>，因大量 M 蛋白的轻链可变区及整个轻链沉淀于组织所致。表现随受累器官不同：乏力、体重下降、水肿，舌、腮腺、脾脏肿大，神经病变，皮肤苔藓样变、皮疹，腹泻，肾功能不全等；<b class="wr">累及心脏可发生猝死</b>。</p>
+</article>
+</section>
+<!-- ==================== Part 4 实验室检查 ==================== -->
+<section class="part" id="lab">
+<div class="part-tag">PART 04 · 实验室与影像检查</div>
+<h2>从血象到遗传学</h2>
+<article class="module">
+<h3>血象与骨髓象</h3>
+<h4 class="subh">血象</h4>
+<ul>
+<li>不同程度<b>正细胞正色素性贫血</b>，随病情进展加重；</li>
+<li>红细胞被大量 M 蛋白包被，呈<b class="hl">缗钱状排列</b>，血沉明显增快；</li>
+<li>外周血片偶见骨髓瘤细胞（多为 2%~3%），提示预后不良；若 <b>&gt;20%</b> 或绝对值 <b>&gt;2×10⁹/L</b>，考虑<b>浆细胞白血病</b>；</li>
+<li>白细胞、血小板早期正常或偏低，晚期因骨髓浸润明显减少。</li>
+</ul>
+<figure data-visual-id="mm-rouleaux" data-visual-relation="M蛋白包被红细胞、表面电荷降低→红细胞叠连如钱串→血沉明显增快" data-visual-source="因红细胞被大量的单克隆免疫球蛋白包被，常呈现缗钱状的排列，血沉也明显增快" data-visual-title="红细胞缗钱状排列示意" data-visual-type="形态示意图">
+<svg aria-label="红细胞缗钱状排列示意" role="img" viewBox="0 0 480 216">
+<text class="ft2" style="font-size:13px" text-anchor="middle" x="108" y="30">正常红细胞 · 散在分布</text>
+<g>
+<circle cx="72" cy="92" fill="var(--rbc-fill)" r="20" stroke="var(--rbc-stroke)" stroke-width="2"></circle>
+<circle cx="140" cy="106" fill="var(--rbc-fill)" r="20" stroke="var(--rbc-stroke)" stroke-width="2"></circle>
+<circle cx="94" cy="158" fill="var(--rbc-fill)" r="20" stroke="var(--rbc-stroke)" stroke-width="2"></circle>
+<circle cx="72" cy="92" fill="var(--surface)" opacity=".55" r="9"></circle>
+<circle cx="140" cy="106" fill="var(--surface)" opacity=".55" r="9"></circle>
+<circle cx="94" cy="158" fill="var(--surface)" opacity=".55" r="9"></circle>
+</g>
+<line class="ln" marker-end="url(#mArr)" x1="190" x2="278" y1="122" y2="122"></line>
+<text class="fs" text-anchor="middle" x="233" y="106">M 蛋白包被</text>
+<text class="ft2" style="font-size:13px" text-anchor="middle" x="372" y="30">缗钱状排列 · 形似钱串</text>
+<g fill="var(--rbc-fill)" stroke="var(--rbc-stroke)" stroke-width="2">
+<ellipse cx="368" cy="60" rx="30" ry="12"></ellipse>
+<ellipse cx="374" cy="80" rx="30" ry="12"></ellipse>
+<ellipse cx="368" cy="100" rx="30" ry="12"></ellipse>
+<ellipse cx="374" cy="120" rx="30" ry="12"></ellipse>
+<ellipse cx="368" cy="140" rx="30" ry="12"></ellipse>
+<ellipse cx="374" cy="160" rx="30" ry="12"></ellipse>
+<ellipse cx="368" cy="180" rx="30" ry="12"></ellipse>
+</g>
+</svg>
+<figcaption>直观形态：红细胞像一摞叠起的钱币，侧面连成串。</figcaption>
+</figure>
+<p class="insight" style="margin-top:6px">M 蛋白包被使红细胞表面电荷降低，相互叠连成缗钱状——这是<b>血沉明显增快</b>的直接原因。</p>
+<h4 class="subh">骨髓象</h4>
+<ul>
+<li>有核细胞<b>增生活跃至显著活跃</b>，少数低增生；</li>
+<li><b class="hl">浆细胞比例 ≥10%</b>，最高可超过 95%；比例不高者多伴浆细胞的<b>幼稚性或异形性</b>；</li>
+<li>细胞形态迥异：可为正常浆细胞形态，或大小不一、双核、多核、核仁大；可见火焰状浆细胞、网状样浆细胞，胞质中可见嗜酸性包涵体、Russell 小体、小球形包涵体等；</li>
+<li>电镜下：胞质内<b>粗面内质网丰富、高尔基体发达</b>，线粒体较大且数量多；</li>
+<li>浆细胞在骨髓中分布不均一，必要时<b>更换部位穿刺</b>。</li>
+</ul>
+<figure data-visual-id="mm-marrow-invasion-patterns" data-visual-relation="间质型、间质簇状型、结节生长型、弥漫填充型、肉瘤型五种骨髓内浸润方式" data-visual-source="按照骨髓内瘤细胞生长浸润像可分为间质型、间质簇状型、结节生长型、弥漫填充型及肉瘤型" data-visual-title="骨髓瘤细胞浸润方式五型" data-visual-type="形态示意图">
+<svg aria-label="骨髓瘤细胞浸润方式五型" role="img" viewBox="0 0 480 146">
+<g>
+<circle cx="48" cy="58" fill="var(--marrow-bg)" r="34" stroke="var(--border)"></circle>
+<circle cx="36" cy="44" fill="var(--plasma)" r="2.5"></circle><circle cx="58" cy="38" fill="var(--plasma)" r="2.5"></circle><circle cx="70" cy="52" fill="var(--plasma)" r="2.5"></circle><circle cx="30" cy="64" fill="var(--plasma)" r="2.5"></circle><circle cx="48" cy="60" fill="var(--plasma)" r="2.5"></circle><circle cx="64" cy="76" fill="var(--plasma)" r="2.5"></circle><circle cx="40" cy="80" fill="var(--plasma)" r="2.5"></circle><circle cx="56" cy="26" fill="var(--plasma)" r="2.5"></circle>
+<circle cx="144" cy="58" fill="var(--marrow-bg)" r="34" stroke="var(--border)"></circle>
+<circle cx="130" cy="44" fill="var(--plasma)" r="2.5"></circle><circle cx="136" cy="50" fill="var(--plasma)" r="2.5"></circle><circle cx="128" cy="52" fill="var(--plasma)" r="2.5"></circle><circle cx="134" cy="57" fill="var(--plasma)" r="2.5"></circle>
+<circle cx="158" cy="68" fill="var(--plasma)" r="2.5"></circle><circle cx="152" cy="74" fill="var(--plasma)" r="2.5"></circle><circle cx="162" cy="62" fill="var(--plasma)" r="2.5"></circle><circle cx="156" cy="79" fill="var(--plasma)" r="2.5"></circle>
+<circle cx="140" cy="76" fill="var(--plasma)" r="2.5"></circle><circle cx="147" cy="70" fill="var(--plasma)" r="2.5"></circle><circle cx="132" cy="66" fill="var(--plasma)" r="2.5"></circle>
+<circle cx="240" cy="58" fill="var(--marrow-bg)" r="34" stroke="var(--border)"></circle>
+<circle cx="229" cy="64" fill="var(--plasma)" r="11"></circle><circle cx="253" cy="46" fill="var(--plasma)" r="8"></circle>
+<circle cx="336" cy="58" fill="var(--marrow-bg)" r="34" stroke="var(--border)"></circle>
+<circle cx="336" cy="58" fill="var(--plasma)" r="31"></circle>
+<circle cx="432" cy="58" fill="var(--marrow-bg)" r="34" stroke="var(--border)"></circle>
+<ellipse cx="440" cy="62" fill="var(--plasma)" rx="29" ry="33"></ellipse>
+</g>
+<text class="fs" style="fill:var(--text); font-size:12px; font-weight:650" text-anchor="middle" x="48" y="126">间质型</text>
+<text class="fs" style="fill:var(--text); font-size:12px; font-weight:650" text-anchor="middle" x="144" y="126">间质簇状型</text>
+<text class="fs" style="fill:var(--text); font-size:12px; font-weight:650" text-anchor="middle" x="240" y="126">结节生长型</text>
+<text class="fs" style="fill:var(--text); font-size:12px; font-weight:650" text-anchor="middle" x="336" y="126">弥漫填充型</text>
+<text class="fs" style="fill:var(--text); font-size:12px; font-weight:650" text-anchor="middle" x="432" y="126">肉瘤型</text>
+</svg>
+<figcaption>病理切片可见局灶性或弥漫性浸润：病变骨小梁破坏，骨髓腔被灰白色瘤组织填充，骨皮质可被穿透、累及骨膜及周围组织。</figcaption>
+</figure>
+</article>
+<article class="module">
+<h3>M 蛋白检测路径</h3>
+<figure data-visual-id="mm-mprotein-detection" data-visual-relation="血清蛋白电泳见M峰→免疫固定电泳定类型→尿电泳检出轻链（本周蛋白）→血清FLC κ/λ比值0.26~1.65" data-visual-source="血清蛋白电泳可见单峰突起的M峰……免疫固定电泳有助于明确M蛋白的重链和轻链类型……血清游离轻链检测在鉴别M蛋白方面更加灵敏" data-visual-title="M蛋白检测路径与M峰形态" data-visual-type="检测流程与曲线示意">
+<svg aria-label="血清蛋白电泳 M 峰示意" role="img" viewBox="0 0 480 216">
+<line class="ln" x1="44" x2="44" y1="24" y2="178"></line>
+<line class="ln" x1="44" x2="452" y1="178" y2="178"></line>
+<path d="M44 178 L64 78 Q72 58 80 78 L96 150 Q101 136 106 150 L128 156 Q133 146 138 156 L166 150 Q171 140 176 150 L208 154 Q213 146 218 154 L262 152 Q267 144 272 152 L340 156 Q346 148 352 156 L440 158" fill="none" opacity=".65" stroke="var(--muted)" stroke-width="1.8"></path>
+<path d="M290 178 C297 172, 302 68, 312 58 C322 68, 327 172, 334 178" fill="none" stroke="var(--warn)" stroke-width="2.4"></path>
+<line class="ln" style="stroke:var(--warn)" x1="312" x2="312" y1="46" y2="56"></line>
+<text class="fhz" x="322" y="44">M 峰（窄而高）</text>
+<text class="fs" text-anchor="middle" x="76" y="194">白蛋白</text>
+<text class="fs" text-anchor="middle" x="134" y="194">α₁</text>
+<text class="fs" text-anchor="middle" x="192" y="194">α₂</text>
+<text class="fs" text-anchor="middle" x="248" y="194">β</text>
+<text class="fs" text-anchor="middle" x="356" y="194">γ</text>
+<text class="fs" text-anchor="middle" x="240" y="211">灰线为正常电泳形态：白蛋白峰最高，各区带连续平滑</text>
+</svg>
+<ol class="dlist">
+<li><b>血清蛋白电泳</b>：γ 区出现单峰突起的 <b>M 峰</b>（双克隆可见双 M 峰）</li>
+<li><b>血清免疫固定电泳</b>：明确 M 蛋白的重链与轻链类型，鉴别能力比血清蛋白电泳更灵敏</li>
+<li><b>24 h 尿蛋白电泳 / 免疫固定电泳</b>：游离轻链分子量小、易经肾滤过排出，尿检比血清更易检出（即<b>本周蛋白</b>）</li>
+<li><b>血清游离轻链（FLC）</b>：受累 / 非受累轻链比值异常即提示克隆性增殖，正常比值为 <b>0.26~1.65</b></li>
+</ol>
+<figcaption>少部分患者检不出 M 蛋白，称为<b>不分泌型骨髓瘤</b>。</figcaption>
+</figure>
+</article>
+<article class="module">
+<h3>血液与尿液生化</h3>
+<div class="dx" data-grid="" style="gap:10px">
+<div>
+<h4 class="subh">血液生化</h4>
+<ul>
+<li>骨髓广泛破坏 → <b>高钙血症</b></li>
+<li>肾功能受损 → 血肌酐、尿素氮升高</li>
+<li>低蛋白血症；高球蛋白血症、白球比倒置</li>
+<li><b>LDH</b> 与 <b>β2 微球蛋白</b>常反映肿瘤负荷水平</li>
+<li>C 反应蛋白可反映疾病严重程度</li>
+</ul>
+</div>
+<div>
+<h4 class="subh">尿液生化</h4>
+<ul>
+<li>蛋白尿、管型尿、镜下血尿</li>
+<li>24 h 尿蛋白定量 <b>&gt;0.5 g</b></li>
+<li>尿轻链增多</li>
+<li>尿免疫固定电泳阳性</li>
+</ul>
+</div>
+</div>
+</article>
+<article class="module">
+<h3>影像学检查</h3>
+<h4 class="subh">普通 X 线</h4>
+<p>可发现典型<b class="hl">溶骨性病变</b>——圆形、边缘清楚、<b>凿孔样</b>、多发且大小不等，常见于颅骨、脊柱、骨盆、肋骨、股骨、肱骨等处；另可见弥漫性骨质疏松与病理性骨折。</p>
+<h4 class="subh">CT / MRI / PET-CT</h4>
+<p>在骨病变敏感性、病变程度评估、髓外病变检测及预后疗效评估方面更具优势，适合<b>有骨痛但 X 线未见异常</b>的患者。</p>
+</article>
+<article class="module">
+<h3>细胞遗传学检查</h3>
+<p>MM 细胞低增殖、细胞周期长，传统核型分析不能完全展现其复杂的遗传学异常；<b class="hl">FISH 可发现 90% 以上患者的细胞遗传学异常</b>，常见 17p 缺失、13q 缺失、1q21 扩增及 IGH 易位等。</p>
+<div class="kcard">
+<span class="ktag">知识卡片 · PFS / OS</span><br>
+<b>PFS</b>（progression-free survival，无进展生存期）：从治疗开始到疾病进展或死亡的时间。<br>
+<b>OS</b>（overall survival，总生存期）：从治疗开始（或确诊）到死亡的时间。<br>
+      两者是评估疗效与预后的常用研究终点。
+    </div>
+<p>研究显示，FISH 提示<b>高危</b>的患者治疗反应较差、PFS 及 OS 较低、预后较差。FISH 目前已被用于 MM 的<b>分期、风险度评分分层与预后评估</b>。</p>
+</article>
+</section>
+<!-- ==================== Part 5 诊断与鉴别 ==================== -->
+<section class="part" id="diagnosis">
+<div class="part-tag">PART 05 · 诊断、分型与鉴别</div>
+<h2>诊断标准与鉴别</h2>
+<article class="module">
+<h3>诊断标准</h3>
+<figure data-visual-id="mm-diagnosis-criteria" data-visual-relation="活动性MM＝浆细胞/M蛋白＋CRAB或SLiM任一项；无症状MM＝M蛋白或浆细胞标准＋无CRAB/SLiM" data-visual-source="只需要满足第一条以及第二条再加上第三条中的任何一项……骨髓单克隆浆细胞比例超过60%……游离轻链比值大于等于100……MRI检测出超过一处5mm以上的局灶性骨质破坏" data-visual-title="活动性与无症状骨髓瘤诊断标准" data-visual-type="诊断决策图">
+<div class="dx" data-grid="">
+<div class="dxcard primary">
+<div class="dxhead">活动性（有症状）MM<small>① ＋ ② ＋ ③ 中任意一项</small></div>
+<div class="dxbody">
+<div class="cond"><b>①</b>骨髓单克隆浆细胞比例 &gt;10%，或组织活检证实为浆细胞瘤</div>
+<div class="op">＋</div>
+<div class="cond"><b>②</b>血清和 / 或尿中检出单克隆 M 蛋白</div>
+<div class="op">＋</div>
+<div class="cond"><b>③</b>骨髓瘤相关表现，符合任一组：</div>
+<div class="sub">
+<div><b>CRAB</b>（靶器官损害）</div>
+<ul>
+<li><b>C</b> 校正血清钙 &gt;2.75 mmol/L</li>
+<li><b>R</b> 肌酐清除率 &lt;40 ml/min 或血肌酐 &gt;177 μmol/L</li>
+<li><b>A</b> Hb 低于正常下限 20 g/L 或 &lt;100 g/L</li>
+<li><b>B</b> X 线 / CT / PET-CT 示 ≥1 处溶骨性病变</li>
+</ul>
+<div><b>SLiM</b>（无靶器官损害时的异常指标）</div>
+<ul>
+<li><b>S</b> 骨髓单克隆浆细胞比例 ≥60%</li>
+<li><b>Li</b> 受累 / 非受累血清游离轻链比值 ≥100</li>
+<li><b>M</b> MRI 检出 &gt;1 处、&gt;5 mm 的局灶性骨质破坏</li>
+</ul>
+</div>
+</div>
+</div>
+<div class="dxcard">
+<div class="dxhead">无症状（冒烟型）MM<small>③ 必备，① 与 ② 满足其一或均满足</small></div>
+<div class="dxbody">
+<div class="cond"><b>①</b>血清 M 蛋白 ≥30 g/L，或 24 h 尿轻链 ≥0.5 g</div>
+<div class="op">和 / 或</div>
+<div class="cond"><b>②</b>骨髓单克隆浆细胞比例 10%~59%</div>
+<div class="op">＋</div>
+<div class="cond"><b>③</b>无 CRAB、SLiM 及淀粉样变等<b>终末器官损害</b>表现</div>
+</div>
+</div>
+</div>
+<p class="formula">校正血清钙 = 血清总钙 − 0.025 × 血清白蛋白浓度 + 1</p>
+<figcaption>CRAB 与 SLiM 的阈值即上述切点。</figcaption>
+</figure>
+<div class="insight"><b>诊断切点即治疗门槛</b>：出现 CRAB 或 SLiM 提示按活动性 MM 启动系统治疗；无症状者暂不治疗、以随访为主。</div>
+</article>
+<article class="module">
+<h3>分型</h3>
+<p>按增多的异常免疫球蛋白<b>重链类型</b>分型：</p>
+<div class="chips">
+<span class="chip">IgG 型</span><span class="chip">IgA 型</span><span class="chip">IgD 型</span><span class="chip">IgM 型</span><span class="chip">IgE 型</span><span class="chip">轻链型</span><span class="chip">双克隆型</span>
+</div>
+<p>再按轻链类型分为：<span class="chip hl" style="margin-right:6px">κ 型</span><span class="chip hl">λ 型</span></p>
+</article>
+<article class="module">
+<h3>鉴别诊断</h3>
+<figure data-visual-id="mm-differential-table" data-visual-relation="反应性浆细胞增多、MGUS、冒烟型MM、华氏巨球蛋白血症、淀粉样变性、重链病、骨转移瘤等疾病的鉴别要点对照" data-visual-source="多发性骨髓瘤需要与反应性的浆细胞增多症、意义未明的单克隆球蛋白增多症、华氏巨球蛋白血症、重链病、骨转移瘤等鉴别" data-visual-title="与多发性骨髓瘤的鉴别诊断要点" data-visual-type="对照表">
+<div class="tablewrap">
+<table>
+<thead><tr><th style="width:32%">疾病</th><th>鉴别要点</th></tr></thead>
+<tbody>
+<tr><td>反应性浆细胞增多症</td><td>浆细胞增多一般 &lt;15%，为正常成熟浆细胞；免疫球蛋白<b>多克隆</b>增多；有原发疾病表现，无 MM 相关脏器损害</td></tr>
+<tr><td>MGUS（意义未明的单克隆免疫球蛋白增多症）</td><td>浆细胞 &lt;10%、形态正常，浆细胞标记指数 &lt;0.8%；IgG&lt;30 g/L、IgA&lt;20 g/L；正常免疫球蛋白不减少；无 MM 相关脏器损害；<b>有将来进展为 MM 的风险</b></td></tr>
+<tr><td>冒烟型 MM（SMM）</td><td>M 蛋白或浆细胞比例达无症状标准，但无 CRAB / SLiM 终末器官损害</td></tr>
+<tr><td>华氏巨球蛋白血症（原发性巨球蛋白血症）</td><td>血清 / 尿出现大量单克隆 <b>IgM</b>；骨髓中淋巴浆细胞样细胞增生浸润；一般无溶骨性病变，高钙血症、肾功能不全少见；FISH 无 IGH 易位，常有 <b>MYD88 L265P</b> 突变；需与 IgM 型 MM 鉴别</td></tr>
+<tr><td>原发性系统性淀粉样变性</td><td>骨髓中无骨髓瘤细胞浸润，无溶骨性病变、高钙血症、高粘滞血症等 MM 表现；组织活检<b>刚果红染色阳性</b>；注意 MM 也可伴发淀粉样变</td></tr>
+<tr><td>重链病</td><td>克隆性浆细胞合成、分泌<b>不完整</b>的单克隆免疫球蛋白——仅有重链、轻链缺失，含 γ、α、μ、δ 4 种；免疫电泳见血中仅有单克隆重链而无轻链</td></tr>
+<tr><td>伴发于非浆细胞病的单克隆免疫球蛋白增高</td><td>见于慢性感染、自身免疫病、恶性血液病、非血液系统恶性肿瘤、神经系统疾病、皮肤病、器官移植等；IgG&lt;30 g/L、IgA&lt;20 g/L、IgM&lt;10 g/L；本身不引起症状，表现取决于原发病；骨髓无骨髓瘤细胞，X 线无溶骨性病变</td></tr>
+<tr><td>骨转移瘤</td><td>血中一般<b>无 M 成分</b>（偶伴单克隆免疫球蛋白增多）；骨髓穿刺或活检可见<b>成堆转移癌细胞</b>；有原发肿瘤的临床表现</td></tr>
+<tr><td>甲状旁腺功能亢进</td><td>骨质改变为广泛缺钙、纤维囊性骨炎与骨囊肿形成；血、尿中无单克隆免疫球蛋白及其轻链，骨髓无骨髓瘤细胞；甲状旁腺激素水平有助鉴别</td></tr>
+<tr><td>MGRS（单克隆免疫球蛋白相关性肾损害）</td><td>M 蛋白或其片段导致肾损害，血液学异常与 MGUS 相似；需<b>活检证实</b>肾损害由 M 蛋白直接或间接导致；可由 MM、淋巴浆细胞淋巴瘤（含华氏巨球蛋白血症）等引起</td></tr>
+</tbody>
+</table>
+</div>
+<figcaption>鉴别核心：浆细胞形态与比例、M 蛋白水平、正常免疫球蛋白是否减少、有无 MM 相关脏器损害及特征性遗传学改变。</figcaption>
+</figure>
+</article>
+</section>
+<!-- ==================== Part 6 分期与预后 ==================== -->
+<section class="part" id="staging">
+<div class="part-tag">PART 06 · 分期与预后</div>
+<h2>三期体系与风险分层</h2>
+<article class="module">
+<h3>DS 分期</h3>
+<figure data-visual-id="mm-ds-staging" data-visual-relation="DS I期低肿瘤负荷，III期满足任一高负荷指标，II期介于两者之间；A/B亚型按肾功能划分" data-visual-source="一期是满足血红蛋白大于100g每升……三期的话满足以下一个或者多个条件……亚型分为A亚型和B亚型" data-visual-title="DS 分期标准与 A/B 亚型" data-visual-type="分期对照图">
+<div class="st3" data-grid="">
+<div class="stc i">
+<div class="sth">I 期 · 低肿瘤负荷</div>
+<ul>
+<li>Hb &gt;100 g/L</li>
+<li>血钙 &lt;2.65 mmol/L</li>
+<li>骨骼 X 线结构正常，或孤立性浆细胞瘤</li>
+<li>M 蛋白产生率低：IgG&lt;50 g/L、IgA&lt;30 g/L、本周蛋白&lt;4 g/24h</li>
+</ul>
+</div>
+<div class="stc">
+<div class="sth">II 期</div>
+<div class="stx">介于 I 期与 III 期之间</div>
+</div>
+<div class="stc iii">
+<div class="sth">III 期 · 高肿瘤负荷</div>
+<ul>
+<li>满足<b>任一</b>即可：</li>
+<li>Hb &lt;85 g/L（贫血）</li>
+<li>血钙 &gt;2.65 mmol/L（高钙）</li>
+<li>溶骨性病变 &gt;3 处</li>
+<li>M 蛋白产生率高：IgG&gt;70 g/L、IgA&gt;50 g/L、本周蛋白&gt;12 g/24h</li>
+</ul>
+</div>
+</div>
+<div class="subbar"><b>A 亚型</b> 肾功能正常：肌酐清除率 &gt;40 ml/min，或血肌酐 &lt;177 μmol/L（2 mg/dL） · <b>B 亚型</b> 肾功能不全：肌酐清除率 ≤40 ml/min，或血肌酐 ≥177 μmol/L</div>
+<figcaption>III 期各条指标均指向肿瘤负荷高。</figcaption>
+</figure>
+</article>
+<article class="module">
+<h3>ISS 与 RISS 分期</h3>
+<figure data-visual-id="mm-iss-riss" data-visual-relation="ISS基于β2微球蛋白与白蛋白；RISS在ISS基础上叠加细胞遗传学高危与LDH" data-visual-source="ISS标准一七血清贝塔二微球蛋白小于3.5mg/L，白蛋白大于35g/L，三七血清微贝塔二微球蛋白大于等于5.5mg/L……RISS……加上非细胞遗传学的高危，同时LDH水平正常" data-visual-title="ISS 与 RISS 分期对照" data-visual-type="分期对照表">
+<div class="tablewrap">
+<table>
+<thead><tr><th style="width:14%">期别</th><th>ISS</th><th>RISS（在 ISS 基础上叠加）</th></tr></thead>
+<tbody>
+<tr><td><b>I 期</b></td><td>β2 微球蛋白 &lt;3.5 mg/L <b>且</b> 白蛋白 ≥35 g/L</td><td>＋ 无细胞遗传学高危，<b>且</b> LDH 正常</td></tr>
+<tr><td><b>II 期</b></td><td>介于 I 期与 III 期之间</td><td>介于 I 期与 III 期之间</td></tr>
+<tr><td><b>III 期</b></td><td>β2 微球蛋白 ≥5.5 mg/L</td><td>＋ 伴细胞遗传学高危（17p 缺失 / t(4;14)）<b>或</b> LDH 高于正常</td></tr>
+</tbody>
+</table>
+</div>
+<figcaption>ISS 仅依据血清 β2 微球蛋白与白蛋白两项；β2 微球蛋白水平需<b>排除肾功能不全</b>的影响。</figcaption>
+</figure>
+</article>
+<article class="module">
+<h3>预后因素与 mSMART 风险分层</h3>
+<p>MM 是高度异质性疾病，精准预后分层仍在探索中。预后主要取决于三个因素：</p>
+<ul>
+<li><b>宿主因素</b>：年龄是独立预后因子；体能状态与老年综合评估（GA 评分）可用于预后评估；</li>
+<li><b>肿瘤特征</b>：DS 分期已被证实对肿瘤负荷和临床进展的判断有重要作用；ISS / RISS 主要用于预后判断；mSMART 风险分层系统也被广泛应用，支持「按危险分层调整治疗」；</li>
+<li><b>治疗反应</b>：获得完全缓解（CR）、甚至流式细胞术检测<b>微小残留病灶（MRD）阴性</b>，是预后良好的指标。</li>
+</ul>
+<p>此外，肾功能异常、髓外病变、循环浆细胞量也是影响预后的因素。</p>
+<figure data-visual-id="mm-msmart-risk" data-visual-relation="FISH高危异常、RISS III期、LDH升高等归入高危组；三倍体、t(11;14)、t(6;14)归入标危组；双打击/三打击均属高危" data-visual-source="高危组由这个FRSH荧光原位杂交的一个情况，包括14和4的异位、14和16的异位、14和20的异位、17P段的缺失，还有P53的突变、一的Q的扩增……标危组……三倍体，然后11、14的异位，6和14的异位" data-visual-title="mSMART 风险分层" data-visual-type="风险分层图">
+<div class="risk2" data-grid="">
+<div class="rk high">
+<div class="rkh">高危组</div>
+<ul>
+<li>FISH 异常：t(4;14)、t(14;16)、t(14;20)、17p 缺失、p53 突变、1q 扩增</li>
+<li>RISS III 期（β2 微球蛋白 ≥5.5 mg/L 且存在遗传学高危）</li>
+<li>LDH 高于正常（提示肿瘤负荷大）</li>
+<li>S 期 DNA 分裂浆细胞比例高</li>
+<li>高危基因表达谱（GEP）</li>
+</ul>
+</div>
+<div class="rk std">
+<div class="rkh">标危组</div>
+<ul>
+<li>三倍体</li>
+<li>t(11;14)</li>
+<li>t(6;14)</li>
+</ul>
+</div>
+</div>
+<div class="subbar" style="border-left-color:var(--warn)"><b>双打击</b>：具备任意 2 个高危异常 · <b>三打击</b>：具备 3 个及以上高危异常——均按高危处理</div>
+<figcaption>分层主要依据 FISH 荧光原位杂交结果、肿瘤负荷指标与基因表达谱。</figcaption>
+</figure>
+</article>
+</section>
+<!-- ==================== Part 7 治疗策略 ==================== -->
+<section class="part" id="treatment">
+<div class="part-tag">PART 07 · 治疗策略</div>
+<h2>系统治疗与移植</h2>
+<article class="module">
+<h3>治疗总路径</h3>
+<figure data-visual-id="mm-treatment-pathway" data-visual-relation="新诊断有症状MM→评估移植适宜性→适合者三药诱导后动员采集并行自体移植→维持治疗；不适合移植或老年者体能评估后调整剂量" data-visual-source="应当采取包括诱导巩固治疗，还有造血干细胞移植以及维持治疗等的系统治疗……诱导治疗目前多以蛋白酶体抑制剂联合免疫调节剂以及地塞米松三药为主，三药联合优于二药" data-visual-title="新诊断有症状 MM 的治疗路径" data-visual-type="治疗流程图">
+<div class="flow">
+<div class="fstep strong">新诊断有症状 MM（存在 CRAB / SLiM 表现）→ 系统治疗：诱导 + 巩固 + 造血干细胞移植 + 维持</div>
+<div class="farrow"></div>
+<div class="fstep">评估移植适宜性（年龄 ≤65 岁、体能状态良好等）</div>
+<div class="farrow"></div>
+</div>
+<div class="tpsplit" data-grid="">
+<div class="tpbranch primary">
+<div class="tbh">适合自体移植者</div>
+<ol>
+<li>新药三药诱导：<b>蛋白酶体抑制剂 + 免疫调节剂 + 地塞米松</b></li>
+<li>诱导 3~4 疗程，达 PR 及更好疗效</li>
+<li>干细胞动员、采集</li>
+<li>自体造血干细胞移植（ASCT）</li>
+<li>巩固 2~4 疗程</li>
+<li>维持治疗</li>
+</ol>
+</div>
+<div class="tpbranch">
+<div class="tbh">不适合移植 / 老年患者</div>
+<ol>
+<li>治疗前进行体能状态评估</li>
+<li>后续相应调整药物剂量</li>
+<li>可用含烷化剂方案</li>
+</ol>
+</div>
+</div>
+<figcaption>诱导<b>三药联合优于二药</b>；适合移植者应避免烷化剂、亚硝脲类药物（影响干细胞采集）。</figcaption>
+</figure>
+<div class="insight"><b>无症状（冒烟型）骨髓瘤暂不推荐治疗</b>：以随访为主；高危 SMM 患者可考虑进入临床试验。</div>
+</article>
+<article class="module">
+<h3>诱导治疗与监测</h3>
+<h4 class="subh">疗效评估与换药节点</h4>
+<p>一般 3~4 个疗程（含新药方案可提前）评估疗效：达<b class="hl">微小缓解（MR）以上</b> → 原方案继续治疗，直至疾病进入平台期；达不到 MR 以上 → 提示<b class="wr">原发耐药或疾病进展</b>，需更换治疗方案。</p>
+<h4 class="subh">随访监测</h4>
+<p>诱导期间<b>每月</b>复查血清免疫球蛋白定量及 M 蛋白定量，监测血细胞计数、BUN、肌酐、血钙、血清游离轻链；如无新发骨病变或骨痛加重，可间隔较长时间再复查 X 线、MRI、CT 或 PET-CT。</p>
+<h4 class="subh">药物副作用管理</h4>
+<div class="tablewrap">
+<table>
+<thead><tr><th style="width:22%">药物</th><th>主要副作用与提示</th></tr></thead>
+<tbody>
+<tr><td><b>硼替佐米</b></td><td>胃肠道反应、乏力、周围神经病变；<b>每周一次给药并采用皮下注射</b>，可减少相关周围神经病变</td></tr>
+<tr><td><b>沙利度胺</b></td><td>乏力、皮疹、心动过缓、周围神经病变、便秘、<b class="wr">致畸</b></td></tr>
+<tr><td><b>来那度胺</b></td><td>血小板及中性粒细胞减少</td></tr>
+</tbody>
+</table>
+</div>
+<p><b class="wr">深静脉血栓</b>是沙利度胺与来那度胺<b>共同的严重副作用</b>——对可能发生血栓的高危患者，应常规服用阿司匹林或其他抗凝剂预防。</p>
+</article>
+<article class="module">
+<h3>巩固与维持治疗</h3>
+<p><b>巩固</b>：在诱导或自体移植获得最大疗效后，用原诱导方案巩固 <b class="hl">2~4 个疗程</b>，进一步提高疗效与缓解深度。</p>
+<p><b>维持</b>：用于<b>延长自体移植后的完全缓解时间</b>，一般在巩固治疗后或取得最佳疗效、进入平台期时开始；选用硼替佐米、来那度胺、沙利度胺单药或联合糖皮质激素；<b>中危或高危患者推荐硼替佐米或伊沙佐米为基础、联合来那度胺</b>等方案。</p>
+<p>治疗的合适持续时间迄今尚不明确——只要患者能获益或耐受，应<b>持续接受抗骨髓瘤治疗</b>。</p>
+</article>
+<article class="module">
+<h3>造血干细胞移植</h3>
+<h4 class="subh">自体移植（ASCT）</h4>
+<p>可提高缓解率、延长无事件生存，<b class="hl">高危患者获益明显</b>，是适合移植患者的<b>标准治疗</b>；<b>肾功能不全及老年并非移植禁忌</b>。所有适合移植者建议移植前采集<b>足够两次移植量</b>的外周血干细胞：一份用于首次 ASCT（常规 4 疗程诱导后进行），另一份冻存——首次移植未达 CR/VGPR 或移植后复发者，可进行二次 ASCT。</p>
+<h4 class="subh">异基因移植</h4>
+<p>理论上可作为治愈选择，但受并发症多、年龄偏大、缺乏供者等限制，<b>不能广泛开展</b>；部分年轻、高危、复发难治的患者可考虑。</p>
+</article>
+<article class="module">
+<h3>复发难治的治疗</h3>
+<div class="kcard">
+<span class="ktag">知识卡片 · RRMM</span><br>
+<b>RRMM</b> = relapsed / refractory multiple myeloma，中文<b>复发 / 难治性多发性骨髓瘤</b>：复发指获得缓解后疾病再次进展；难治指对治疗无效或末次治疗后早期再次进展。
+    </div>
+<ul>
+<li>缓解后<b>半年内复发</b> → 换用以前未采用过的新方案；</li>
+<li>缓解后<b>半年以上复发</b> → 可用原诱导缓解方案，或换用未用过的新方案；</li>
+<li><b>原发难治</b> → 换用未用过的新方案；未达 PR 以上疗效且条件合适者，尽快行自体移植；</li>
+<li>条件合适者可行自体或异基因造血干细胞移植；符合条件者<b class="hl">积极纳入临床试验</b>。</li>
+</ul>
+<p>尽管新药不断出现，几乎所有 MM 患者最终仍面临复发——这是临床面临的<b class="wr">巨大挑战</b>。可选择两药或三药以上新药联合方案：蛋白酶体抑制剂（硼替佐米、卡非佐米、伊沙佐米）＋ 免疫调节剂（沙利度胺、来那度胺、泊马度胺）＋ 抗 CD38 单克隆抗体 ＋ 糖皮质激素 ± 烷化剂。此外，靶向新通路的药物——组蛋白去乙酰化酶抑制剂、BCL-2 抑制剂、XPO1 抑制剂、PD-1 抑制剂以及 CAR-T 等免疫治疗——也已获得令人鼓舞的疗效，值得期待。</p>
+</article>
+</section>
+<!-- ==================== Part 8 并发症与支持治疗 ==================== -->
+<section class="part" id="support">
+<div class="part-tag">PART 08 · 并发症与支持治疗</div>
+<h2>靶器官保护</h2>
+<article class="module">
+<h3>骨病管理</h3>
+<p>骨破坏是 MM 的典型特征之一。<b class="hl">无论有无明显溶骨性病变，均建议使用双膦酸盐</b>——可诱导破骨细胞死亡，减轻骨痛、减少骨相关事件、提高生活质量。</p>
+<div class="tablewrap">
+<table>
+<thead><tr><th style="width:34%">常用药物</th><th>用法</th></tr></thead>
+<tbody>
+<tr><td>唑来膦酸</td><td>4 mg 静脉滴注，每 3~4 周一次</td></tr>
+<tr><td>帕米膦酸二钠</td><td>60~90 mg 静脉滴注，每 3~4 周一次</td></tr>
+</tbody>
+</table>
+</div>
+<ul>
+<li>静脉剂型建议<b>疾病前 2 年每月一次</b>，之后根据抗骨髓瘤疗效决定是否继续；复发后仍需治疗。口服剂型可长期使用；出现新的骨相关事件则<b>重新计算使用时间</b>。</li>
+<li>用药者<b>每月检测肾功能与尿常规</b>；年龄 &gt;65 岁或血肌酐 &gt;2 mg/dL 者，按肌酐清除率调整剂量。</li>
+<li><b class="wr">颌骨坏死（ONJ）</b>风险随用药时间延长而增加，典型表现为颌骨感染伴骨坏死——给药前应评估口腔情况；如需口腔创伤性操作，应<b>停用双膦酸盐 3 个月后</b>进行，并加强抗感染。</li>
+</ul>
+<p>局部处理：严重骨痛可酌情使用镇痛剂；<b>即将发生病理性骨折或脊髓压迫</b>时，可行受累部位小剂量放疗，严重者外科手术干预。</p>
+<div class="kcard">
+<span class="ktag">RANKL 抑制剂 · 地舒单抗</span><br>
+      地舒单抗是 RANKL 的<b>全人源 IgG2 单克隆抗体</b>：阻止 RANKL 与破骨细胞及其前体表面的 RANK 结合，抑制破骨细胞活化与成熟，从而抑制肿瘤生长、减少骨质破坏。<b>不经肾脏清除</b>，肾功能不全者无需调整剂量；但<b>使用前必须检测血钙</b>，低钙者先纠正——重度肾功能不全（肌酐清除率 &lt;30 ml/min）或接受透析的患者发生低钙血症的风险更高。
+    </div>
+</article>
+<article class="module">
+<h3>其他并发症的处理</h3>
+<figure data-visual-id="mm-support-matrix" data-visual-relation="高钙、肾衰、贫血、感染、高粘滞、血栓、周围神经病变各并发症的处理要点对照" data-visual-source="高钙血症嗯治疗包括积极的水化利尿……可采用血浆置换术改善肾功能……对于反复感染者可以考虑静脉输注免疫球蛋白" data-visual-title="常见并发症的支持治疗要点" data-visual-type="对照表">
+<div class="tablewrap">
+<table>
+<thead><tr><th style="width:24%">并发症</th><th>处理要点</th></tr></thead>
+<tbody>
+<tr><td>高钙血症</td><td>积极水化利尿：每天补液 2000~3000 ml、保持尿量 &gt;1500 ml/24h；双膦酸盐抑制破骨细胞活性；可加用糖皮质激素或降钙素，多数患者 1~3 天内血钙恢复正常</td></tr>
+<tr><td>急性肾衰竭</td><td>多为管型肾病、伴血清游离轻链升高：可行<b>血浆置换</b>改善肾功能，必要时血液透析；避免使用非甾体类抗炎药与静脉注射造影剂</td></tr>
+<tr><td>贫血</td><td>在治疗 MM 本身的前提下使用<b>促红细胞生成素</b>（尤其伴肾衰者）；可输注红细胞，尽量维持 Hb &gt;80 g/L</td></tr>
+<tr><td>感染</td><td>反复感染者可静脉输注免疫球蛋白；接种肺炎与流感疫苗；长期含糖皮质激素方案者预防肺孢子虫肺炎、疱疹病毒与真菌感染；接受硼替佐米治疗时应预防带状疱疹</td></tr>
+<tr><td>高粘滞血症</td><td>严重时行<b>血浆置换</b>，快速去除大量异常免疫球蛋白、降低血液粘稠度、缓解症状</td></tr>
+<tr><td>血栓预防</td><td>沙利度胺 / 来那度胺方案者：阿司匹林 50~100 mg/d 预防；高危患者可用低分子肝素；出现血栓事件需停药并使用低分子肝素，有肝素禁忌者用华法林</td></tr>
+<tr><td>周围神经病变</td><td>补充维生素 B6、B12（甲钴胺）、叶酸等，可用细胞保护剂（氨磷汀）预防；研究显示针灸配合神经营养药物有较好疗效；不能耐受的神经痛可在医生指导下用曲马多或阿片类药物缓解</td></tr>
+</tbody>
+</table>
+</div>
+<figcaption>骨病管理见上一模块；周围神经病变可由 MM 浸润、M 蛋白异常及药物治疗共同引起。</figcaption>
+</figure>
+</article>
+<article class="module">
+<h3>疗效评估标准</h3>
+<figure data-visual-id="mm-response-ladder" data-visual-relation="PD→SD→MR→PR→VGPR→CR→sCR 缓解深度递增，MR 以上可原方案继续，达不到提示原发耐药需换方案" data-visual-source="严格上的完全缓解称为SCR……非常好的部分缓解VGPR部分缓解PR微小缓解MR疾病稳定SD疾病进展PD……达不到微小缓解以上者，则原发耐药……需要更换治疗方案" data-visual-title="疗效评估阶梯：从 PD 到 sCR" data-visual-type="疗效阶梯图">
+<div class="ladv">
+<div class="lr"><b>PD</b><i class="w" style="width:18%"></i><em>疾病进展</em></div>
+<div class="lr"><b>SD</b><i style="width:30%"></i><em>疾病稳定</em></div>
+<div class="lr"><b>MR</b><i style="width:42%"></i><em>微小缓解</em></div>
+<div class="lr"><b>PR</b><i class="a" style="width:54%; opacity:.55"></i><em>部分缓解</em></div>
+<div class="lr"><b>VGPR</b><i class="a" style="width:66%; opacity:.75"></i><em>非常好的部分缓解</em></div>
+<div class="lr"><b>CR</b><i class="a" style="width:78%"></i><em>完全缓解</em></div>
+<div class="lr"><b>sCR</b><i class="a" style="width:90%"></i><em>严格意义的完全缓解</em></div>
+</div>
+<figcaption>条宽示意缓解深度递增。达到 <b>MR 以上</b>可原方案继续至平台期；达不到 MR 以上提示<b>原发耐药</b>，需换方案。另有临床复发与 CR 后复发两类复发判定。</figcaption>
+</figure>
+</article>
+</section>
+</main>
+<template id="share-cover"><svg height="512" viewBox="0 0 512 512" width="512" xmlns="http://www.w3.org/2000/svg">
+<rect fill="#f3f6f7" height="512" width="512"></rect>
+<ellipse cx="262" cy="278" fill="#ffffff" rx="148" ry="116" stroke="#0f766e" stroke-width="5"></ellipse>
+<ellipse cx="308" cy="240" fill="#0f766e" rx="62" ry="50"></ellipse>
+<circle cx="322" cy="226" fill="#0a5a54" r="10"></circle>
+<ellipse cx="188" cy="318" fill="#dcecea" rx="42" ry="28"></ellipse>
+<circle cx="240" cy="320" fill="#bfe0dc" r="8"></circle>
+<circle cx="266" cy="336" fill="#bfe0dc" r="6"></circle>
+<circle cx="298" cy="316" fill="#bfe0dc" r="7"></circle>
+<circle cx="216" cy="294" fill="#bfe0dc" r="5"></circle>
+<g fill="#c05a48" stroke="#a34436" stroke-width="2.5">
+<ellipse cx="118" cy="76" rx="26" ry="11"></ellipse>
+<ellipse cx="118" cy="94" rx="26" ry="11"></ellipse>
+<ellipse cx="118" cy="112" rx="26" ry="11"></ellipse>
+<ellipse cx="118" cy="130" rx="26" ry="11"></ellipse>
+<ellipse cx="118" cy="148" rx="26" ry="11"></ellipse>
+</g>
+<circle cx="404" cy="98" fill="#c05a48" r="22"></circle>
+<circle cx="404" cy="98" fill="#f3f6f7" opacity=".55" r="9"></circle>
+<g fill="#c05a48" stroke="#a34436" stroke-width="2.5">
+<ellipse cx="402" cy="380" rx="26" ry="11"></ellipse>
+<ellipse cx="402" cy="398" rx="26" ry="11"></ellipse>
+<ellipse cx="402" cy="416" rx="26" ry="11"></ellipse>
+<ellipse cx="402" cy="434" rx="26" ry="11"></ellipse>
+</g>
+<circle cx="150" cy="452" fill="#0f766e" opacity=".5" r="7"></circle>
+<circle cx="176" cy="462" fill="#0f766e" opacity=".35" r="5"></circle>
+</svg></template>
+<script>
+(function(){
+  var figs=document.querySelectorAll('figure');
+  for(var i=0;i<figs.length;i++){figs[i].classList.add('pre');}
+  if('IntersectionObserver' in window){
+    var io=new IntersectionObserver(function(es){
+      es.forEach(function(e){ if(e.isIntersecting){ e.target.classList.add('vis'); io.unobserve(e.target); } });
+    },{threshold:.08});
+    figs.forEach(function(f){io.observe(f);});
+    var links=Array.prototype.slice.call(document.querySelectorAll('.nav-inner a'));
+    var secs=links.map(function(l){return document.getElementById(l.getAttribute('href').slice(1));});
+    var spy=new IntersectionObserver(function(es){
+      es.forEach(function(e){
+        if(e.isIntersecting){
+          links.forEach(function(l){l.classList.remove('on');});
+          var l=links[secs.indexOf(e.target)];
+          if(l){l.classList.add('on');}
+        }
+      });
+    },{rootMargin:'-12% 0px -78% 0px'});
+    secs.forEach(function(s){ if(s){spy.observe(s);} });
+  } else {
+    figs.forEach(function(f){f.classList.add('vis');});
+  }
+})();
+</script>
+
+</body></html>

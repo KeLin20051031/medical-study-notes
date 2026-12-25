@@ -1,0 +1,1127 @@
+<!DOCTYPE html><html lang="zh-CN" data-recap-state="ok"><head><script>(function (measureRoot) {
+  var RESIZE = 'voice-recorder:resize';
+  var MEASURE = 'voice-recorder:measure';
+  var SCROLL = 'voice-recorder:scroll';
+  var STATE_ATTRIBUTE = 'data-recap-state';
+  var DEFAULT_STATE = 'ok';
+  var MEASURE_FALLBACK_DELAY = 120;
+  var pending = false;
+  var pendingTimer = null;
+  var lastHeight = 0;
+  var lastBackgroundColor;
+  var lastViewportHeight = window.innerHeight;
+  var expanding = 0;
+  var raf = window.requestAnimationFrame
+    || window.webkitRequestAnimationFrame
+    || function (callback) { return setTimeout(callback, 16); };
+
+  function readState() {
+    try {
+      return document.documentElement.getAttribute(STATE_ATTRIBUTE) || DEFAULT_STATE;
+    } catch (error) {
+      return DEFAULT_STATE;
+    }
+  }
+
+  function isBlankColor(color) {
+    return !color || color === 'transparent' || /^rgba\([^)]*,\s*0\s*\)$/.test(color);
+  }
+
+  function readBackgroundColor() {
+    try {
+      var elements = [document.body, document.documentElement];
+      for (var i = 0; i < elements.length; i += 1) {
+        if (!elements[i]) continue;
+        var color = getComputedStyle(elements[i]).backgroundColor;
+        if (isBlankColor(color)) continue;
+        // 半透明色无法直接作为外层底色，交给现有主题默认色兜底。
+        if (/^rgba\(/.test(color) && !/,\s*1\s*\)$/.test(color)) return '';
+        return color;
+      }
+    } catch (error) {
+      // 取色失败不影响高度同步。
+    }
+    return '';
+  }
+
+  function measure() {
+    pending = false;
+    if (pendingTimer) {
+      clearTimeout(pendingTimer);
+      pendingTimer = null;
+    }
+    var body = document.body;
+    if (!body) return;
+    var style = getComputedStyle(body);
+    var height = Math.ceil(Math.max(body.scrollHeight, body.offsetHeight)
+      + (parseFloat(style.marginTop) || 0) + (parseFloat(style.marginBottom) || 0));
+    // 纪要只量 body。html 的百分比高度会跟随 iframe，叠加内边距后会反复撑高。
+    if (measureRoot) {
+      // 图文网页还要包含折叠到 body 外的首尾边距和小数像素。
+      var root = document.documentElement;
+      var rootHeight = root.getBoundingClientRect ? root.getBoundingClientRect().height : root.offsetHeight;
+      height = Math.max(height, Math.ceil(rootHeight || 0));
+      // 例如 100vh 封面后还有正文，iframe 每次扩高都会让封面再变高。
+      var resizedByParent = window.innerHeight !== lastViewportHeight && window.innerHeight === lastHeight;
+      lastViewportHeight = window.innerHeight;
+      expanding = resizedByParent && height > lastHeight ? expanding + 1 : 0;
+    }
+    var backgroundColor = readBackgroundColor();
+    if (height <= 0 || (height === lastHeight && backgroundColor === lastBackgroundColor)) return;
+    lastHeight = height;
+    lastBackgroundColor = backgroundColor;
+    var layout = {
+      type: RESIZE,
+      height: height,
+      backgroundColor: backgroundColor,
+      state: readState(),
+    };
+    if (expanding >= 2) layout.useViewportHeight = true;
+    window.parent.postMessage(layout, '*');
+  }
+
+  function reportHeight() {
+    if (pending) return;
+    pending = true;
+    // rAF 在后台标签或被节流时可能长期不触发，用定时器兜底解锁，避免闩锁永久卡住。
+    pendingTimer = setTimeout(measure, MEASURE_FALLBACK_DELAY);
+    raf(measure);
+  }
+
+  window.addEventListener('message', function (event) {
+    if (event.source !== window.parent || !event.data || event.data.type !== MEASURE) return;
+    lastHeight = 0;
+    reportHeight();
+  });
+
+  function scrollToAnchor(hash) {
+    if (window.parent === window || !hash || hash.charAt(0) !== '#') return;
+    // 保留原生导航，直接读取浏览器选中的目标；ID 编码、旧式 name 和 :target 语义均由浏览器处理。
+    var target = document.querySelector(':target');
+    if (!target) {
+      var name = hash.slice(1);
+      try { name = decodeURIComponent(name); } catch (error) { /* 保留非标准编码的 ID。 */ }
+      if (name && name.toLowerCase() !== 'top') return;
+    }
+    if (target && !target.getClientRects().length) return;
+    // :target 或正文 hashchange 处理可能展开内容，先同步高度，避免父页按旧高度截断坐标。
+    measure();
+    // 使用正文文档坐标：原生导航可能先滚动旧尺寸的 iframe，全文扩高后内部滚动会归零。
+    var top = target ? target.getBoundingClientRect().top + (window.pageYOffset || 0) : 0;
+    if (target) top -= parseFloat(getComputedStyle(target).scrollMarginTop) || 0;
+    if (!isFinite(top)) return;
+    window.parent.postMessage({ type: SCROLL, top: Math.max(0, top) }, '*');
+  }
+
+  if (document.addEventListener) {
+    document.addEventListener('click', function (event) {
+      if (event.defaultPrevented || event.button !== 0
+        || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+      var link = event.target;
+      while (link && (!link.tagName || link.tagName.toLowerCase() !== 'a')) link = link.parentNode;
+      if (!link || window.parent === window) return;
+      var previousURL = window.location.href;
+      // 捕获阶段只观察。等正文的 document/window 委托及默认动作完成后再检查是否被取消。
+      setTimeout(function () {
+        if (event.defaultPrevented || window.location.href !== previousURL || link.hasAttribute('download')) return;
+        var base = document.querySelector('base[target]');
+        var target = link.getAttribute('target') || (base && base.getAttribute('target'));
+        if (target && target.toLowerCase() !== '_self') return;
+        var href = link.href;
+        if (typeof href !== 'string' || href !== previousURL) return;
+        var separator = href.indexOf('#');
+        // 只补同一 URL 的重复点击；新的 fragment 由原生导航和 hashchange 处理。
+        if (separator >= 0) scrollToAnchor(href.slice(separator));
+      }, 0);
+    }, true);
+  }
+  window.addEventListener('hashchange', function () {
+    var href = window.location.href;
+    setTimeout(function () {
+      if (window.location.href !== href) return;
+      var separator = href.indexOf('#');
+      // location.hash 无法区分没有 fragment 和空 #；前者保留浏览器的历史位置恢复。
+      if (separator >= 0) scrollToAnchor(href.slice(separator));
+    }, 0);
+  });
+
+  function watchImages() {
+    var images = document.images || [];
+    for (var i = 0; i < images.length; i += 1) {
+      if (images[i].complete || !images[i].addEventListener) continue;
+      images[i].addEventListener('load', reportHeight);
+      images[i].addEventListener('error', reportHeight);
+    }
+  }
+
+  function observe() {
+    if (window.ResizeObserver) {
+      var sizeObserver = new ResizeObserver(reportHeight);
+      sizeObserver.observe(document.documentElement);
+      if (document.body) sizeObserver.observe(document.body);
+    }
+    if (window.MutationObserver) {
+      // 子树变化也要观察：未标注宽高的图片和异步样式都会改变正文高度。
+      new MutationObserver(reportHeight).observe(document.documentElement, {
+        attributes: true,
+        attributeFilter: ['class', 'style', 'data-theme'],
+        childList: true,
+        subtree: true,
+      });
+    }
+    if (window.matchMedia) {
+      var theme = window.matchMedia('(prefers-color-scheme: dark)');
+      if (theme.addEventListener) theme.addEventListener('change', reportHeight);
+      else if (theme.addListener) theme.addListener(reportHeight);
+    }
+    watchImages();
+    reportHeight();
+    if (document.fonts && document.fonts.ready && document.fonts.ready.then) {
+      document.fonts.ready.then(reportHeight);
+    }
+  }
+
+  if (document.readyState === 'loading' && document.addEventListener) {
+    document.addEventListener('DOMContentLoaded', observe);
+  } else {
+    observe();
+  }
+  window.addEventListener('load', reportHeight);
+  window.addEventListener('resize', reportHeight);
+})(false);</script>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="content-status" content="substantive">
+<title>贫血总论与缺铁性贫血、再生障碍性贫血</title>
+<meta name="artifact-kind" content="mixed">
+<style>
+:root{
+  --page-bg:#F6F7F9;--surface:#FFFFFF;--bg-soft:#F1F3F6;--text:#1F2430;--muted:#5B6472;--border:#E3E6EC;
+  --accent:#B42318;--accent-soft:#FAE8E5;--on-accent:#FFFFFF;
+  --warn:#A85B00;--warn-soft:#FBF0DC;
+  --ok:#0B7A4B;--ok-soft:#E2F4EA;
+  --blue:#1E5FA8;--blue-soft:#E7EFF9;
+  --purple:#6B3FA8;--purple-soft:#EFE9FA;
+  --brown:#8A4B2A;--brown-soft:#F5EAE0;
+  --radius:14px;--font:"PingFang SC","Hiragino Sans GB","Microsoft YaHei","Noto Sans SC",sans-serif;
+  color-scheme:light dark;
+}
+@media (prefers-color-scheme: dark){:root{
+  --page-bg:#131519;--surface:#1C2026;--bg-soft:#222730;--text:#E8EAF0;--muted:#9AA3B2;--border:#2E3440;
+  --accent:#F08072;--accent-soft:#3A2320;--on-accent:#14161A;
+  --warn:#E2A65C;--warn-soft:#33291B;
+  --ok:#57C996;--ok-soft:#16301F;
+  --blue:#7AA7DE;--blue-soft:#1C2A3D;
+  --purple:#B795E4;--purple-soft:#282038;
+  --brown:#D2A077;--brown-soft:#312620;
+}}
+*{box-sizing:border-box;margin:0;padding:0}
+html{scroll-behavior:smooth}
+body{font-family:var(--font);background-color:var(--page-bg);color:var(--text);line-height:1.78;font-size:16px;-webkit-font-smoothing:antialiased}
+.wrap{max-width:880px;margin:0 auto;padding:0 18px}
+.masthead{padding:46px 18px 6px}
+.kicker{font-size:12.5px;font-weight:700;letter-spacing:2px;color:var(--accent);margin-bottom:10px}
+h1{font-size:clamp(24px,4.6vw,32px);line-height:1.32;letter-spacing:.5px}
+.subtitle{color:var(--muted);font-size:14px;margin-top:10px}
+.topnav{position:sticky;top:0;z-index:60;background:color-mix(in srgb, var(--page-bg) 84%, transparent);backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px);border-bottom:1px solid var(--border);margin-top:18px}
+.topnav .wrap{display:flex;gap:2px;overflow-x:auto}
+.topnav a{flex:0 0 auto;padding:12px 13px;color:var(--muted);text-decoration:none;font-size:14px;border-bottom:2px solid transparent;white-space:nowrap}
+.topnav a:hover{color:var(--accent)}
+.part{margin-top:46px;scroll-margin-top:66px}
+.part-head{border-left:4px solid var(--accent);padding-left:13px}
+.part-no{font-size:12px;color:var(--accent);font-weight:700;letter-spacing:1.5px;display:block}
+.part-title{font-size:21px;font-weight:700;line-height:1.4}
+.part-desc{color:var(--muted);font-size:13.5px;margin:6px 0 18px;padding-left:17px}
+.mod{background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);padding:20px 20px 16px;margin-bottom:16px;scroll-margin-top:70px}
+.mod h3{font-size:17px;margin-bottom:10px;line-height:1.5}
+.idx{color:var(--accent);font-size:13px;font-weight:700;margin-right:8px}
+.mod p{margin:8px 0;font-size:15px}
+.mod small{font-size:13px}
+sup{line-height:0}
+b{font-weight:700}
+.num{color:var(--accent);font-weight:700}
+.risk{color:var(--warn);font-weight:700}
+ul.norm{padding-left:20px;margin:8px 0}
+ul.norm li{margin:5px 0;font-size:15px}
+figure{margin:14px 0 6px}
+.fig-cap{font-size:12.5px;color:var(--muted);margin-top:8px;line-height:1.65}
+.fig svg{max-width:100%;height:auto;display:block;margin:0 auto}
+.ax{stroke:var(--muted);stroke-width:1.5;fill:none}
+.curve-n{stroke:var(--blue);stroke-width:3;fill:none;stroke-linecap:round}
+.curve-r{stroke:var(--accent);stroke-width:3;fill:none;stroke-linecap:round;stroke-dasharray:7 5}
+.arrow-l{stroke:var(--accent);stroke-width:2;fill:none}
+.arrow-head{fill:var(--accent)}
+.porphyrin{fill:none;stroke:var(--accent);stroke-width:14}
+.fe-dot{fill:var(--warn)}
+.globin{fill:var(--purple-soft);stroke:var(--purple);stroke-width:1.5}
+.t-lab{fill:var(--muted);font-size:12px}
+.t-main{fill:var(--text);font-size:13px;font-weight:600}
+.t-op{fill:var(--muted);font-size:18px;font-weight:700}
+.el{display:inline-block;min-width:52px;text-align:center;padding:3px 10px;border-radius:8px;font-size:13px;font-weight:700;line-height:1.5}
+.el-seed{background:var(--accent-soft);color:var(--accent)}
+.el-soil{background:var(--brown-soft);color:var(--brown)}
+.el-bug{background:var(--purple-soft);color:var(--purple)}
+.el-mat{background:var(--blue-soft);color:var(--blue)}
+.el-fert{background:var(--ok-soft);color:var(--ok)}
+.tag{display:inline-block;font-size:11.5px;padding:2px 9px;border-radius:99px;background:var(--blue-soft);color:var(--blue);margin-right:8px;vertical-align:1px;white-space:nowrap}
+.supp{font-size:13.5px;color:var(--muted);border:1px dashed var(--border);border-radius:10px;padding:10px 14px;margin:12px 0 4px;line-height:1.7}
+.callout{border-left:3px solid var(--accent);background:var(--accent-soft);border-radius:0 10px 10px 0;padding:11px 14px;font-size:14px;margin:12px 0;line-height:1.75}
+.callout.warnc{border-left-color:var(--warn);background:var(--warn-soft)}
+.grid2{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+.grid3{display:grid;grid-template-columns:repeat(3,1fr);gap:10px}
+@media(max-width:700px){.grid2,.grid3{grid-template-columns:1fr}}
+.syn-map{display:flex;flex-wrap:wrap;align-items:center;justify-content:center;gap:8px 10px;background:var(--bg-soft);border-radius:10px;padding:14px}
+.syn-item{border:1px solid var(--border);background:var(--surface);border-radius:99px;padding:5px 14px;font-size:13.5px}
+.syn-arrow{color:var(--muted);font-weight:700}
+.syn-core{background:var(--accent);color:var(--on-accent);border-radius:99px;padding:6px 22px;font-size:15px;font-weight:700}
+.syn-note{width:100%;text-align:center;font-size:12.5px;color:var(--muted)}
+.th-row{display:grid;grid-template-columns:112px 1fr 66px;gap:10px;align-items:center;margin:9px 0;font-size:13.5px}
+.th-track{background:var(--bg-soft);border:1px solid var(--border);border-radius:99px;height:22px;overflow:hidden}
+.th-fill{height:100%;background:var(--accent);border-radius:99px;opacity:.88}
+.th-row.preg .th-fill{opacity:.66}
+.th-val{color:var(--accent);font-weight:700;text-align:right;white-space:nowrap}
+.loop-src{width:max-content;margin:0 auto 10px;background:var(--accent);color:var(--on-accent);border-radius:99px;padding:6px 26px;font-weight:700;font-size:15px}
+.loop-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:10px}
+@media(max-width:700px){.loop-grid{grid-template-columns:1fr}}
+.loop-card{background:var(--bg-soft);border:1px solid var(--border);border-radius:10px;padding:10px 12px;text-align:center}
+.loop-card b{display:block;font-size:14.5px}
+.loop-card small{font-size:12.5px;color:var(--muted);line-height:1.6;display:block;margin-top:3px}
+.elem-row{display:grid;grid-template-columns:64px 1fr;gap:12px;align-items:start;padding:11px 0;border-top:1px dashed var(--border)}
+.elem-row:first-child{border-top:none;padding-top:2px}
+.elem-row>div{font-size:14px;line-height:1.7}
+.comp-bar{display:flex;border-radius:10px;overflow:hidden;border:1px solid var(--border)}
+.comp-zone{padding:10px 12px;font-size:13.5px;text-align:center;line-height:1.6}
+.ok-zone{flex:2;background:var(--ok-soft);color:var(--ok)}
+.bad-zone{flex:1;background:var(--accent-soft);color:var(--accent)}
+@media(max-width:560px){.comp-bar{flex-direction:column}}
+.cause-grid{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:12px}
+@media(max-width:700px){.cause-grid{grid-template-columns:1fr}}
+.cause-grid>div{background:var(--bg-soft);border:1px solid var(--border);border-radius:10px;padding:10px 13px;font-size:13.5px;line-height:1.7}
+.cause-grid b{display:block;font-size:14px;margin-bottom:3px}
+.branch{border-radius:12px;padding:12px 14px;border:1px solid var(--border);font-size:14px;line-height:1.75}
+.branch b{font-size:15px;display:block;margin-bottom:4px}
+.branch.slow{background:var(--warn-soft)}
+.branch.fast{background:var(--accent-soft)}
+.sys-src{width:max-content;max-width:100%;margin:0 auto 12px;background:var(--accent-soft);color:var(--accent);border-radius:99px;padding:6px 22px;font-weight:700;font-size:14.5px;text-align:center}
+.sys-grid{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+@media(min-width:760px){.sys-grid{grid-template-columns:1fr 1fr 1fr}}
+.sys{border:1px solid var(--border);border-radius:10px;padding:10px 13px;background:var(--bg-soft)}
+.sys b{display:block;font-size:14px;margin-bottom:3px}
+.sys small{font-size:12.5px;line-height:1.7;display:block;color:var(--text)}
+.steps{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;list-style:none}
+.steps li{border-top:3px solid var(--accent);background:var(--bg-soft);border-radius:0 0 10px 10px;padding:10px 12px;font-size:13px;line-height:1.7}
+.steps li b{display:block;font-size:14px;margin-bottom:4px}
+.steps li:nth-child(2){border-top-color:color-mix(in srgb,var(--accent) 78%, var(--surface))}
+.steps li:nth-child(3){border-top-color:color-mix(in srgb,var(--accent) 56%, var(--surface))}
+.steps li:nth-child(4){border-top-color:color-mix(in srgb,var(--accent) 34%, var(--surface))}
+@media(max-width:700px){.steps{grid-template-columns:1fr}}
+.stage-flow{display:flex;gap:10px}
+.stage{flex:1;border-radius:12px;padding:12px 13px;border:1px solid var(--border)}
+.stage b{display:block;font-size:14px;margin-bottom:4px}
+.stage small{font-size:12.5px;line-height:1.65;display:block}
+.s1{background:var(--accent-soft)}
+.s2{background:color-mix(in srgb,var(--accent) 16%, var(--surface))}
+.s3{background:var(--accent);color:var(--on-accent);border-color:var(--accent)}
+.s3 small{opacity:.88}
+@media(max-width:700px){.stage-flow{flex-direction:column}}
+.iron-flow{display:flex;flex-wrap:wrap;gap:8px;align-items:stretch}
+.inode{flex:1 1 160px;background:var(--bg-soft);border:1px solid var(--border);border-radius:10px;padding:10px 12px}
+.inode b{display:block;font-size:14px;margin-bottom:3px}
+.inode small{font-size:12.5px;line-height:1.65;display:block}
+.iron-flow .arr{align-self:center;color:var(--muted);font-weight:700}
+@media(max-width:700px){.iron-flow{flex-direction:column}.iron-flow .arr{display:none}}
+.hep{margin-top:12px;background:var(--purple-soft);border:1px solid var(--border);border-radius:10px;padding:10px 14px;font-size:13.5px;line-height:1.7}
+.hep b{color:var(--purple)}
+.eq{margin-top:10px;background:var(--bg-soft);border:1px solid var(--border);border-radius:10px;padding:10px 14px;font-size:13.5px}
+.eq code{font-family:ui-monospace,Menlo,Consolas,monospace;font-weight:700;font-size:14px;color:var(--accent)}
+.chain{display:flex;flex-direction:column;align-items:center;max-width:400px;margin:0 auto}
+.cn{background:var(--bg-soft);border:1px solid var(--border);border-radius:99px;padding:6px 18px;font-size:13.5px;text-align:center}
+.cn.hl{background:var(--accent);color:var(--on-accent);border-color:var(--accent);font-weight:700}
+.darr{color:var(--muted);font-size:13px;line-height:1.4;padding:1px 0}
+.chain-note{font-size:12.5px;color:var(--muted);margin-top:10px;text-align:center;line-height:1.7}
+.table-wrap{overflow-x:auto;margin:12px 0 2px}
+table{width:100%;border-collapse:collapse;font-size:13px;min-width:560px}
+th,td{border:1px solid var(--border);padding:8px 10px;text-align:left;vertical-align:top;line-height:1.6}
+th{background:var(--bg-soft);font-size:12.5px;white-space:nowrap}
+.tl{display:flex;gap:8px}
+.tl-item{flex:1;border-left:3px solid var(--accent);padding:8px 10px;background:var(--bg-soft);border-radius:0 10px 10px 0}
+.tl-item b{display:block;font-size:14px}
+.tl-item small{font-size:12.5px;line-height:1.65;display:block;color:var(--text)}
+.tl-item.alert{background:var(--accent-soft);border-left-color:var(--warn)}
+.tl-item.alert small{color:var(--accent);font-weight:600}
+@media(max-width:700px){.tl{flex-direction:column}}
+.mech-row{display:grid;grid-template-columns:repeat(3,1fr);gap:10px}
+@media(max-width:700px){.mech-row{grid-template-columns:1fr}}
+.mcard{background:var(--bg-soft);border:1px solid var(--border);border-radius:10px;padding:10px 12px;font-size:13px;line-height:1.65;text-align:center}
+.mcard .el{margin-bottom:5px}
+.mcard b{display:block;font-size:14px}
+.mcard.treat{background:var(--surface)}
+.mjoint{width:max-content;max-width:100%;margin:12px auto;background:var(--accent);color:var(--on-accent);border-radius:99px;padding:5px 22px;font-size:14px;font-weight:700;text-align:center}
+.tri{background:var(--bg-soft);border:1px solid var(--border);border-radius:10px;padding:12px;text-align:center}
+.tri b{display:block;font-size:14.5px}
+.tri small{font-size:13px;color:var(--accent);font-weight:700}
+.sev-head{background:var(--accent);color:var(--on-accent);border-radius:10px;padding:8px 14px;text-align:center;font-size:14.5px;font-weight:700;margin-bottom:10px}
+.sev{background:var(--bg-soft);border:1px solid var(--border);border-radius:10px;padding:12px;text-align:center}
+.sev small{display:block;font-size:12.5px;color:var(--muted)}
+.sev b{display:block;font-size:19px;color:var(--accent);margin-top:3px;letter-spacing:.5px}
+.bars{margin:10px 0}
+.brow{display:grid;grid-template-columns:88px 1fr auto;gap:10px;align-items:center;margin:8px 0;font-size:13px}
+.btrack{background:var(--bg-soft);border:1px solid var(--border);border-radius:99px;height:16px;overflow:hidden}
+.bfill{height:100%;background:var(--blue);border-radius:99px}
+.brow.hot .bfill{background:var(--warn)}
+.brow.zero .bfill{background:var(--accent)}
+.bval{color:var(--muted);font-size:12.5px;white-space:nowrap}
+.dx-steps{counter-reset:dx;list-style:none;display:flex;flex-direction:column;gap:8px}
+.dx-steps li{background:var(--bg-soft);border:1px solid var(--border);border-radius:10px;padding:10px 14px;font-size:13.5px;line-height:1.7}
+.dx-steps li b{color:var(--accent)}
+.chips{display:flex;flex-wrap:wrap;gap:8px;margin-top:10px}
+.chip{border:1px solid var(--border);background:var(--bg-soft);border-radius:99px;padding:4px 12px;font-size:12.5px}
+.tier{display:flex;flex-direction:column;gap:8px}
+.tier-row{display:grid;grid-template-columns:32px 1fr;gap:12px;align-items:start;background:var(--bg-soft);border:1px solid var(--border);border-radius:10px;padding:11px 13px}
+.tno{width:26px;height:26px;border-radius:50%;background:var(--accent);color:var(--on-accent);display:flex;align-items:center;justify-content:center;font-weight:700;font-size:13px;flex:0 0 auto}
+.tier-row b{font-size:14.5px}
+.tier-row small{font-size:13px;line-height:1.7;display:block}
+.kgrid{display:grid;grid-template-columns:repeat(3,1fr);gap:12px}
+@media(max-width:760px){.kgrid{grid-template-columns:1fr}}
+.kcard{border:1px solid var(--border);border-radius:10px;padding:13px;background:var(--bg-soft)}
+.kcard h4{font-size:14.5px;margin-bottom:8px;color:var(--accent)}
+.kcard ul{list-style:none}
+.kcard li{font-size:13px;padding:3px 0 3px 16px;position:relative;line-height:1.65}
+.kcard li::before{content:"";position:absolute;left:2px;top:12px;width:6px;height:6px;border-radius:50%;background:var(--accent);opacity:.55}
+.quiz{border:1px solid var(--border);border-radius:12px;padding:14px 16px;margin:12px 0;background:var(--bg-soft)}
+.quiz-q{font-weight:600;font-size:15px;margin-bottom:2px}
+.opt{display:block;width:100%;text-align:left;margin:8px 0 0;padding:9px 14px;border:1px solid var(--border);border-radius:9px;background:var(--surface);color:var(--text);font-size:14px;font-family:inherit;cursor:pointer;line-height:1.6}
+.opt:hover{border-color:var(--accent)}
+.quiz.done .opt{cursor:default;pointer-events:none}
+.opt.right{background:var(--ok-soft);border-color:var(--ok);color:var(--ok);font-weight:700}
+.opt.wrong{background:var(--accent-soft);border-color:var(--accent);color:var(--accent)}
+.quiz-exp{display:none;margin-top:10px;font-size:13px;color:var(--muted);border-top:1px dashed var(--border);padding-top:9px;line-height:1.7}
+.quiz.done .quiz-exp{display:block}
+.btn{display:inline-block;margin-top:8px;padding:9px 20px;border:1px solid var(--accent);background:var(--surface);color:var(--accent);border-radius:99px;font-size:14px;font-family:inherit;cursor:pointer;font-weight:600}
+.btn:hover{background:var(--accent-soft)}
+.suplist{list-style:none;margin:8px 0}
+.suplist li{font-size:13.5px;padding:6px 0 6px 2px;border-top:1px dashed var(--border);line-height:1.7}
+.suplist li:first-child{border-top:none}
+.foot-space{height:40px}
+</style>
+<style id="recording-agent-mobile-safety">
+/* Component-name-agnostic mobile safety net.
+   Structural guarantees are expressed against CSS Grid/Flex behaviour and
+   generic attribute hooks rather than a fixed class vocabulary, so generating
+   models may invent component names freely for any recording type. */
+*, *::before, *::after { box-sizing: border-box; }
+html { width: 100%; min-width: 0; -webkit-text-size-adjust: 100%; text-size-adjust: 100%; }
+body { width: 100%; min-width: 0; margin: 0; overflow-wrap: break-word; }
+main, header, footer, nav, section, article, aside, figure, div, ul, ol, li, dl, dd, details { min-width: 0; }
+img, picture, video, canvas, svg { display: block; max-width: 100%; height: auto; }
+pre, code, kbd, samp { max-width: 100%; overflow-wrap: anywhere; word-break: break-word; }
+h1, h2, h3, h4, h5, h6, p, li, td, th, dt, dd, blockquote, figcaption { overflow-wrap: anywhere; }
+input, textarea, select, button { max-width: 100%; font: inherit; }
+/* Any table gets a scroll container by intent or by generic hook. */
+.table-scroll, .table-wrap, .matrix-wrap, [data-table-scroll], [data-scroll-x] {
+  max-width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch;
+}
+.table-scroll > table, .table-wrap > table, .matrix-wrap > table,
+[data-table-scroll] > table, [data-scroll-x] > table { margin: 0; }
+/* Numbered step rows: keep body copy out of the counter track. */
+.step-item, [data-step-item] { grid-template-columns: 32px minmax(0, 1fr) !important; }
+.step-item::before, [data-step-item]::before { grid-column: 1 !important; grid-row: 1 !important; }
+.step-item > :empty, [data-step-item] > :empty { display: none !important; }
+.step-item > *, [data-step-item] > * { grid-column: 2 !important; min-width: 0 !important; }
+.data-value, .metric-value, [data-value] { max-width: 100%; font-variant-numeric: tabular-nums; }
+/* A single surviving child of ANY grid spans the full row. Applied to every
+   element that declares a grid, so unknown component names are covered too. */
+[class*="grid"] > :only-child,
+[class*="board"] > :only-child,
+[class*="cluster"] > :only-child,
+[class*="row"] > :only-child,
+[class*="split"] > :only-child,
+[class*="cols"] > :only-child,
+[class*="columns"] > :only-child,
+[class*="layout"] > :only-child,
+[class*="panel"] > :only-child,
+[data-grid] > :only-child,
+[data-cols] > :only-child {
+  grid-column: 1 / -1 !important;
+  width: 100% !important;
+}
+@media (max-width: 600px) {
+  body { font-size: 14.5px !important; line-height: 1.62 !important; }
+  :where(body > main, body > .report-shell, body > .report, body > .container, body > [data-shell]) {
+    width: calc(100% - 40px) !important;
+    max-width: 100% !important;
+    margin-inline: auto !important;
+  }
+  h1 { font-size: 29px !important; line-height: 1.22 !important; letter-spacing: 0 !important; }
+  h2 { font-size: 22px !important; line-height: 1.3 !important; letter-spacing: 0 !important; }
+  h3 { font-size: 16px !important; line-height: 1.42 !important; letter-spacing: 0 !important; }
+  /* Generic collapse: every multi-column grid becomes single column unless it
+     explicitly opts into staying paired (data-keep-columns) or is a table. */
+  [class*="grid"]:not([data-keep-columns]),
+  [class*="board"]:not([data-keep-columns]),
+  [class*="split"]:not([data-keep-columns]),
+  [class*="cols"]:not([data-keep-columns]),
+  [class*="columns"]:not([data-keep-columns]),
+  [class*="layout"]:not([data-keep-columns]),
+  [data-grid]:not([data-keep-columns]) {
+    grid-template-columns: minmax(0, 1fr) !important;
+  }
+  /* Compact numeric clusters may stay two-up, but a trailing odd card must
+     span both columns so no empty half-row is left on narrow screens. */
+  [data-keep-columns] { grid-template-columns: repeat(2, minmax(0, 1fr)) !important; }
+  [data-keep-columns] > :last-child:nth-child(odd) { grid-column: 1 / -1 !important; }
+  [data-span-all], [data-value-kind="formula"], [data-value-kind="range"] { grid-column: 1 / -1 !important; }
+  /* Horizontal flows become vertical. */
+  [class*="flow"], [class*="chain"], [class*="timeline"] { flex-direction: column !important; }
+  [class*="arrow"] { transform: rotate(90deg); min-height: 16px !important; }
+  table { font-size: 12.5px; }
+  th, td { padding: 9px 8px !important; }
+  nav { max-width: 100%; }
+  nav[data-scrollable] { overflow-x: auto; overscroll-behavior-inline: contain; scrollbar-width: thin; }
+  button, summary, [role="button"] { min-width: 44px; min-height: 44px; }
+  nav a { display: inline-flex; min-width: 44px; min-height: 44px; padding: 6px 10px !important; align-items: center; justify-content: center; font-size: 12.5px !important; }
+}
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { scroll-behavior: auto !important; animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important; }
+}
+</style>
+<style id="recording-agent-first-viewport-safety">
+body > :first-child { margin-top: 0 !important; }
+:where(body, body > main, [class*="shell"], [class*="container"]) > :where(
+  [class*="hero"], [class*="cover"], [data-hero]
+):first-child {
+  min-height: auto !important;
+  max-height: none !important;
+  margin-top: 0 !important;
+  padding-top: min(40px, 8vw) !important;
+}
+@media (max-width: 600px) {
+  :where(body, body > main, [class*="shell"], [class*="container"]) > :where(
+    [class*="hero"], [class*="cover"], [data-hero]
+  ):first-child { padding-top: 20px !important; }
+}
+</style>
+</head>
+<body>
+
+<header class="masthead">
+  <div class="wrap">
+    <p class="kicker">血液系统疾病 · 基础篇 · 课程精讲笔记</p>
+    <h1>贫血总论与缺铁性贫血、再生障碍性贫血</h1>
+    <p class="subtitle">先建立「遇到贫血怎么思考」的总体框架，再重点掌握两大常见贫血。标注「教材补充」处为课中点名、由知识库补全的通识内容；页面含导航跳转与文末自测题。</p>
+  </div>
+</header>
+
+<nav class="topnav" aria-label="页面导航">
+  <div class="wrap">
+    <a href="#roadmap">本讲路线</a>
+    <a href="#p-general">贫血总论</a>
+    <a href="#p-ida">缺铁性贫血</a>
+    <a href="#p-aa">再生障碍性贫血</a>
+    <a href="#p-review">考点与自测</a>
+  </div>
+</nav>
+
+<main class="wrap">
+
+  <section class="part" id="roadmap">
+    <figure class="fig" data-visual-id="course-roadmap" data-visual-title="本讲路线：总论到两大贫血" data-visual-type="结构路线图" data-visual-relation="贫血总论为基础框架，缺铁性贫血与再生障碍性贫血为并列重点" data-visual-source="先建立遇到贫血怎么思考的总体框架……重点掌握缺铁性贫血与再生障碍性贫血">
+      <div class="loop-grid" data-grid="">
+        <div class="loop-card"><b>① 贫血总论</b><small>定义与标准 · 机制三环节 · 种子土壤学说 · 系统表现 · 诊断与治疗原则</small></div>
+        <div class="loop-card"><b>② 缺铁性贫血</b><small>铁代谢 · 诊断三分期 · 鉴别诊断 · 补铁方案</small></div>
+        <div class="loop-card"><b>③ 再生障碍性贫血</b><small>种子土壤虫子 · 重型标准 · IST 与移植</small></div>
+      </div>
+      <figcaption class="fig-cap">学习路线：总论搭框架，两个病是平行重点，共用同一套机制语言。</figcaption>
+    </figure>
+  </section>
+
+  <section class="part" id="p-general">
+    <div class="part-head"><span class="part-no">PART 1</span><h2 class="part-title">贫血总论：先建立思考框架</h2></div>
+    <p class="part-desc">贫血是什么、为什么发生、身体怎么表现、怎么诊断、怎么治——五个问题一次立起来。</p>
+
+    <div class="mod" id="m-def">
+      <h3><span class="idx">1.1</span>贫血是综合征，不是独立疾病</h3>
+      <p>贫血是<b>多种疾病共有的表现</b>，血液科、消化科、风湿科都会遇到。定义：<b>单位容积外周血中血红蛋白浓度（含红细胞数量）低于本地区、同龄、同性别参考值</b>的临床综合征。</p>
+      <p>参考值并非一刀切：地区、医院与仪器不同，参考值不同；<b>高原地区缺氧代偿性增生</b>，红细胞水平高于平原人群。</p>
+      <figure class="fig" data-visual-id="syndrome-map" data-visual-title="多科室汇向同一表现" data-visual-type="机制示意图" data-visual-relation="血液科、消化科、风湿科的基础疾病都可表现为贫血，贫血是共同表象而非病因本身" data-visual-source="贫血是一种综合症，不是独立疾病……血液科、消化科、风湿科都会遇到贫血">
+        <div class="syn-map">
+          <span class="syn-item">血液科</span><span class="syn-item">消化科</span><span class="syn-item">风湿科</span>
+          <span class="syn-arrow">→</span>
+          <span class="syn-core">贫血</span>
+          <span class="syn-note">共同表现，不是病因本身</span>
+        </div>
+      </figure>
+      <p>判定时还要避开两个干扰：<b>妊娠期</b>血容量增加、血红蛋白被稀释（标准更宽，见下图）；<b>血液浓缩</b>——低蛋白血症（血浆胶体渗透压降低、血浆成分漏出血管）、烧伤、脱水时血红蛋白可能偏高，<span class="risk">掩盖真实贫血</span>。</p>
+      <figure class="fig" data-visual-id="hb-thresholds" data-visual-title="海平面通用贫血诊断标准" data-visual-type="阈值对比图" data-visual-relation="男性120、非妊娠女性110、妊娠女性100 g/L，阈值依次放宽" data-visual-source="男性血红蛋白低于120g/L……非妊娠的女性血红蛋白低于110g/L……妊娠期的女性……低于100g/L">
+        <div class="th-row" data-grid=""><span>男性</span><div class="th-track"><div class="th-fill" style="width:96%"></div></div><span class="th-val">&lt;120 g/L</span></div>
+        <div class="th-row" data-grid=""><span>非妊娠女性</span><div class="th-track"><div class="th-fill" style="width:84%"></div></div><span class="th-val">&lt;110 g/L</span></div>
+        <div class="th-row preg" data-grid=""><span>妊娠女性</span><div class="th-track"><div class="th-fill" style="width:72%"></div></div><span class="th-val">&lt;100 g/L</span></div>
+      </figure>
+      <figcaption class="fig-cap">妊娠期血容量增加、血液稀释，阈值最宽；条长按阈值相对比例示意，数值为海平面通用标准。</figcaption>
+    </div>
+
+    <div class="mod" id="m-loop">
+      <h3><span class="idx">1.2</span>发病机制三环节</h3>
+      <p>任何贫血都从三环节想：<b>生成减少</b>、<b>破坏增多</b>、<b>丢失过多</b>。</p>
+      <figure class="fig" data-visual-id="mechanism-loop" data-visual-title="贫血发病机制三环节" data-visual-type="分类流程图" data-visual-relation="生成减少、破坏增多（溶血）、丢失过多（失血）三条路径" data-visual-source="机制的三个环节：生成减少；破坏增多见于溶血；丢失过多见于失血">
+        <div class="loop-src">贫血</div>
+        <div class="loop-grid" data-grid="">
+          <div class="loop-card"><b>生成减少</b><small>种子 · 土壤 · 原料 · 肥料 · 免疫攻击（见 1.3）</small></div>
+          <div class="loop-card"><b>破坏增多</b><small>溶血，受骨髓 6~8 倍代偿缓冲（见 1.4）</small></div>
+          <div class="loop-card"><b>丢失过多</b><small>失血：慢性积累或急性大出血（见 1.5）</small></div>
+        </div>
+      </figure>
+      <div class="callout">三环节只是「结果」。要顺着机制做相应检查，找贫血背后真正的病因——这条主线贯穿本讲三个部分。</div>
+    </div>
+
+    <div class="mod" id="m-seed">
+      <h3><span class="idx">1.3</span>生成减少：种子—土壤学说</h3>
+      <p>红细胞是骨髓里众多种子中的一种；长成树需要<b>种子、土壤、原料、肥料</b>，还要防<b>虫子</b>（免疫因素）。哪个环节坏，就对应哪类疾病。</p>
+      <figure class="fig" data-visual-id="seed-soil-map" data-visual-title="种子—土壤学说：生成减少五要素" data-visual-type="机制映射图" data-visual-relation="种子、土壤、免疫、原料、肥料五要素异常分别对应不同贫血性疾病" data-visual-source="采用种子土壤学说……肥料不足就是指促红细胞生成素EPO">
+        <div class="elem-row" data-grid=""><span class="el el-seed">种子</span><div><b>造血干细胞／祖细胞异常</b>——再障（典型例子）；地中海贫血（α/β 珠蛋白链合成缺陷、基因突变）；白血病等克隆性疾病；PNH；范可尼贫血</div></div>
+        <div class="elem-row" data-grid=""><span class="el el-soil">土壤</span><div><b>骨髓微环境异常</b>（基质细胞、纤维组织等）——骨髓纤维化可致造血衰竭</div></div>
+        <div class="elem-row" data-grid=""><span class="el el-bug">虫子</span><div><b>免疫攻击</b>——淋巴细胞功能亢进攻击自身，造成造血调节异常与造血损伤</div></div>
+        <div class="elem-row" data-grid=""><span class="el el-mat">原料</span><div><b>缺铁 / 缺叶酸、维生素 B12</b>——分别对应缺铁性贫血与巨幼细胞贫血；蛋白质、微量元素也参与</div></div>
+        <div class="elem-row" data-grid=""><span class="el el-fert">肥料</span><div><b>EPO 不足</b>——肾脏功能差者促红细胞生成素减少，导致肾性贫血</div></div>
+      </figure>
+      <p class="supp"><span class="tag">教材补充</span>范可尼贫血＝先天再生障碍性贫血：染色体断裂增加，常伴身材矮小、拇指／桡骨畸形、皮肤色素沉着等发育异常（课中要求做了解）。</p>
+    </div>
+
+    <div class="mod" id="m-hemolysis">
+      <h3><span class="idx">1.4</span>破坏增多：溶血与代偿边界</h3>
+      <p>红细胞寿命约 <span class="num">120 天</span>（4 个月），骨髓有 <span class="num">6~8 倍</span>的代偿能力：破坏速度在代偿范围内可<b>不贫血</b>，超过才发生溶血性贫血。</p>
+      <figure class="fig" data-visual-id="hemolysis-map" data-visual-title="溶血：代偿边界与病因" data-visual-type="机制示意图" data-visual-relation="破坏速度超过骨髓6~8倍代偿才贫血；病因含外因、自身缺陷与免疫分型" data-visual-source="骨髓有6~8倍的代偿能力……温抗体型和冷抗体型……PNH……补体功能缺陷">
+        <div class="comp-bar">
+          <div class="comp-zone ok-zone">破坏速度 ≤ 6~8 倍代偿能力<br><b>骨髓代偿，不贫血</b></div>
+          <div class="comp-zone bad-zone">超过代偿能力<br><b>溶血性贫血</b></div>
+        </div>
+        <div class="cause-grid" data-grid="">
+          <div><b>外来因素</b>机械损伤（剧烈运动、连续多日长跑）· 化学药物 · 病毒感染</div>
+          <div><b>红细胞自身缺陷</b>红细胞本身有缺陷，容易被破坏</div>
+          <div><b>免疫因素</b>自身免疫病（如红斑狼疮）；抗体分<b>温抗体型、冷抗体型</b>——不同温度下红细胞更易被破坏，另有温、冷均可反应的双相抗体；<b>PNH</b>＝干细胞水平的补体相关缺陷导致的免疫性溶血</div>
+        </div>
+      </figure>
+      <p class="supp"><span class="tag">教材补充</span>PNH 详细机制：PIG-A 基因突变 → GPI 锚连蛋白（CD55、CD59 等）合成缺陷 → 红细胞对补体敏感 → 慢性血管内溶血，典型尿呈酱油色（见 1.6）。</p>
+    </div>
+
+    <div class="mod" id="m-loss">
+      <h3><span class="idx">1.5</span>丢失过多：失血的急与慢</h3>
+      <figure class="fig" data-visual-id="blood-loss-map" data-visual-title="失血来源与急慢性后果" data-visual-type="机制示意图" data-visual-relation="溃疡、息肉、痔疮、月经为慢性来源；食管胃底静脉破裂为急性大出血可致休克" data-visual-source="消化道的出血、胃溃疡……月经过多……食管胃底静脉破裂导致大出血……休克">
+        <div class="grid2" data-grid="">
+          <div class="branch slow"><b>慢性少量失血</b>胃溃疡 · 肠道息肉 · 痔疮 · 月经过多。单次量不大，长期累积可致较重贫血。</div>
+          <div class="branch fast"><b>急性大出血</b>肝硬化脾肿大 → 食管胃底静脉破裂 → 大出血，可致<span class="risk">休克</span>。</div>
+        </div>
+      </figure>
+      <p>老年人若伴<b>消瘦、腹部肿块</b>，要警惕<b>胃肠道肿瘤</b>，胃肠镜可能发现病灶——贫血常是它的第一个信号。</p>
+    </div>
+
+    <div class="mod" id="m-clinic">
+      <h3><span class="idx">1.6</span>临床表现：缺氧牵动全身</h3>
+      <p>贫血的核心后果是<b>缺氧</b>与机体代偿。头晕、眼花、黑蒙等缺氧症状<b>没有特异性</b>——见到缺氧表现，就要想到贫血。</p>
+      <figure class="fig" data-visual-id="clinical-system-map" data-visual-title="贫血缺氧的全身系统表现" data-visual-type="机制示意图" data-visual-relation="贫血致缺氧影响神经、皮肤黏膜、呼吸、循环、消化、泌尿、内分泌生殖七个系统" data-visual-source="贫血会导致缺氧，影响全身各大系统……皮肤黏膜苍白……心率加快……消化功能减退">
+        <div class="sys-src">贫血 → 组织缺氧 ＋ 机体代偿</div>
+        <div class="sys-grid" data-grid="">
+          <div class="sys"><b>神经</b><small>头晕、头痛、黑蒙、晕厥；注意力不集中、记忆力减退；叶酸 / B12 缺乏还可致末梢神经炎</small></div>
+          <div class="sys"><b>皮肤黏膜</b><small>代偿先保重要脏器、舍皮肤黏膜 → <b>苍白</b>；长期贫血：干燥无光泽、蜡黄，毛发干枯易脱落，舌苔光滑</small></div>
+          <div class="sys"><b>呼吸</b><small>呼吸气促，轻度活动即费力；慢性贫血 2,3-DPG 代偿性增加（见下图）</small></div>
+          <div class="sys"><b>循环</b><small>心率加快；严重急性贫血可血压下降</small></div>
+          <div class="sys"><b>消化</b><small>腺体分泌↓、消化功能减退、消化不良；也是病因反查窗口：年轻人查胃溃疡、肠道息肉、痔疮，老年人警惕胃肠道肿瘤</small></div>
+          <div class="sys"><b>泌尿</b><small>肾性贫血恶性循环（肾损 → 贫血 → 肾更差）；PNH 尿呈酱油色；溶血时尿胆原、尿胆素↑，见血红蛋白尿、含铁血黄素尿；重症血管内溶血 → 游离血红蛋白堵塞肾小管 → 急性肾衰（少尿、肌酐尿素氮↑）</small></div>
+          <div class="sys"><b>内分泌生殖</b><small>孕妇分娩大出血 → 垂体缺血坏死＝<b>希恩综合征</b>；长期贫血影响甲状腺、性腺、肾上腺、胰腺等腺体功能；男性长期贫血可致睾丸缺血坏死（少见）</small></div>
+        </div>
+      </figure>
+      <figure class="fig" data-visual-id="odc-shift" data-visual-title="2,3-DPG 使氧离曲线右移" data-visual-type="曲线示意图" data-visual-relation="慢性贫血2,3-DPG增加，曲线右移，氧易解离代偿组织缺氧" data-visual-source="慢性贫血的时候，2,3-DPG代偿性增加，氧离曲线会右移，氧与血红蛋白易解离，以代偿组织缺氧">
+        <svg viewBox="0 0 360 214" role="img" aria-label="氧离曲线右移示意图">
+          <line x1="42" y1="185" x2="330" y2="185" class="ax"></line>
+          <line x1="42" y1="185" x2="42" y2="22" class="ax"></line>
+          <path d="M42,183 C 78,178 92,100 122,62 C 152,32 205,26 318,24" class="curve-n"></path>
+          <path d="M72,183 C 108,178 122,100 152,62 C 182,32 235,26 330,26" class="curve-r"></path>
+          <line x1="118" y1="122" x2="146" y2="122" class="arrow-l"></line>
+          <polygon points="146,117 156,122 146,127" class="arrow-head"></polygon>
+          <text x="94" y="110" class="t-lab">2,3-DPG↑</text>
+          <line x1="222" y1="14" x2="246" y2="14" class="curve-n"></line>
+          <text x="250" y="18" class="t-lab">正常</text>
+          <line x1="222" y1="34" x2="246" y2="34" class="curve-r"></line>
+          <text x="250" y="38" class="t-lab">右移</text>
+          <text x="288" y="203" class="t-lab">氧分压 →</text>
+          <text x="10" y="16" class="t-lab">血氧饱和度↑</text>
+        </svg>
+      </figure>
+      <figcaption class="fig-cap">慢性贫血时 2,3-DPG 代偿性增加，氧离曲线右移：同一氧分压下氧与血红蛋白更易解离，把氧让给组织（示意曲线，非等比坐标）。</figcaption>
+      <p class="supp"><span class="tag">教材补充</span>肌酐来自肌肉代谢、尿素氮来自蛋白质代谢，均经肾排出；两者升高提示肾小球滤过功能下降。脱水等肾前因素、梗阻等肾后因素也可使其升高，需结合临床区分。</p>
+      <p>男性贫血尤其要重视：<b>年轻男性贫血提示病情并不轻</b>；老年男性贫血优先排查消化道肿瘤（与消化系统反查口径一致）。</p>
+    </div>
+
+    <div class="mod" id="m-diag">
+      <h3><span class="idx">1.7</span>诊断四步与治疗原则</h3>
+      <figure class="fig" data-visual-id="diagnosis-pathway" data-visual-title="贫血诊断四步路径" data-visual-type="诊断流程图" data-visual-relation="病史查体→外周血形态→相关指标→骨髓检查逐层深入，骨髓有创非必需" data-visual-source="通过病史的体检，加上外周血的形态检查，再加上相关的指标，以及骨髓检查">
+        <ol class="steps" data-grid="">
+          <li><b>① 病史 ＋ 体格检查</b>最根本的基本功，也最易忽视；问诊查体才能把病例「刻进脑子」。</li>
+          <li><b>② 外周血形态</b>分三类：小细胞低色素 / 大细胞高色素 / 正细胞正色素。</li>
+          <li><b>③ 相关指标</b>溶血指标；DIC 时凝血异常、血小板下降。单纯贫血伴化验异常都要重视，可能指向真正病因，需综合分析。</li>
+          <li><b>④ 骨髓检查</b>血细胞数量异常者常做，信息量大；但有创、非必需——明确缺铁性贫血时可不做。</li>
+        </ol>
+      </figure>
+      <div class="callout warnc">治疗原则：针对病因。查清病因再治疗，<b>不是一遇贫血就补铁、补维生素</b>——这是基层医院的常见误区。</div>
+    </div>
+  </section>
+
+  <section class="part" id="p-ida">
+    <div class="part-head"><span class="part-no">PART 2</span><h2 class="part-title">缺铁性贫血：原料缺了会怎样</h2></div>
+    <p class="part-desc">铁是造血原料里最容易缺的一种。理解「铁在体内怎么走」，缺铁贫的机制、检查、诊断、治疗就都顺下来了。</p>
+
+    <div class="mod" id="m-ida-stage">
+      <h3><span class="idx">2.1</span>缺铁分三阶段，贫血是最终结果</h3>
+      <p>缺铁性贫血<b>非常常见</b>，门诊居多，<b>女性多见</b>——每月经血流失铁。体内铁先耗光，再影响红细胞生成，<b>最后才贫血</b>：IDA 是铁缺乏的最终阶段。</p>
+      <p>铁分<b>功能性铁</b>与<b>储存铁</b>。储存铁的形式：铁蛋白＋含铁血黄素。铁蛋白可抽血检测，是<b>最常用且相对可靠</b>的指标；但它是<b>急性期（炎症期）反应蛋白</b>，受炎症、肿瘤、肝脏疾病影响——判断是否真缺铁，必要时做骨髓铁染色查含铁血黄素（可染铁）。女性长期经血流失，要查铁蛋白才能掌握储铁实情。</p>
+      <figure class="fig" data-visual-id="iron-stages" data-visual-title="缺铁三阶段：从耗竭到贫血" data-visual-type="阶段流程图" data-visual-relation="先储铁耗竭，再影响红细胞生成，最终才出现贫血" data-visual-source="首先是体内的铁用光了，会影响到红细胞的生成，然后最后才是贫血。缺铁性贫血是铁缺乏的最终阶段">
+        <div class="stage-flow">
+          <div class="stage s1"><b>① 铁耗竭期</b><small>储存铁耗尽：血清铁蛋白↓；骨髓含铁血黄素（可染铁）↓</small></div>
+          <div class="stage s2"><b>② 缺铁性红细胞生成期</b><small>游离原卟啉 / 血红蛋白比值↑；血红蛋白浓度仍正常</small></div>
+          <div class="stage s3"><b>③ 缺铁性贫血期（IDA）</b><small>血红蛋白低于标准——贫血此时才出现</small></div>
+        </div>
+      </figure>
+      <figcaption class="fig-cap">这条分期既是缺铁的自然过程，也是诊断分期的依据；确诊 IDA 后还要回推具体病因（见 2.4）。</figcaption>
+    </div>
+
+    <div class="mod" id="m-iron-cycle">
+      <h3><span class="idx">2.2</span>铁代谢：吸收—转运—利用—储存</h3>
+      <figure class="fig" data-visual-id="iron-cycle" data-visual-title="铁的吸收—转运—利用—储存流程" data-visual-type="机制流程图" data-visual-relation="铁经十二指肠空肠上段吸收，由转铁蛋白转运合成血红素，余量储存于肝脾骨髓，由铁调素负调控" data-visual-source="铁的代谢包括吸收、转运、储存和调节……铁调素……肝脏分泌的负调控因子">
+        <div class="iron-flow">
+          <div class="inode"><b>① 吸收</b><small>十二指肠、空肠上段；Fe²⁺ 易吸收，Fe³⁺ 须先还原；受胃肠功能、体内铁总量影响</small></div>
+          <span class="arr">→</span>
+          <div class="inode"><b>② 转运</b><small>入血后氧化为 Fe³⁺，与转铁蛋白结合运至组织，经细胞表面受体进入细胞</small></div>
+          <span class="arr">→</span>
+          <div class="inode"><b>③ 利用</b><small>铁＋卟啉 → 血红素；血红素＋珠蛋白 → 血红蛋白</small></div>
+          <span class="arr">→</span>
+          <div class="inode"><b>④ 储存</b><small>铁蛋白 / 含铁血黄素；主要在肝、脾、骨髓，需要时调出；机体另有排出途径维持平衡</small></div>
+        </div>
+        <div class="hep"><b>调节 · 铁调素（hepcidin）</b>：肝脏分泌的负调控因子，是肠道「门口把关的人」——铁多了抑制吸收，铁少了促进吸收。机体平时靠代偿维稳，失代偿时才出现病理表现。</div>
+      </figure>
+      <div class="eq">吸收关键反应：<code>Fe³⁺ ＋ e⁻ → Fe²⁺</code>　胃酸、维生素 C 等提供还原环境，Fe³⁺ 还原成 Fe²⁺ 才好吸收。</div>
+    </div>
+
+    <div class="mod" id="m-hb">
+      <h3><span class="idx">2.3</span>血红蛋白的构成</h3>
+      <figure class="fig" data-visual-id="hb-structure" data-visual-title="血红蛋白的构成：血红素＋珠蛋白" data-visual-type="构成示意图" data-visual-relation="铁与卟啉合成血红素，血红素与珠蛋白结合成血红蛋白" data-visual-source="与卟啉合成血红素，再与珠蛋白结合成血红蛋白……最好把血红蛋白的结构做可视化">
+        <svg viewBox="0 0 380 200" role="img" aria-label="血红蛋白构成示意图">
+          <g transform="translate(78,92)">
+            <circle r="50" class="porphyrin"></circle>
+            <circle r="16" class="fe-dot"></circle>
+          </g>
+          <text x="78" y="168" class="t-main" text-anchor="middle">血红素</text>
+          <text x="78" y="187" class="t-lab" text-anchor="middle">Fe²⁺ ＋ 原卟啉</text>
+          <text x="142" y="98" class="t-op">＋</text>
+          <g class="globin">
+            <rect x="166" y="42" width="72" height="15" rx="7.5"></rect>
+            <rect x="166" y="64" width="72" height="15" rx="7.5"></rect>
+            <rect x="166" y="86" width="72" height="15" rx="7.5"></rect>
+            <rect x="166" y="108" width="72" height="15" rx="7.5"></rect>
+          </g>
+          <text x="202" y="148" class="t-main" text-anchor="middle">珠蛋白</text>
+          <text x="202" y="167" class="t-lab" text-anchor="middle">4 条肽链</text>
+          <text x="258" y="98" class="t-op">＝</text>
+          <g transform="translate(322,96)">
+            <g class="globin" transform="rotate(45)"><ellipse cx="0" cy="-32" rx="21" ry="13"></ellipse></g>
+            <g class="globin" transform="rotate(135)"><ellipse cx="0" cy="-32" rx="21" ry="13"></ellipse></g>
+            <g class="globin" transform="rotate(225)"><ellipse cx="0" cy="-32" rx="21" ry="13"></ellipse></g>
+            <g class="globin" transform="rotate(315)"><ellipse cx="0" cy="-32" rx="21" ry="13"></ellipse></g>
+            <circle cx="22.6" cy="-22.6" r="4" class="fe-dot"></circle>
+            <circle cx="-22.6" cy="-22.6" r="4" class="fe-dot"></circle>
+            <circle cx="-22.6" cy="22.6" r="4" class="fe-dot"></circle>
+            <circle cx="22.6" cy="22.6" r="4" class="fe-dot"></circle>
+          </g>
+          <text x="322" y="148" class="t-main" text-anchor="middle">血红蛋白</text>
+        </svg>
+      </figure>
+      <figcaption class="fig-cap">血红素由 Fe²⁺ 与原卟啉合成，再与珠蛋白结合成血红蛋白。<b>缺铁 → 血红素合成受阻 → 血红蛋白减少</b>，这就是「小细胞低色素」的机制根源。</figcaption>
+    </div>
+
+    <div class="mod" id="m-ida-cause">
+      <h3><span class="idx">2.4</span>病因三类与体内演变链</h3>
+      <p>缺铁的机制与贫血三环节同构，只是主体换成铁：<b>摄入不足</b>（相对或绝对）、<b>吸收障碍</b>、<b>丢失过多</b>。</p>
+      <ul class="norm">
+        <li><b>吸收障碍</b>：胃大部切除 → 胃酸分泌不足，Fe³⁺ 难还原为 Fe²⁺；空肠大部切除 → 食糜与肠壁接触不充分，吸收面不够。</li>
+        <li><b>丢失过多</b>：肠道慢性失血、月经过多、血尿、咯血——随血红蛋白／红细胞丢掉的同时，储存铁被持续消耗。</li>
+      </ul>
+      <figure class="fig" data-visual-id="iron-def-chain" data-visual-title="缺铁性贫血的体内演变链条" data-visual-type="演变流程图" data-visual-relation="储铁减少→铁蛋白降→总铁结合力升→饱和度降→血红素合成障碍→血红蛋白减少" data-visual-source="储存铁的减少导致血清铁蛋白降低……总铁结合力代偿性增高……铁饱和度降低……血红素合成障碍">
+        <div class="chain">
+          <div class="cn">储存铁 ↓</div><span class="darr">↓</span>
+          <div class="cn">血清铁蛋白 ↓</div><span class="darr">↓</span>
+          <div class="cn">总铁结合力 ↑（代偿）</div><span class="darr">↓</span>
+          <div class="cn">铁饱和度 ↓</div><span class="darr">↓</span>
+          <div class="cn">血红素合成障碍</div><span class="darr">↓</span>
+          <div class="cn hl">血红蛋白↓ → 贫血</div>
+        </div>
+        <p class="chain-note">伴行改变：原卟啉↑（铁不足、卟啉消耗不掉而堆积）；转铁蛋白受体↑（储铁减少，机体代偿性多摄取、多利用铁）。</p>
+      </figure>
+    </div>
+
+    <div class="mod" id="m-ida-clinic">
+      <h3><span class="idx">2.5</span>临床表现与儿童特殊表现</h3>
+      <p>缺铁贫除<b>一般贫血表现</b>外没有更特异的表现；缺铁本身还会影响<b>精神行为、免疫、黏膜与皮肤</b>的发育——这是各表现的机制基础。</p>
+      <p class="supp"><span class="tag">教材补充 · 儿童特殊表现清单</span>异食癖（吃土、墙皮等）· 烦躁易激惹 · 食欲减退 · 生长发育与认知发育受影响 · 匙状甲（反甲）· 口角炎、舌炎 · 易感染；少数伴吞咽困难（Plummer-Vinson 综合征）。此清单供后期补充扩展。</p>
+    </div>
+
+    <div class="mod" id="m-ida-lab">
+      <h3><span class="idx">2.6</span>实验室检查要点</h3>
+      <p><b>血象</b>：MCV、MCH、MCHC 均低于正常 → <b>小细胞低色素型</b>；红细胞体积小、<span class="num">中央淡染区扩大</span>——缺铁红细胞的典型表现，重点要记。</p>
+      <div class="eq"><span class="tag">教材补充</span>MCV＝平均红细胞体积（HCT ÷ RBC 数）；MCH＝平均红细胞血红蛋白含量（Hb ÷ RBC 数）；MCHC＝平均红细胞血红蛋白浓度（Hb ÷ HCT）。</div>
+      <p><b>骨髓象</b>：红系以<b>中幼红细胞为主</b>，同样可见中央淡染区扩大的红细胞。</p>
+      <p><b>铁代谢</b>：血清铁↓ · 总铁结合力↑（代偿）· 铁饱和度↓ · <span class="num">血清铁蛋白↓（最重要）</span>。</p>
+      <p>两项「了解即可，临床不常规做」：游离原卟啉↑（铁少了，卟啉消耗不掉）；转铁蛋白受体↑（代偿性提高铁的摄取利用）。</p>
+    </div>
+
+    <div class="mod" id="m-ida-ddx">
+      <h3><span class="idx">2.7</span>小细胞低色素性贫血的鉴别</h3>
+      <p>同样是小细胞低色素，病因不同、处理完全不同——先看铁代谢走向，再结合病史与特殊检查。</p>
+      <figure class="fig" data-visual-id="differential-table" data-visual-title="小细胞低色素性贫血鉴别" data-visual-type="对照矩阵" data-visual-relation="五种疾病按铁代谢与关键特征相互区分" data-visual-source="除了缺铁贫以外，还有地中海贫血……铁粒幼细胞性贫血……慢性病贫血，转铁蛋白缺乏症">
+        <div class="table-wrap"><table>
+          <thead><tr><th>疾病</th><th>本质病因</th><th>血清铁蛋白</th><th>总铁结合力</th><th>关键特征</th></tr></thead>
+          <tbody>
+            <tr><td><b>缺铁性贫血</b></td><td>铁摄入／吸收／丢失失衡</td><td>↓</td><td>↑（代偿）</td><td>小细胞低色素、中央淡染区扩大</td></tr>
+            <tr><td>地中海贫血</td><td>遗传性珠蛋白（α/β 链）合成障碍</td><td>正常或↑</td><td>正常</td><td>家族史、靶形红细胞；基因检测确诊</td></tr>
+            <tr><td>铁粒幼细胞性贫血</td><td>铁利用障碍（血红素合成障碍）</td><td>↑</td><td>↓</td><td>骨髓见环形铁粒幼细胞；铁染色示储铁↑</td></tr>
+            <tr><td>慢性病贫血</td><td>慢性感染、炎症、肿瘤致铁稳态紊乱</td><td>↑</td><td>↓</td><td>有基础疾病史；铁被扣留于巨噬细胞</td></tr>
+            <tr><td>转铁蛋白缺乏症</td><td>遗传性转铁蛋白缺乏（极罕见）</td><td>↓</td><td>↓（转铁蛋白本身缺乏）</td><td>血清转铁蛋白显著↓</td></tr>
+          </tbody>
+        </table></div>
+      </figure>
+      <figcaption class="fig-cap">表格内容为教材补充（课中要求课后整理）；缺铁贫「铁蛋白↓＋总铁结合力↑」一降一升，是最常用的区分抓手。</figcaption>
+    </div>
+
+    <div class="mod" id="m-ida-rx">
+      <h3><span class="idx">2.8</span>补铁治疗时间线</h3>
+      <p>治疗＝<b>补铁＋针对病因</b>：摄入不足？吸收障碍？丢失过多？——确诊后必须判断，否则治标不治本。</p>
+      <figure class="fig" data-visual-id="iron-therapy-timeline" data-visual-title="补铁疗效时间线" data-visual-type="时间线" data-visual-relation="网织红5~10天高峰为最早有效指标，Hb正常后仍需补2月补足储铁" data-visual-source="网织红细胞是否有升高，最高峰大概是5~10天，两周后血红蛋白开始升高……恢复正常后的两个月仍需要再补铁">
+        <div class="tl">
+          <div class="tl-item"><b>第 0 天</b><small>开始补铁＋病因治疗</small></div>
+          <div class="tl-item alert"><b>5~10 天</b><small>网织红细胞↑达高峰——最早的有效指标</small></div>
+          <div class="tl-item"><b>2 周</b><small>血红蛋白开始升高</small></div>
+          <div class="tl-item alert"><b>2 个月</b><small>血红蛋白恢复正常——<b>不能停药</b></small></div>
+          <div class="tl-item"><b>再补 2 个月</b><small>补足储存铁；总疗程至少 3~5 个月（约一个红细胞寿命 120 天）</small></div>
+        </div>
+      </figure>
+      <p>口服铁剂不能耐受、或需要快速补铁时，改用<b>注射铁剂</b>（临床剂型较多）。</p>
+    </div>
+  </section>
+
+  <section class="part" id="p-aa">
+    <div class="part-head"><span class="part-no">PART 3</span><h2 class="part-title">再生障碍性贫血：学说最典型的代表</h2></div>
+    <p class="part-desc">再障是血液系统疾病的典型代表，「种子—土壤—虫子」学说在这里最典型。抓住两条主线：三系减少的表现分析，与重型的判定标准。</p>
+
+    <div class="mod" id="m-aa-mech">
+      <h3><span class="idx">3.1</span>机制与治疗互相映射</h3>
+      <figure class="fig" data-visual-id="aa-mechanism" data-visual-title="再障机制与治疗映射" data-visual-type="机制示意图" data-visual-relation="干细胞缺陷加T细胞免疫攻击致造血衰竭，对应IST、移植与促造血" data-visual-source="造血干细胞有先天的缺陷，受到免疫攻击……T淋巴细胞攻击自身的造血细胞……最根本的治疗方案就是免疫抑制治疗">
+        <div class="mech-row" data-grid="">
+          <div class="mcard"><span class="el el-seed">种子</span><small>造血干细胞先天缺陷（根本原因）</small></div>
+          <div class="mcard"><span class="el el-bug">虫子</span><small>T 淋巴细胞攻击自身造血细胞；免疫负调控因子也参与，造成免疫介导的组织损伤</small></div>
+          <div class="mcard"><span class="el el-soil">土壤</span><small>造血微环境营养差、基质细胞受损</small></div>
+        </div>
+        <div class="mjoint">↓ 造血衰竭（全血细胞减少）</div>
+        <div class="mech-row" data-grid="">
+          <div class="mcard treat"><small>免疫攻击 →</small><b>免疫抑制治疗 IST</b></div>
+          <div class="mcard treat"><small>种子坏了 →</small><b>造血干细胞移植</b></div>
+          <div class="mcard treat"><small>造血不足 →</small><b>促造血辅助</b></div>
+        </div>
+      </figure>
+      <figcaption class="fig-cap">机制决定治疗：再障最根本治疗是<b>免疫抑制治疗（IST，immunosuppressive therapy）</b>；效果不好，就换掉有问题的种子（移植）。确诊需做骨髓活检：造血细胞减少、脂肪增多、非造血细胞增多。</figcaption>
+    </div>
+
+    <div class="mod" id="m-aa-sev">
+      <h3><span class="idx">3.2</span>三系减少、分型与重型标准</h3>
+      <figure class="fig" data-visual-id="aa-trilineage" data-visual-title="再障三系减少与对应表现" data-visual-type="对应关系图" data-visual-relation="粒系减少致感染、红系减少致贫血、血小板系减少致出血" data-visual-source="白细胞系的减少就会造成容易感染，红细胞系的减少就会导致贫血，血小板系的减少就容易出血">
+        <div class="grid3" data-grid="">
+          <div class="tri"><b>白细胞系 ↓</b><small>→ 容易感染</small></div>
+          <div class="tri"><b>红细胞系 ↓</b><small>→ 贫血</small></div>
+          <div class="tri"><b>血小板系 ↓</b><small>→ 容易出血</small></div>
+        </div>
+      </figure>
+      <p>三系同时减少＝全血细胞减少，是再障临床表现的钥匙。分型上分<b>重型</b>与<b>非重型</b>：重型以<b>感染、出血</b>为突出表现；非重型以<b>贫血</b>为突出表现，感染出血不明显。重型再障再分Ⅰ型与Ⅱ型——由慢性（非重型）再障病情恶化进展而来的归入其中一型。</p>
+      <figure class="fig" data-visual-id="aa-severity" data-visual-title="重型再障判定标准" data-visual-type="阈值对比图" data-visual-relation="三项指标中两项以上达标即判为重型" data-visual-source="中性粒细胞小于0.5×10⁹/L……血小板小于20×10⁹/L……网织红细胞绝对值小于25×10⁹/L……两项以上达到标准即可判断为重型">
+        <div class="sev-head">三项指标中 ≥ 2 项达标 → 重型再障（必背）</div>
+        <div class="grid3" data-grid="">
+          <div class="sev"><small>中性粒细胞</small><b>&lt;0.5×10⁹/L</b></div>
+          <div class="sev"><small>血小板</small><b>&lt;20×10⁹/L</b></div>
+          <div class="sev"><small>网织红细胞绝对值</small><b>&lt;25×10⁹/L</b></div>
+        </div>
+      </figure>
+    </div>
+
+    <div class="mod" id="m-aa-marrow">
+      <h3><span class="idx">3.3</span>骨髓象：造血细胞「荒漠化」</h3>
+      <p><b>血象</b>：两系以上血细胞减少（判定标准比重型的三项放宽）。<b>骨髓象</b>典型表现：</p>
+      <ul class="norm">
+        <li>粒细胞、红细胞等<b>造血细胞减少</b>，增生降低；</li>
+        <li><b>巨核细胞基本看不到</b>；</li>
+        <li>非造血细胞增多：淋巴细胞、网状细胞、浆细胞；</li>
+        <li>脂肪增多，肉眼可见脂肪粒（油滴）；<b>骨髓小粒空虚</b>，推出来的涂片「空空的」。</li>
+      </ul>
+      <figure class="fig" data-visual-id="aa-marrow" data-visual-title="再障骨髓象：巨核细胞锐减" data-visual-type="对比条形图" data-visual-relation="再障巨核细胞基本看不到，与ITP代偿增生形成鲜明对比" data-visual-source="巨核细胞基本看不到，一张片子7~35个……ITP时巨核细胞代偿增生可达几百个甚至1000个以上">
+        <div class="bars">
+          <div class="brow" data-grid=""><span>正常涂片</span><div class="btrack"><div class="bfill" style="width:12%"></div></div><span class="bval">7~35 个/片</span></div>
+          <div class="brow hot" data-grid=""><span>ITP</span><div class="btrack"><div class="bfill" style="width:96%"></div></div><span class="bval">数百 ~ 1000＋</span></div>
+          <div class="brow zero" data-grid=""><span>再障</span><div class="btrack"><div class="bfill" style="width:2%"></div></div><span class="bval">基本看不到</span></div>
+        </div>
+      </figure>
+      <figcaption class="fig-cap">条长为示意（数量差异悬殊，未按线性比例）。报告常这样写：慢性再障红系或有增生，但巨核细胞基本看不到，非造血细胞非常多。</figcaption>
+      <p class="supp"><span class="tag">教材补充</span>骨髓小粒＝穿刺液中的骨髓组织碎粒，正常由造血细胞与网状纤维构成；再障时小粒空虚，只剩脂肪滴与非造血细胞（「空巢」样）。MCP＝膜辅蛋白（CD46），补体调控相关蛋白——课中与铁代谢、溶血指标并列为深入辅助检查，非重点，具体所指列入待核实。</p>
+    </div>
+
+    <div class="mod" id="m-aa-dx">
+      <h3><span class="idx">3.4</span>诊断三步与排除清单</h3>
+      <figure class="fig" data-visual-id="aa-diagnosis" data-visual-title="再障诊断三步与排除清单" data-visual-type="诊断流程图" data-visual-relation="查体无肝脾肿大加两系以上减少加骨髓象，再排除其他全血细胞减少疾病" data-visual-source="两系以上减少就可以诊断为再障……其他原因引起的血细胞减少要记得做鉴别诊断的排除">
+        <ol class="dx-steps">
+          <li><b>第一步 · 表现＋查体</b>：感染、贫血、出血；<b>肝脾不肿大</b>（兼可排除肝硬化等）。</li>
+          <li><b>第二步 · 血象＋骨髓象</b>：两系以上减少；骨髓象典型——造血细胞↓、巨核细胞几乎无、非造血细胞↑、脂肪↑、骨髓小粒空虚。</li>
+          <li><b>第三步 · 排除其他全血细胞减少疾病</b>（见下方清单）。</li>
+        </ol>
+      </figure>
+      <p><b>为什么「肝脾不肿大」是诊断支点</b>：免疫过强时单核-巨噬细胞可在脾内堆积致脾大；而再障造血细胞受抑、单核-巨噬系统随之萎缩，<b>肝脾不肿大有一定必然性</b>。反过来说——查到脾大，就要先考虑别的病。</p>
+      <p>排除清单（病因不同，处理完全不同）：</p>
+      <div class="chips">
+        <span class="chip">PNH（全血细胞减少但骨髓象不同，查 PNH 相关指标）</span>
+        <span class="chip">白血病（恶性克隆）</span>
+        <span class="chip">MDS 骨髓增生异常综合征</span>
+        <span class="chip">巨幼细胞贫血（查叶酸、B12）</span>
+        <span class="chip">SLE 等风湿免疫病（ANA、ENA 抗核抗体谱；女性多见，男性也可能需查）</span>
+        <span class="chip">Evans 综合征（溶血＋免疫指标可阳性）</span>
+        <span class="chip">凝血功能检查</span>
+        <span class="chip">年轻患者查基因／染色体（排查范可尼等先天缺陷）</span>
+        <span class="chip">急性造血功能停滞</span>
+        <span class="chip">噬血细胞综合征</span>
+      </div>
+      <p class="supp"><span class="tag">教材补充</span>Evans 综合征＝自身免疫性溶血性贫血＋免疫性血小板减少并存，Coombs 试验等免疫指标可阳性，属免疫性疾病而非再障。噬血细胞综合征（HLH）＝巨噬细胞过度活化吞噬血细胞：发热、脾大、全血细胞减少、铁蛋白显著升高——脾大与高炎症指标可助与再障区分。</p>
+    </div>
+
+    <div class="mod" id="m-aha">
+      <h3><span class="idx">3.5</span>急性造血功能停滞：自限性是分水岭</h3>
+      <p>与再障<b>非常像</b>：血细胞明显减少；但无 PNH、无恶性克隆、无恶性细胞破坏，多由<b>病毒感染</b>诱发——典型画面：<b>年轻人感冒后</b>血细胞减少，无毒物接触史。</p>
+      <p>骨髓片突出特点：<b>巨大原始红细胞</b>——红细胞停滞在早期阶段，造不成熟。</p>
+      <div class="callout">与再障的根本区别：<b>自限性——1~2 个月自行恢复</b>；再障不会自愈。</div>
+      <p class="supp">不典型病例的判断要点课中未展开，列入文末待核实清单。</p>
+    </div>
+
+    <div class="mod" id="m-aa-rx">
+      <h3><span class="idx">3.6</span>治疗层级与预后</h3>
+      <figure class="fig" data-visual-id="aa-treatment" data-visual-title="再障治疗层级" data-visual-type="治疗流程图" data-visual-relation="对症支持为基础，IST为主要治疗，无效且有供者则移植，促造血辅助" data-visual-source="主要是对症治疗加免疫抑制治疗，再加上造血干细胞的移植，再加上促进造血">
+        <div class="tier">
+          <div class="tier-row" data-grid=""><span class="tno">1</span><div><b>对症支持</b><small>感染 → 抗感染；贫血 → 输血；血小板少 → 血小板输注；白细胞低 → 保护性隔离</small></div></div>
+          <div class="tier-row" data-grid=""><span class="tno">2</span><div><b>免疫抑制治疗 IST（主要治疗）</b><small>环孢素——白介素-2 抑制剂，抑制 T 细胞功能、恢复造血；ATG 抗胸腺细胞球蛋白——更根本地抑制 T 细胞。环孢素无效或不够用 → 加用 ATG</small></div></div>
+          <div class="tier-row" data-grid=""><span class="tno">3</span><div><b>造血干细胞移植</b><small>环孢素＋ATG 观察 3~6 个月均无效，且年轻、骨髓无残存造血细胞、有同胞或相合供者时考虑</small></div></div>
+          <div class="tier-row" data-grid=""><span class="tno">4</span><div><b>促造血辅助</b><small>雄激素 · EPO（促红）· 白介素-11（促血小板）· TPO 受体激动剂（如特比奥）</small></div></div>
+        </div>
+      </figure>
+      <p><b>配型</b>：过去 HLA（人类白细胞抗原）须全相合，否则发生 <b>GVHD</b>——移植物抗宿主排斥反应，可危及生命；<b>现在半相合即可</b>，父母子女也可供髓，也可从中华骨髓库选供者（库内存在反悔情况）。移植成功率约 <span class="num">70~80%</span>，长期存活效果好。</p>
+      <p><b>预后</b>：非重型预后较好；重型死亡率高，以往多死于感染或突然出血——如今有抗生素与促血小板生成药物辅助，预后已有所改善。</p>
+    </div>
+  </section>
+
+  <section class="part" id="p-review">
+    <div class="part-head"><span class="part-no">PART 4</span><h2 class="part-title">考点速查与自测</h2></div>
+    <p class="part-desc">讲师划的考点、自测题与课中点名补充的答案集中在此，便于复习与后期增补。</p>
+
+    <div class="mod" id="m-keys">
+      <h3><span class="idx">4.1</span>考点速查（按讲师划的重点）</h3>
+      <div class="kgrid" data-grid="">
+        <div class="kcard"><h4>模块一 · 贫血总论</h4><ul>
+          <li>贫血的本质与诊断依据</li>
+          <li>病因三环节：生成 · 破坏 · 丢失</li>
+          <li>生成减少五要素模型：种子 / 土壤 / 原料 / 肥料 / 虫子</li>
+          <li>骨髓 6~8 倍代偿能力</li>
+          <li>自身抗体温 / 冷分型</li>
+          <li>缺氧性临床表现的重点系统</li>
+          <li>诊断四步思路</li>
+          <li>治疗原则：先查病因再治</li>
+        </ul></div>
+        <div class="kcard"><h4>模块二 · 缺铁性贫血</h4><ul>
+          <li>流行病学：女性多见（月经流失）</li>
+          <li>吸收部位；几价铁易吸收</li>
+          <li>储存铁的形式</li>
+          <li>铁蛋白＝急性期蛋白，受炎症等影响</li>
+          <li>铁调素的负调控作用</li>
+          <li>病因三分类：摄入 / 吸收 / 丢失</li>
+          <li>血象看 MCV、MCH、MCHC</li>
+          <li>铁代谢典型特征（一降一升一降）</li>
+          <li>诊断三分期</li>
+          <li>与地中海贫血等鉴别</li>
+          <li>补铁疗程 3~5 个月及其原因</li>
+        </ul></div>
+        <div class="kcard"><h4>模块三 · 再生障碍性贫血</h4><ul>
+          <li>种子—土壤—虫子机制学说</li>
+          <li>三系减少 → 感染 / 贫血 / 出血</li>
+          <li>重型三项标准（≥2 项达标）</li>
+          <li>查体：肝脾不肿大（巨噬系统萎缩）</li>
+          <li>骨髓象：巨核无 · 脂肪多 · 非造血多 · 小粒空虚</li>
+          <li>诊断三步＋排除清单</li>
+          <li>急性造血功能停滞：自限性为关键鉴别点</li>
+          <li>IST 首选：环孢素、ATG</li>
+          <li>3~6 月无效 → 移植（年轻 · 半相合 · 成功率 70~80%）</li>
+          <li>促造血辅助药</li>
+        </ul></div>
+      </div>
+    </div>
+
+    <div class="mod" id="quiz-sec">
+      <h3><span class="idx">4.2</span>自测十题：点击选项即时判定</h3>
+      <p class="subtitle" style="margin-top:0">按考点出题；答错会标出正确答案并显示解析。</p>
+
+      <div class="quiz" data-ans="2">
+        <p class="quiz-q">1 · 妊娠期女性的贫血诊断标准是血红蛋白低于多少？</p>
+        <button class="opt" type="button">120 g/L</button>
+        <button class="opt" type="button">110 g/L</button>
+        <button class="opt" type="button">100 g/L</button>
+        <button class="opt" type="button">90 g/L</button>
+        <p class="quiz-exp">妊娠期血容量增加、血液稀释，标准比非孕期（&lt;110 g/L）更宽，为 &lt;100 g/L。</p>
+      </div>
+
+      <div class="quiz" data-ans="2">
+        <p class="quiz-q">2 · 骨髓对溶血的代偿能力约为正常的几倍？</p>
+        <button class="opt" type="button">2~3 倍</button>
+        <button class="opt" type="button">4~5 倍</button>
+        <button class="opt" type="button">6~8 倍</button>
+        <button class="opt" type="button">10~12 倍</button>
+        <p class="quiz-exp">破坏速度在 6~8 倍代偿范围内可不贫血，超过才发生溶血性贫血。</p>
+      </div>
+
+      <div class="quiz" data-ans="1">
+        <p class="quiz-q">3 · 缺铁性贫血的典型红细胞形态是？</p>
+        <button class="opt" type="button">大细胞高色素</button>
+        <button class="opt" type="button">小细胞低色素、中央淡染区扩大</button>
+        <button class="opt" type="button">正细胞正色素</button>
+        <button class="opt" type="button">大细胞低色素</button>
+        <p class="quiz-exp">MCV、MCH、MCHC 均低于正常；红细胞体积小、中央淡染区扩大，是缺铁红细胞的典型表现（重点）。</p>
+      </div>
+
+      <div class="quiz" data-ans="1">
+        <p class="quiz-q">4 · 储存铁的形式是？</p>
+        <button class="opt" type="button">转铁蛋白与铁蛋白</button>
+        <button class="opt" type="button">铁蛋白与含铁血黄素</button>
+        <button class="opt" type="button">血红素与珠蛋白</button>
+        <button class="opt" type="button">白蛋白与球蛋白</button>
+        <p class="quiz-exp">铁蛋白可抽血检测、最常用且相对可靠；但受炎症、肿瘤、肝病影响，必要时做骨髓铁染色判断。</p>
+      </div>
+
+      <div class="quiz" data-ans="1">
+        <p class="quiz-q">5 · 补铁后最早提示治疗有效的指标是？</p>
+        <button class="opt" type="button">血红蛋白开始上升</button>
+        <button class="opt" type="button">网织红细胞升高</button>
+        <button class="opt" type="button">淡染区缩小</button>
+        <button class="opt" type="button">血清铁恢复正常</button>
+        <p class="quiz-exp">网织红细胞升高、5~10 天达高峰，是最早有效指标；2 周后血红蛋白才开始升。</p>
+      </div>
+
+      <div class="quiz" data-ans="2">
+        <p class="quiz-q">6 · 血红蛋白恢复正常后，补铁还要持续多久？</p>
+        <button class="opt" type="button">立即停药</button>
+        <button class="opt" type="button">再补 1 周</button>
+        <button class="opt" type="button">再补约 2 个月</button>
+        <button class="opt" type="button">再补 1 年</button>
+        <p class="quiz-exp">Hb 正常后仍需补铁约 2 个月补足储存铁；总疗程至少 3~5 个月，约一个红细胞生存周期（120 天）。</p>
+      </div>
+
+      <div class="quiz" data-ans="1">
+        <p class="quiz-q">7 · 判定重型再障：三项指标中达标几项即可？</p>
+        <button class="opt" type="button">1 项</button>
+        <button class="opt" type="button">≥2 项</button>
+        <button class="opt" type="button">3 项全部</button>
+        <button class="opt" type="button">结合年龄判断</button>
+        <p class="quiz-exp">中性粒细胞 &lt;0.5、血小板 &lt;20、网织红细胞绝对值 &lt;25（均 ×10⁹/L），三项中两项以上达标即判重型。</p>
+      </div>
+
+      <div class="quiz" data-ans="1">
+        <p class="quiz-q">8 · 血象与再障相似，但 1~2 个月可自行恢复的疾病是？</p>
+        <button class="opt" type="button">MDS</button>
+        <button class="opt" type="button">急性造血功能停滞</button>
+        <button class="opt" type="button">PNH</button>
+        <button class="opt" type="button">Evans 综合征</button>
+        <p class="quiz-exp">病毒感染后多见，骨髓见巨大原始红细胞；自限性（1~2 个月自愈）是与再障的根本区别。</p>
+      </div>
+
+      <div class="quiz" data-ans="2">
+        <p class="quiz-q">9 · 再障最根本的治疗是？</p>
+        <button class="opt" type="button">脾切除</button>
+        <button class="opt" type="button">单纯长期输血维持</button>
+        <button class="opt" type="button">免疫抑制治疗（IST）</button>
+        <button class="opt" type="button">单纯补铁</button>
+        <p class="quiz-exp">再障核心机制是 T 细胞免疫攻击造血细胞，IST（环孢素、ATG）是主要治疗；无效且有供者再考虑移植。</p>
+      </div>
+
+      <div class="quiz" data-ans="2">
+        <p class="quiz-q">10 · 支持再障诊断（而非免疫性疾病）的查体发现是？</p>
+        <button class="opt" type="button">肝脾肿大</button>
+        <button class="opt" type="button">淋巴结明显肿大</button>
+        <button class="opt" type="button">肝脾不肿大</button>
+        <button class="opt" type="button">巩膜黄染</button>
+        <p class="quiz-exp">再障造血受抑、单核-巨噬系统萎缩，肝脾不肿大有必然性；若见脾大，应优先考虑免疫性疾病等并做排除。</p>
+      </div>
+
+      <button class="btn" id="quiz-reset" type="button">重做全部题目</button>
+    </div>
+
+    <div class="mod" id="m-supp">
+      <h3><span class="idx">4.3</span>课中点名的补充答案与待核实</h3>
+      <p>讲课时点名让课后补充的知识点，已知答案直接给出（详见括号内章节）：</p>
+      <ul class="suplist">
+        <li><b>PNH 详细机制</b> → PIG-A 基因突变 → GPI 锚连蛋白（CD55/CD59）缺失 → 红细胞对补体敏感 → 血管内溶血（见 1.4）。</li>
+        <li><b>酱油色尿的成分</b> → 血管内溶血释出的游离血红蛋白经尿排出（血红蛋白尿），晨尿浓缩后色更深（见 1.6）。</li>
+        <li><b>肌酐与尿素氮</b> → 经肾排泄的代谢废物，升高提示肾小球滤过功能下降；肾前、肾后因素也可致升高，需结合区分（见 1.6）。</li>
+        <li><b>氧离曲线右移</b> → 2,3-DPG 代偿性增加所致，已绘图（见 1.6）。</li>
+        <li><b>Fe³⁺ 还原与胃酸</b> → 胃酸、维生素 C 等提供还原环境，Fe³⁺＋e⁻→Fe²⁺ 才易吸收（见 2.2）。</li>
+        <li><b>MCV / MCH / MCHC</b> → 含义与公式已补（见 2.6）。</li>
+        <li><b>儿童缺铁贫特殊表现清单</b> → 已列（见 2.5）。</li>
+        <li><b>小细胞低色素鉴别方法</b> → 鉴别矩阵已补（见 2.7）。</li>
+        <li><b>范可尼贫血</b> → 先天再障：染色体断裂增加＋发育异常（见 1.3）。</li>
+        <li><b>骨髓小粒</b> → 穿刺液的骨髓组织碎粒；再障时空虚（见 3.3）。</li>
+        <li><b>Evans 综合征 / 噬血细胞综合征</b> → 鉴别说明已补（见 3.4）。</li>
+        <li><b>急性造血功能停滞</b> → 病毒诱发、巨大原始红细胞、自限 1~2 月（见 3.5）。</li>
+      </ul>
+      <p>待核实（暂无明确答案，先记录）：</p>
+      <ul class="suplist">
+        <li>MCP 在再障检查中的具体所指与价值；</li>
+        <li>急性造血功能停滞不典型表现的判断；</li>
+        <li>长期贫血对甲状腺、性腺等腺体功能是促进还是抑制（课中提出但未展开）；</li>
+        <li>重型再障Ⅰ型 / Ⅱ型的准确划分（课中两型口述相近）。</li>
+      </ul>
+    </div>
+  </section>
+
+  <div class="foot-space"></div>
+</main>
+
+<script>
+(function(){
+  var quizzes=document.querySelectorAll('.quiz');
+  quizzes.forEach(function(q){
+    var ans=parseInt(q.getAttribute('data-ans'),10);
+    var opts=Array.prototype.slice.call(q.querySelectorAll('.opt'));
+    var exp=q.querySelector('.quiz-exp');
+    opts.forEach(function(o,i){
+      o.addEventListener('click',function(){
+        if(q.classList.contains('done'))return;
+        q.classList.add('done');
+        if(i===ans){o.classList.add('right');}
+        else{o.classList.add('wrong');opts[ans].classList.add('right');}
+        if(exp)exp.style.display='block';
+      });
+    });
+  });
+  var reset=document.getElementById('quiz-reset');
+  if(reset){
+    reset.addEventListener('click',function(){
+      quizzes.forEach(function(q){
+        q.classList.remove('done');
+        q.querySelectorAll('.opt').forEach(function(o){o.classList.remove('right','wrong');});
+        var exp=q.querySelector('.quiz-exp');if(exp)exp.style.display='none';
+      });
+      var sec=document.getElementById('quiz-sec');
+      if(sec){var y=sec.getBoundingClientRect().top+window.pageYOffset-70;window.scrollTo({top:y,behavior:'smooth'});}
+    });
+  }
+})();
+</script>
+
+<template id="share-cover"><svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512"><rect width="512" height="512" fill="#FAF4F1"></rect><circle cx="256" cy="256" r="200" fill="#F1DAD4"></circle><circle cx="256" cy="256" r="200" fill="none" stroke="#E3BFB7" stroke-width="3"></circle><g transform="translate(256,256)"><g transform="rotate(45)"><ellipse cx="0" cy="-152" rx="34" ry="66" fill="#7A4FB5"></ellipse></g><g transform="rotate(135)"><ellipse cx="0" cy="-152" rx="34" ry="66" fill="#7A4FB5"></ellipse></g><g transform="rotate(225)"><ellipse cx="0" cy="-152" rx="34" ry="66" fill="#7A4FB5"></ellipse></g><g transform="rotate(315)"><ellipse cx="0" cy="-152" rx="34" ry="66" fill="#7A4FB5"></ellipse></g><circle r="104" fill="none" stroke="#B42318" stroke-width="26"></circle><circle r="34" fill="#E08A2E"></circle><circle r="12" fill="#FAF4F1" opacity="0.55"></circle></g></svg></template>
+
+
+</body></html>

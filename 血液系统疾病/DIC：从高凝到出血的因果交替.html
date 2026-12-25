@@ -1,0 +1,1129 @@
+<!DOCTYPE html><html lang="zh-CN" data-recap-state="ok"><head><script>(function (measureRoot) {
+  var RESIZE = 'voice-recorder:resize';
+  var MEASURE = 'voice-recorder:measure';
+  var SCROLL = 'voice-recorder:scroll';
+  var STATE_ATTRIBUTE = 'data-recap-state';
+  var DEFAULT_STATE = 'ok';
+  var MEASURE_FALLBACK_DELAY = 120;
+  var pending = false;
+  var pendingTimer = null;
+  var lastHeight = 0;
+  var lastBackgroundColor;
+  var lastViewportHeight = window.innerHeight;
+  var expanding = 0;
+  var raf = window.requestAnimationFrame
+    || window.webkitRequestAnimationFrame
+    || function (callback) { return setTimeout(callback, 16); };
+
+  function readState() {
+    try {
+      return document.documentElement.getAttribute(STATE_ATTRIBUTE) || DEFAULT_STATE;
+    } catch (error) {
+      return DEFAULT_STATE;
+    }
+  }
+
+  function isBlankColor(color) {
+    return !color || color === 'transparent' || /^rgba\([^)]*,\s*0\s*\)$/.test(color);
+  }
+
+  function readBackgroundColor() {
+    try {
+      var elements = [document.body, document.documentElement];
+      for (var i = 0; i < elements.length; i += 1) {
+        if (!elements[i]) continue;
+        var color = getComputedStyle(elements[i]).backgroundColor;
+        if (isBlankColor(color)) continue;
+        // 半透明色无法直接作为外层底色，交给现有主题默认色兜底。
+        if (/^rgba\(/.test(color) && !/,\s*1\s*\)$/.test(color)) return '';
+        return color;
+      }
+    } catch (error) {
+      // 取色失败不影响高度同步。
+    }
+    return '';
+  }
+
+  function measure() {
+    pending = false;
+    if (pendingTimer) {
+      clearTimeout(pendingTimer);
+      pendingTimer = null;
+    }
+    var body = document.body;
+    if (!body) return;
+    var style = getComputedStyle(body);
+    var height = Math.ceil(Math.max(body.scrollHeight, body.offsetHeight)
+      + (parseFloat(style.marginTop) || 0) + (parseFloat(style.marginBottom) || 0));
+    // 纪要只量 body。html 的百分比高度会跟随 iframe，叠加内边距后会反复撑高。
+    if (measureRoot) {
+      // 图文网页还要包含折叠到 body 外的首尾边距和小数像素。
+      var root = document.documentElement;
+      var rootHeight = root.getBoundingClientRect ? root.getBoundingClientRect().height : root.offsetHeight;
+      height = Math.max(height, Math.ceil(rootHeight || 0));
+      // 例如 100vh 封面后还有正文，iframe 每次扩高都会让封面再变高。
+      var resizedByParent = window.innerHeight !== lastViewportHeight && window.innerHeight === lastHeight;
+      lastViewportHeight = window.innerHeight;
+      expanding = resizedByParent && height > lastHeight ? expanding + 1 : 0;
+    }
+    var backgroundColor = readBackgroundColor();
+    if (height <= 0 || (height === lastHeight && backgroundColor === lastBackgroundColor)) return;
+    lastHeight = height;
+    lastBackgroundColor = backgroundColor;
+    var layout = {
+      type: RESIZE,
+      height: height,
+      backgroundColor: backgroundColor,
+      state: readState(),
+    };
+    if (expanding >= 2) layout.useViewportHeight = true;
+    window.parent.postMessage(layout, '*');
+  }
+
+  function reportHeight() {
+    if (pending) return;
+    pending = true;
+    // rAF 在后台标签或被节流时可能长期不触发，用定时器兜底解锁，避免闩锁永久卡住。
+    pendingTimer = setTimeout(measure, MEASURE_FALLBACK_DELAY);
+    raf(measure);
+  }
+
+  window.addEventListener('message', function (event) {
+    if (event.source !== window.parent || !event.data || event.data.type !== MEASURE) return;
+    lastHeight = 0;
+    reportHeight();
+  });
+
+  function scrollToAnchor(hash) {
+    if (window.parent === window || !hash || hash.charAt(0) !== '#') return;
+    // 保留原生导航，直接读取浏览器选中的目标；ID 编码、旧式 name 和 :target 语义均由浏览器处理。
+    var target = document.querySelector(':target');
+    if (!target) {
+      var name = hash.slice(1);
+      try { name = decodeURIComponent(name); } catch (error) { /* 保留非标准编码的 ID。 */ }
+      if (name && name.toLowerCase() !== 'top') return;
+    }
+    if (target && !target.getClientRects().length) return;
+    // :target 或正文 hashchange 处理可能展开内容，先同步高度，避免父页按旧高度截断坐标。
+    measure();
+    // 使用正文文档坐标：原生导航可能先滚动旧尺寸的 iframe，全文扩高后内部滚动会归零。
+    var top = target ? target.getBoundingClientRect().top + (window.pageYOffset || 0) : 0;
+    if (target) top -= parseFloat(getComputedStyle(target).scrollMarginTop) || 0;
+    if (!isFinite(top)) return;
+    window.parent.postMessage({ type: SCROLL, top: Math.max(0, top) }, '*');
+  }
+
+  if (document.addEventListener) {
+    document.addEventListener('click', function (event) {
+      if (event.defaultPrevented || event.button !== 0
+        || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+      var link = event.target;
+      while (link && (!link.tagName || link.tagName.toLowerCase() !== 'a')) link = link.parentNode;
+      if (!link || window.parent === window) return;
+      var previousURL = window.location.href;
+      // 捕获阶段只观察。等正文的 document/window 委托及默认动作完成后再检查是否被取消。
+      setTimeout(function () {
+        if (event.defaultPrevented || window.location.href !== previousURL || link.hasAttribute('download')) return;
+        var base = document.querySelector('base[target]');
+        var target = link.getAttribute('target') || (base && base.getAttribute('target'));
+        if (target && target.toLowerCase() !== '_self') return;
+        var href = link.href;
+        if (typeof href !== 'string' || href !== previousURL) return;
+        var separator = href.indexOf('#');
+        // 只补同一 URL 的重复点击；新的 fragment 由原生导航和 hashchange 处理。
+        if (separator >= 0) scrollToAnchor(href.slice(separator));
+      }, 0);
+    }, true);
+  }
+  window.addEventListener('hashchange', function () {
+    var href = window.location.href;
+    setTimeout(function () {
+      if (window.location.href !== href) return;
+      var separator = href.indexOf('#');
+      // location.hash 无法区分没有 fragment 和空 #；前者保留浏览器的历史位置恢复。
+      if (separator >= 0) scrollToAnchor(href.slice(separator));
+    }, 0);
+  });
+
+  function watchImages() {
+    var images = document.images || [];
+    for (var i = 0; i < images.length; i += 1) {
+      if (images[i].complete || !images[i].addEventListener) continue;
+      images[i].addEventListener('load', reportHeight);
+      images[i].addEventListener('error', reportHeight);
+    }
+  }
+
+  function observe() {
+    if (window.ResizeObserver) {
+      var sizeObserver = new ResizeObserver(reportHeight);
+      sizeObserver.observe(document.documentElement);
+      if (document.body) sizeObserver.observe(document.body);
+    }
+    if (window.MutationObserver) {
+      // 子树变化也要观察：未标注宽高的图片和异步样式都会改变正文高度。
+      new MutationObserver(reportHeight).observe(document.documentElement, {
+        attributes: true,
+        attributeFilter: ['class', 'style', 'data-theme'],
+        childList: true,
+        subtree: true,
+      });
+    }
+    if (window.matchMedia) {
+      var theme = window.matchMedia('(prefers-color-scheme: dark)');
+      if (theme.addEventListener) theme.addEventListener('change', reportHeight);
+      else if (theme.addListener) theme.addListener(reportHeight);
+    }
+    watchImages();
+    reportHeight();
+    if (document.fonts && document.fonts.ready && document.fonts.ready.then) {
+      document.fonts.ready.then(reportHeight);
+    }
+  }
+
+  if (document.readyState === 'loading' && document.addEventListener) {
+    document.addEventListener('DOMContentLoaded', observe);
+  } else {
+    observe();
+  }
+  window.addEventListener('load', reportHeight);
+  window.addEventListener('resize', reportHeight);
+})(false);</script>
+<meta charset="utf-8">
+<meta content="width=device-width, initial-scale=1" name="viewport">
+<meta content="substantive" name="content-status">
+<title>DIC：从高凝到出血的因果交替</title>
+<meta content="doc" name="artifact-kind">
+<style>
+:root{
+  --page-bg:#f6f7f9;
+  --surface:#ffffff;
+  --surface-2:#faf6f5;
+  --node:#f1f3f7;
+  --node-line:#d9dee5;
+  --text:#1d2129;
+  --muted:#5b6470;
+  --accent:#b3353d;
+  --accent-soft:rgba(179,53,61,.09);
+  --on-accent:#ffffff;
+  --border:#e3e6eb;
+  --note-bd:rgba(179,53,61,.3);
+  --st1:#b3353d;--st1-soft:rgba(179,53,61,.07);
+  --st2:#a8691e;--st2-soft:rgba(190,124,38,.13);
+  --st3:#6d59a8;--st3-soft:rgba(109,89,168,.11);
+  --ok:#2e7d6e;--ok-soft:rgba(46,125,110,.1);
+  --font:-apple-system,BlinkMacSystemFont,"PingFang SC","Segoe UI","Microsoft YaHei",sans-serif;
+  color-scheme:light dark;
+}
+@media (prefers-color-scheme:dark){
+  :root{
+    --page-bg:#15171b;--surface:#1d2025;--surface-2:#241f21;
+    --node:#262b32;--node-line:#3a414b;
+    --text:#e7eaee;--muted:#9aa3ad;
+    --accent:#e0656d;--accent-soft:rgba(224,101,109,.13);
+    --on-accent:#1a1c20;
+    --border:#2e333a;--note-bd:rgba(224,101,109,.38);
+    --st1:#e0656d;--st1-soft:rgba(224,101,109,.11);
+    --st2:#d9a45a;--st2-soft:rgba(217,164,90,.13);
+    --st3:#a99ade;--st3-soft:rgba(169,154,222,.13);
+    --ok:#58b3a1;--ok-soft:rgba(88,179,161,.12);
+  }
+}
+*{box-sizing:border-box}
+html,body{background-color:var(--page-bg)}
+html{-webkit-text-size-adjust:100%}
+body{margin:0;color:var(--text);font-family:var(--font);font-size:15.5px;line-height:1.78}
+p{margin:.4em 0 .85em}
+b,strong{font-weight:650}
+.wrap{max-width:920px;margin:0 auto;padding:26px 16px 72px}
+@media(min-width:768px){.wrap{padding:46px 30px 96px}}
+.hero{padding:6px 4px 2px}
+.eyebrow{font-size:12.5px;letter-spacing:.16em;color:var(--muted);font-weight:600;margin-bottom:10px}
+h1{font-size:26px;line-height:1.32;margin:0 0 10px;font-weight:700}
+h1 .dic{color:var(--accent)}
+.hero .sub{color:var(--muted);font-size:14.5px;max-width:660px;margin:0}
+@media(min-width:768px){h1{font-size:33px}}
+.part{margin-top:44px}
+.part-head{display:flex;align-items:baseline;gap:12px;padding:0 4px}
+.part-no{font-size:12.5px;font-weight:700;color:var(--accent);letter-spacing:.1em}
+.part-title{font-size:20px;font-weight:700;margin:0}
+@media(min-width:768px){.part-title{font-size:22px}}
+.part-line{height:1px;background:var(--border);margin:10px 0 4px}
+.pintro{font-size:14px;color:var(--muted);margin:10px 4px 2px}
+.mod{background:var(--surface);border:1px solid var(--border);border-radius:16px;padding:20px 18px;margin:16px 0}
+@media(min-width:768px){.mod{padding:26px 30px;border-radius:18px}}
+.mod>h3{font-size:18px;font-weight:700;margin:0 0 8px}
+@media(min-width:768px){.mod>h3{font-size:19.5px}}
+.lead{font-size:15.8px;font-weight:600;margin:2px 0 10px}
+.kw{color:var(--accent);font-weight:650}
+.muted{color:var(--muted)}
+.foot-muted{font-size:13px;color:var(--muted);margin:10px 0 0}
+ul.pts{margin:6px 0 12px;padding:0;list-style:none}
+ul.pts li{position:relative;padding-left:18px;margin:7px 0}
+ul.pts li::before{content:"";position:absolute;left:2px;top:.6em;width:7px;height:7px;border-radius:2px;background:var(--accent);opacity:.7;transform:rotate(45deg)}
+ul.pts.small li{font-size:13.8px;margin:5px 0}
+ol.pts{margin:6px 0 12px;padding:0;list-style:none;counter-reset:n}
+ol.pts li{position:relative;padding-left:27px;margin:8px 0;counter-increment:n}
+ol.pts li::before{content:counter(n);position:absolute;left:0;top:.3em;width:19px;height:19px;border-radius:50%;background:var(--accent-soft);color:var(--accent);font-size:11.5px;font-weight:700;display:flex;align-items:center;justify-content:center}
+.grouplbl{font-size:12.5px;font-weight:700;color:var(--muted);letter-spacing:.12em;margin:16px 0 2px}
+.note{display:flex;gap:10px;align-items:flex-start;background:var(--accent-soft);border:1px solid var(--note-bd);border-radius:12px;padding:10px 14px;margin:14px 0 4px;font-size:13.5px;line-height:1.65}
+.note .tag{flex:none;font-size:11.5px;font-weight:700;color:var(--accent);border:1px solid currentColor;border-radius:6px;padding:1px 8px;margin-top:3px;letter-spacing:.08em}
+.insight{background:var(--surface-2);border:1px solid var(--border);border-radius:12px;padding:11px 16px;font-size:13.5px;color:var(--muted);margin:14px 0 4px;line-height:1.7}
+.insight b{color:var(--text)}
+figure.fig{margin:14px 0 4px;padding:0}
+.figcap{font-size:12.5px;color:var(--muted);margin-top:8px;line-height:1.6}
+.scroll-x{overflow-x:auto;-webkit-overflow-scrolling:touch;padding-bottom:4px}
+.svgfig{display:block;width:100%;height:auto;max-width:100%}
+.svgfig text{font-family:var(--font)}
+.nbox{fill:var(--node);stroke:var(--node-line);stroke-width:1.2}
+.nboxa{fill:var(--accent-soft);stroke:var(--accent);stroke-width:1.3}
+.nbox-solid{fill:var(--accent)}
+.nt{font-size:16.5px;font-weight:600;fill:var(--text)}
+.ntw{font-size:16px;font-weight:700;fill:#ffffff}
+.ns{font-size:12.5px;fill:var(--muted)}
+.na{fill:var(--accent)}
+.fl{stroke:#8d97a3;stroke-width:1.6;fill:none}
+.dash{stroke-dasharray:5 5}
+.mk{fill:#8d97a3}
+@media(prefers-color-scheme:dark){
+  .fl{stroke:#6d7682}.mk{fill:#6d7682}
+  .ntw{fill:#1a1c20}
+}
+.stnode{cursor:pointer}
+.stnode .halo{opacity:0;transition:opacity .25s}
+.stnode.active .halo{opacity:.22}
+.stnode:focus-visible{outline:none}
+.stnode:focus-visible .halo{opacity:.4}
+.stage-cards{display:grid;gap:12px;margin-top:14px}
+@media(min-width:768px){.stage-cards{grid-template-columns:repeat(3,1fr)}}
+.scard{border:1px solid var(--border);border-left:4px solid var(--sc);border-radius:12px;padding:13px 15px;background:var(--surface);cursor:pointer;transition:border-color .2s,background .2s,box-shadow .2s}
+.scard:focus-visible{outline:2px solid var(--sc);outline-offset:2px}
+.scard.active{background:var(--scs);box-shadow:inset 0 0 0 1px var(--sc)}
+.scard h4{display:flex;align-items:center;margin:0 0 6px;font-size:15px;color:var(--sc)}
+.stagetag{font-size:11px;font-weight:700;color:var(--sc);border:1px solid var(--sc);border-radius:6px;padding:1px 7px;margin-right:8px;letter-spacing:.06em}
+.mani{display:grid;grid-template-columns:1fr;gap:10px}
+@media(min-width:640px){.mani{grid-template-columns:1fr 1fr}}
+.mcard{border:1px solid var(--border);border-radius:12px;padding:12px 15px;background:var(--surface)}
+.mcard h4{margin:0 0 4px;font-size:15px}
+.mcard .src{margin:0;font-size:12.5px;color:var(--muted)}
+.mcard .src::before{content:"← ";color:var(--accent);font-weight:700}
+.duo{display:grid;gap:14px}
+@media(min-width:640px){.duo{grid-template-columns:1fr 1fr}}
+.dcol{border:1px solid var(--border);border-radius:12px;padding:12px 15px}
+.dcol-h{font-weight:700;font-size:14px;color:var(--ec,var(--accent));margin-bottom:6px}
+.figstrip{margin-top:12px;background:var(--node);border-radius:10px;padding:9px 13px;font-size:13px;color:var(--muted);line-height:1.65}
+.tblwrap{overflow-x:auto;margin:12px 0 4px}
+table.tbl{width:100%;border-collapse:collapse;font-size:13.5px;min-width:520px}
+.tbl th{font-size:12.5px;color:var(--muted);font-weight:600;text-align:left;padding:8px 10px;border-bottom:1px solid var(--border);white-space:nowrap}
+.tbl td{padding:9px 10px;border-bottom:1px solid var(--border);vertical-align:top}
+.tbl tr:last-child td{border-bottom:none}
+.tbl td:first-child{font-weight:650;white-space:nowrap}
+.chip{display:inline-block;font-size:11.5px;font-weight:700;padding:1px 9px;border-radius:999px}
+.chip.red{background:var(--accent-soft);color:var(--accent)}
+.chip.purple{background:var(--st3-soft);color:var(--st3)}
+.etlist .etrow{display:grid;grid-template-columns:96px 1fr;gap:12px;padding:11px 0;border-bottom:1px dashed var(--border)}
+.etlist .etrow:last-child{border-bottom:none}
+@media(min-width:640px){.etlist .etrow{grid-template-columns:118px 1fr}}
+.etlab{display:flex;flex-direction:column;gap:6px;align-items:flex-start;font-weight:650;font-size:14px}
+.etbody{font-size:13.8px}
+.seg{display:inline-flex;border:1px solid var(--border);border-radius:10px;overflow:hidden;margin:2px 0 12px}
+.seg button{border:0;background:transparent;color:var(--muted);font:inherit;font-size:13.5px;font-weight:600;padding:7px 16px;cursor:pointer}
+.seg button.on{background:var(--accent);color:var(--on-accent)}
+.epanel{display:none}
+.epanel.show{display:block;animation:fade .25s ease}
+@keyframes fade{from{opacity:0;transform:translateY(3px)}to{opacity:1;transform:none}}
+.ep-h{display:flex;align-items:center;flex-wrap:wrap;margin-bottom:6px}
+.ep-chip{background:var(--ec,var(--accent));color:var(--on-accent);font-size:11.5px;font-weight:700;border-radius:6px;padding:2px 9px;margin-right:9px}
+.ep-t{font-size:13.5px;color:var(--muted);font-weight:600}
+.p3bar{display:flex;align-items:center;gap:12px;margin-top:12px;flex-wrap:wrap}
+.pbtn{border:1px solid var(--border);background:var(--surface);color:var(--text);font:inherit;font-size:13.5px;font-weight:600;padding:7px 16px;border-radius:9px;cursor:pointer}
+.pbtn:disabled{opacity:.4;cursor:default}
+.dotsrow{display:flex;gap:7px;align-items:center}
+.dotb{width:9px;height:9px;border-radius:50%;background:var(--node-line);border:0;padding:0;cursor:pointer}
+.dotb.on{background:var(--accent)}
+.p3desc{margin-top:10px;font-size:13.8px}
+.p3desc b{color:var(--accent)}
+.legend{display:flex;gap:16px;flex-wrap:wrap;font-size:12.5px;color:var(--muted);margin-top:10px}
+.lg{display:inline-block;width:10px;height:10px;margin-right:6px;vertical-align:-1px}
+.lg-c{background:var(--st1);border-radius:50%}
+.lg-s{background:var(--st3);border-radius:3px}
+.lg-t{background:var(--st2);clip-path:polygon(50% 0,100% 100%,0 100%)}
+.p3s{opacity:0;transition:opacity .35s ease}
+.p3s.show{opacity:1}
+.scoreline{display:flex;gap:12px;flex-wrap:wrap;margin:10px 0}
+.score{border:1px solid var(--border);border-radius:10px;padding:8px 15px;background:var(--node);font-size:13.5px}
+.score b{font-size:17px;color:var(--accent);margin-right:8px}
+.prin{display:flex;gap:14px;margin:14px 0;align-items:flex-start}
+.pno{flex:none;width:30px;height:30px;border-radius:9px;background:var(--accent);color:var(--on-accent);font-weight:700;display:flex;align-items:center;justify-content:center;font-size:14.5px;margin-top:2px}
+.p-h{margin:0 0 4px;font-size:15.5px}
+.p-h .role{font-size:12px;color:var(--accent);font-weight:700;margin-left:8px}
+.prin p{margin:0;font-size:14.3px}
+button:focus-visible,[tabindex]:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+</style>
+<style id="recording-agent-mobile-safety">
+/* Component-name-agnostic mobile safety net.
+   Structural guarantees are expressed against CSS Grid/Flex behaviour and
+   generic attribute hooks rather than a fixed class vocabulary, so generating
+   models may invent component names freely for any recording type. */
+*, *::before, *::after { box-sizing: border-box; }
+html { width: 100%; min-width: 0; -webkit-text-size-adjust: 100%; text-size-adjust: 100%; }
+body { width: 100%; min-width: 0; margin: 0; overflow-wrap: break-word; }
+main, header, footer, nav, section, article, aside, figure, div, ul, ol, li, dl, dd, details { min-width: 0; }
+img, picture, video, canvas, svg { display: block; max-width: 100%; height: auto; }
+pre, code, kbd, samp { max-width: 100%; overflow-wrap: anywhere; word-break: break-word; }
+h1, h2, h3, h4, h5, h6, p, li, td, th, dt, dd, blockquote, figcaption { overflow-wrap: anywhere; }
+input, textarea, select, button { max-width: 100%; font: inherit; }
+/* Any table gets a scroll container by intent or by generic hook. */
+.table-scroll, .table-wrap, .matrix-wrap, [data-table-scroll], [data-scroll-x] {
+  max-width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch;
+}
+.table-scroll > table, .table-wrap > table, .matrix-wrap > table,
+[data-table-scroll] > table, [data-scroll-x] > table { margin: 0; }
+/* Numbered step rows: keep body copy out of the counter track. */
+.step-item, [data-step-item] { grid-template-columns: 32px minmax(0, 1fr) !important; }
+.step-item::before, [data-step-item]::before { grid-column: 1 !important; grid-row: 1 !important; }
+.step-item > :empty, [data-step-item] > :empty { display: none !important; }
+.step-item > *, [data-step-item] > * { grid-column: 2 !important; min-width: 0 !important; }
+.data-value, .metric-value, [data-value] { max-width: 100%; font-variant-numeric: tabular-nums; }
+/* A single surviving child of ANY grid spans the full row. Applied to every
+   element that declares a grid, so unknown component names are covered too. */
+[class*="grid"] > :only-child,
+[class*="board"] > :only-child,
+[class*="cluster"] > :only-child,
+[class*="row"] > :only-child,
+[class*="split"] > :only-child,
+[class*="cols"] > :only-child,
+[class*="columns"] > :only-child,
+[class*="layout"] > :only-child,
+[class*="panel"] > :only-child,
+[data-grid] > :only-child,
+[data-cols] > :only-child {
+  grid-column: 1 / -1 !important;
+  width: 100% !important;
+}
+@media (max-width: 600px) {
+  body { font-size: 14.5px !important; line-height: 1.62 !important; }
+  :where(body > main, body > .report-shell, body > .report, body > .container, body > [data-shell]) {
+    width: calc(100% - 40px) !important;
+    max-width: 100% !important;
+    margin-inline: auto !important;
+  }
+  h1 { font-size: 29px !important; line-height: 1.22 !important; letter-spacing: 0 !important; }
+  h2 { font-size: 22px !important; line-height: 1.3 !important; letter-spacing: 0 !important; }
+  h3 { font-size: 16px !important; line-height: 1.42 !important; letter-spacing: 0 !important; }
+  /* Generic collapse: every multi-column grid becomes single column unless it
+     explicitly opts into staying paired (data-keep-columns) or is a table. */
+  [class*="grid"]:not([data-keep-columns]),
+  [class*="board"]:not([data-keep-columns]),
+  [class*="split"]:not([data-keep-columns]),
+  [class*="cols"]:not([data-keep-columns]),
+  [class*="columns"]:not([data-keep-columns]),
+  [class*="layout"]:not([data-keep-columns]),
+  [data-grid]:not([data-keep-columns]) {
+    grid-template-columns: minmax(0, 1fr) !important;
+  }
+  /* Compact numeric clusters may stay two-up, but a trailing odd card must
+     span both columns so no empty half-row is left on narrow screens. */
+  [data-keep-columns] { grid-template-columns: repeat(2, minmax(0, 1fr)) !important; }
+  [data-keep-columns] > :last-child:nth-child(odd) { grid-column: 1 / -1 !important; }
+  [data-span-all], [data-value-kind="formula"], [data-value-kind="range"] { grid-column: 1 / -1 !important; }
+  /* Horizontal flows become vertical. */
+  [class*="flow"], [class*="chain"], [class*="timeline"] { flex-direction: column !important; }
+  [class*="arrow"] { transform: rotate(90deg); min-height: 16px !important; }
+  table { font-size: 12.5px; }
+  th, td { padding: 9px 8px !important; }
+  nav { max-width: 100%; }
+  nav[data-scrollable] { overflow-x: auto; overscroll-behavior-inline: contain; scrollbar-width: thin; }
+  button, summary, [role="button"] { min-width: 44px; min-height: 44px; }
+  nav a { display: inline-flex; min-width: 44px; min-height: 44px; padding: 6px 10px !important; align-items: center; justify-content: center; font-size: 12.5px !important; }
+}
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { scroll-behavior: auto !important; animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important; }
+}
+</style>
+<style id="recording-agent-first-viewport-safety">
+body > :first-child { margin-top: 0 !important; }
+:where(body, body > main, [class*="shell"], [class*="container"]) > :where(
+  [class*="hero"], [class*="cover"], [data-hero]
+):first-child {
+  min-height: auto !important;
+  max-height: none !important;
+  margin-top: 0 !important;
+  padding-top: min(40px, 8vw) !important;
+}
+@media (max-width: 600px) {
+  :where(body, body > main, [class*="shell"], [class*="container"]) > :where(
+    [class*="hero"], [class*="cover"], [data-hero]
+  ):first-child { padding-top: 20px !important; }
+}
+</style>
+<style>.stnode{cursor:pointer;pointer-events:all}.stnode circle.hitpad{fill:transparent;stroke:none;pointer-events:all}.stnode circle,.stnode text{pointer-events:all}svg.fig [data-stage-node] ~ *,.svgfig path.fl,.svgfig rect[style*='soft']{pointer-events:none}@media(max-width:600px){[role='button'].stnode{min-width:0!important;min-height:0!important}.stnode circle.hitpad{pointer-events:all}}</style><style>@media(max-width:600px){.mod p strong.repair-key{font-weight:700;color:var(--accent)}}</style></head>
+<body>
+<div class="wrap">
+<header class="hero">
+<div class="eyebrow">病理生理学 · 课堂整理</div>
+<h1><span class="dic">DIC</span>：从高凝到出血的因果交替</h1>
+<p class="sub">弥漫性血管内凝血——继发于多种重症病因、以血管内凝血为特征的病理过程。一条主线贯穿全程：凝血–抗凝–纤溶平衡被打破，血液凝固性出现180°反转。</p>
+</header>
+<div class="part">
+<div class="part-head"><span class="part-no">PART 01</span><h2 class="part-title">本质与全景</h2></div>
+<div class="part-line"></div>
+<section class="mod">
+<h3>什么是DIC：继发的综合征</h3>
+<p class="lead">DIC（disseminated intravascular coagulation，弥漫性血管内凝血）：不同病因——全身性或局部性——损伤机体某一部分后，以血管内凝血为特征的<span class="kw">继发性综合征</span>。</p>
+<ul class="pts">
+<li><b>继发，不是独立疾病。</b>病因多样、涉及临床多个科室；独立疾病应病因一致并带来特征性改变，DIC不具备。它不凭空发生，而是从具体病因对机体某一部分的损害出发，逐步放大为全身性病理过程——这个激发点把它与原发性凝血疾病区分开。</li>
+<li><b>与微血管体系深度绑定。</b>由微血管体系受损而来，又反过来损害微血管体系，构成自身闭环。</li>
+<li><b>凝固性先升后降。</b>不是单纯的凝血功能上调，而是先高后低的变化过程——诊断与治疗都必须紧盯阶段。</li>
+<li><b>危重。</b>严重损害可致多器官功能障碍，以衰竭甚至死亡呈现最危险的一面。</li>
+</ul>
+<figure class="fig" data-visual-id="dic-vicious-circle" data-visual-relation="微血管体系受损激活凝血，过度凝血形成的微血栓反过来再度损伤微血管体系，形成恶性循环" data-visual-source="由微血管体系受损而来，而后来又因为过度凝血反过来损伤到微循环体系" data-visual-title="微血管体系的自身闭环" data-visual-type="闭环关系图">
+<svg aria-label="微血管体系受损的恶性循环闭环图" class="svgfig" role="img" viewBox="0 0 400 226">
+<defs><marker id="ar-vc" markerHeight="8" markerWidth="8" orient="auto" refX="7" refY="4"><path class="mk" d="M0,0L8,4L0,8z"></path></marker></defs>
+<rect class="nbox" height="38" rx="10" width="140" x="130" y="12"></rect>
+<text class="nt" style="font-size:15px" text-anchor="middle" x="200" y="37">微血管体系受损</text>
+<rect class="nbox" height="38" rx="10" width="150" x="12" y="152"></rect>
+<text class="nt" style="font-size:15px" text-anchor="middle" x="87" y="177">凝血系统激活</text>
+<rect class="nbox" height="38" rx="10" width="150" x="238" y="152"></rect>
+<text class="nt" style="font-size:15px" text-anchor="middle" x="313" y="177">广泛微血栓形成</text>
+<path class="fl" d="M262,50 C310,62 325,95 316,146" marker-end="url(#ar-vc)"></path>
+<path class="fl" d="M236,171 L168,171" marker-end="url(#ar-vc)"></path>
+<path class="fl" d="M84,146 C75,95 90,62 138,50" marker-end="url(#ar-vc)"></path>
+<text class="ns" text-anchor="middle" x="200" y="112">自身闭环 · 恶性循环</text>
+</svg>
+</figure>
+</section>
+<section class="mod">
+<h3>因果交替：从亢奋到反转</h3>
+<p class="lead">DIC是典型的因果交替过程：致病因子在凝血本底亢奋者（如妊娠末期孕妇，凝血功能为分娩预做准备）身上，<span class="kw">高调过度激活凝血系统</span>；随后的一切，都从"广泛微血栓"这个节点分流。</p>
+<figure class="fig" data-visual-id="dic-mechanism" data-visual-relation="妊娠高凝本底上致病因子过度激活凝血系统，广泛微血栓形成；消耗与纤溶使凝固性反转出血，并派生休克、器官障碍与溶血" data-visual-source="高调过度的激活凝血系统…血栓形成消耗大量的凝血因子也血小板…同时也出现出血的临床表现" data-visual-title="DIC 因果交替发生逻辑" data-visual-type="机制流程图">
+<div class="scroll-x">
+<svg aria-label="DIC因果交替发生流程图" class="svgfig" role="img" style="min-width:680px" viewBox="0 0 760 388">
+<defs><marker id="ar-mech" markerHeight="8" markerWidth="8" orient="auto" refX="7" refY="4"><path class="mk" d="M0,0L8,4L0,8z"></path></marker></defs>
+<rect class="nbox" height="42" rx="10" width="520" x="120" y="14"></rect>
+<text class="nt" text-anchor="middle" x="380" y="41">基础状态：凝血功能本底亢奋（如妊娠末期，为分娩预做准备）</text>
+<line class="fl" marker-end="url(#ar-mech)" x1="380" x2="380" y1="56" y2="82"></line>
+<rect class="nboxa" height="42" rx="10" width="300" x="230" y="86"></rect>
+<text class="nt na" text-anchor="middle" x="380" y="113">致病因子高调过度激活凝血系统</text>
+<line class="fl" marker-end="url(#ar-mech)" x1="380" x2="380" y1="128" y2="154"></line>
+<rect class="nbox" height="44" rx="10" width="500" x="130" y="158"></rect>
+<text class="nt" text-anchor="middle" x="380" y="186">广泛微血栓形成——弥漫性血管内凝血</text>
+<line class="fl" marker-end="url(#ar-mech)" x1="380" x2="134" y1="202" y2="252"></line>
+<line class="fl" marker-end="url(#ar-mech)" x1="380" x2="375" y1="202" y2="252"></line>
+<line class="fl" marker-end="url(#ar-mech)" x1="380" x2="616" y1="202" y2="252"></line>
+<rect class="nbox" height="40" rx="10" width="230" x="15" y="256"></rect>
+<text class="nt" style="font-size:15px" text-anchor="middle" x="130" y="282">凝血物质消耗＋纤溶激活</text>
+<rect class="nbox" height="40" rx="10" width="230" x="260" y="256"></rect>
+<text class="nt" style="font-size:15px" text-anchor="middle" x="375" y="282">微循环广泛障碍</text>
+<rect class="nbox" height="40" rx="10" width="230" x="505" y="256"></rect>
+<text class="nt" style="font-size:15px" text-anchor="middle" x="620" y="282">红细胞被微血栓切割</text>
+<line class="fl" marker-end="url(#ar-mech)" x1="130" x2="130" y1="296" y2="318"></line>
+<line class="fl" marker-end="url(#ar-mech)" x1="375" x2="375" y1="296" y2="318"></line>
+<line class="fl" marker-end="url(#ar-mech)" x1="620" x2="620" y1="296" y2="318"></line>
+<rect class="nboxa" height="52" rx="10" width="230" x="15" y="322"></rect>
+<text class="nt na" style="font-size:15px" text-anchor="middle" x="130" y="344">凝固性降低（180°反转）</text>
+<text class="ns" text-anchor="middle" x="130" y="364">出血不止 · 止血药无效</text>
+<rect class="nboxa" height="52" rx="10" width="230" x="260" y="322"></rect>
+<text class="nt na" style="font-size:15px" text-anchor="middle" x="375" y="344">休克 · 器官功能障碍</text>
+<text class="ns" text-anchor="middle" x="375" y="364">血供不足 · 缺血缺氧</text>
+<rect class="nboxa" height="52" rx="10" width="230" x="505" y="322"></rect>
+<text class="nt na" style="font-size:15px" text-anchor="middle" x="620" y="344">微血管病性溶血性贫血</text>
+<text class="ns" text-anchor="middle" x="620" y="364">红细胞被纤维蛋白网溶碎</text>
+</svg>
+</div>
+</figure>
+<p>只看前面的因、后面的果，会觉得风马牛不相及；理解了因果交替的逻辑，转变就不再猝不及防。还要注意：<b>"弥漫性血管内凝血"这个名字只覆盖前半程病程</b>——后半程的出血并没有包含在名字里。</p>
+</section>
+<section class="mod">
+<h3>四大临床表现同源交织</h3>
+<figure class="fig" data-visual-id="dic-manifestations" data-visual-relation="出血源于凝固性降低，休克源于血容量下降与微循环障碍，器官功能障碍源于微血栓阻断血供，溶血性贫血源于红细胞被切割" data-visual-source="出血、休克、器官功能障碍，还有溶血性贫血，这就是DIC的四大典型的临床表现" data-visual-title="四大临床表现与机制来源" data-visual-type="机制对应图">
+<div class="mani" data-grid="">
+<div class="mcard"><h4>① 出血</h4><p class="src">凝固性降低：凝血物质消耗＋纤溶激活</p></div>
+<div class="mcard"><h4>② 休克</h4><p class="src">出血使血容量下降；微循环障碍</p></div>
+<div class="mcard"><h4>③ 器官功能障碍</h4><p class="src">微血栓阻断血供——血供不足，功能自然受损</p></div>
+<div class="mcard"><h4>④ 微血管病性溶血性贫血</h4><p class="src">红细胞挤过微血栓的纤维蛋白网被切割、溶碎</p></div>
+</div>
+</figure>
+<p>四大表现<b>不是孤立出现，而是相互交织</b>：休克与器官功能障碍互为因果，出血与微血栓形成并存。</p>
+<div class="note"><span class="tag">考点</span><span>简答题与选择题常考DIC——记住四大表现，更要说得出各自的机制来源。</span></div>
+</section>
+</div>
+<div class="part">
+<div class="part-head"><span class="part-no">PART 02</span><h2 class="part-title">分期：凝固性的180°反转</h2></div>
+<div class="part-line"></div>
+<section class="mod">
+<h3>三期：先升后降，环环相扣</h3>
+<p class="lead">分期为什么重要：一般疾病沿同一方向发展，处理只是轻重之别；DIC的凝固性却出现<span class="kw">180°转弯</span>——分不清阶段，两条治疗原则就会南辕北辙，反而加重病情。</p>
+<figure class="fig" data-visual-id="dic-stages" data-visual-relation="凝固性升至峰值后于消耗点180°转折骤降，纤溶亢进期维持极低；点击节点联动下方分期卡片" data-visual-source="DIC处于血液凝固性先升高后降低的一个变化过程…高凝期、消耗性的低凝期、继发性纤维蛋白溶解亢进" data-visual-title="三期凝固性曲线（可点击联动）" data-visual-type="交互式分期曲线">
+<div class="scroll-x">
+<svg aria-label="DIC三期凝固性变化曲线，节点可点击" class="svgfig" role="img" style="min-width:680px" viewBox="0 0 720 320">
+<defs><marker id="ar-st" markerHeight="8" markerWidth="8" orient="auto" refX="7" refY="4"><path class="mk" d="M0,0L8,4L0,8z"></path></marker></defs>
+<rect height="224" rx="8" style="fill:var(--st1-soft)" width="210" x="88" y="46"></rect>
+<rect height="224" rx="8" style="fill:var(--st2-soft)" width="140" x="298" y="46"></rect>
+<rect height="224" rx="8" style="fill:var(--st3-soft)" width="222" x="438" y="46"></rect>
+<line class="fl" marker-end="url(#ar-st)" x1="70" x2="664" y1="270" y2="270"></line>
+<line class="fl" marker-end="url(#ar-st)" x1="70" x2="70" y1="270" y2="44"></line>
+<text class="ns" text-anchor="middle" transform="rotate(-90 30 160)" x="30" y="160">血液凝固性</text>
+<text class="ns" text-anchor="end" x="660" y="296">病程进展</text>
+<path d="M90,160 C140,105 210,72 280,70 C293,69 299,105 306,165 C313,216 323,244 348,250 C420,264 540,268 650,270" fill="none" stroke-width="2.6" style="stroke:var(--accent)"></path>
+<line class="fl" opacity=".55" stroke-dasharray="4 5" style="stroke:var(--accent)" x1="302" x2="302" y1="98" y2="240"></line>
+<text style="fill:var(--accent);font-size:13.5px;font-weight:700" text-anchor="end" x="294" y="130">180°转折</text>
+<g aria-label="高凝期" class="stnode" data-stage-node="0" role="button" tabindex="0"><circle class="hitpad" cx="280" cy="70" r="30"></circle>
+<circle class="halo" cx="280" cy="70" r="19" style="fill:var(--st1)"></circle>
+<circle cx="280" cy="70" r="9" style="fill:var(--st1)"></circle>
+<text class="nt" text-anchor="middle" x="280" y="44">高凝期</text>
+<text class="ns" text-anchor="middle" x="280" y="94">表现隐蔽</text>
+</g>
+<g aria-label="消耗性低凝期" class="stnode" data-stage-node="1" role="button" tabindex="0"><circle class="hitpad" cx="348" cy="250" r="30"></circle>
+<circle class="halo" cx="348" cy="250" r="19" style="fill:var(--st2)"></circle>
+<circle cx="348" cy="250" r="9" style="fill:var(--st2)"></circle>
+<text class="nt" text-anchor="start" x="360" y="234">消耗性低凝期</text>
+</g>
+<g aria-label="继发性纤溶亢进期" class="stnode" data-stage-node="2" role="button" tabindex="0"><circle class="hitpad" cx="560" cy="268" r="30"></circle>
+<circle class="halo" cx="560" cy="268" r="19" style="fill:var(--st3)"></circle>
+<circle cx="560" cy="268" r="9" style="fill:var(--st3)"></circle>
+<text class="nt" text-anchor="middle" x="560" y="244">继发性纤溶亢进期</text>
+</g>
+</svg>
+</div>
+<figcaption class="figcap">点击曲线节点，联动下方对应分期卡片；三期环环相扣、一路向下。</figcaption>
+</figure>
+<div class="stage-cards" data-grid="">
+<div class="scard" data-stage-card="0" style="--sc:var(--st1);--scs:var(--st1-soft)" tabindex="0">
+<h4><span class="stagetag">早期</span>高凝期</h4>
+<ul class="pts small">
+<li>凝血系统广泛高调激活，凝血酶大量增加；血液凝固性增高、血栓形成。</li>
+<li>表现隐蔽：除非器官功能衰竭等严重信息显现，否则难以直接察觉，血管造影也只在很严重时才做。</li>
+<li>证据主要来自实验室——凝血酶量增加、凝血时间缩短；不典型或轻型可在此期被忽略。</li>
+</ul>
+</div>
+<div class="scard" data-stage-card="1" style="--sc:var(--st2);--scs:var(--st2-soft)" tabindex="0">
+<h4><span class="stagetag">转折点</span>消耗性低凝期</h4>
+<ul class="pts small">
+<li>凝固性由高转低：凝血物质在血栓形成中被大量消耗，纤溶系统同时被激活，实验室见凝血物质减少。</li>
+<li><b>出血是典型表现，也是把DIC暴露给临床的第一个信号</b>——多数患者在此期最早被关注。</li>
+<li>"消耗性"点明本质：因子与血小板不是被药物破坏，而是被微血栓用掉——想凝血也没有原料。</li>
+</ul>
+</div>
+<div class="scard" data-stage-card="2" style="--sc:var(--st3);--scs:var(--st3-soft)" tabindex="0">
+<h4><span class="stagetag">末段</span>继发性纤溶亢进期</h4>
+<ul class="pts small">
+<li>纤溶酶剧烈增加、FDP增加；血液凝固性极度下降，出血很严重。</li>
+<li>休克、器官衰竭、溶血性贫血都可能危及生命。</li>
+<li>"继发"＝矫正过度：机体为清除微血栓启动纤溶，却把已形成的凝血物质也一并降解，进一步加剧出血。</li>
+</ul>
+</div>
+</div>
+<p class="foot-muted">注意：并非所有DIC患者都进入第三期——不典型或轻型可能在早期就终止进程。</p>
+<div class="note"><span class="tag">考点</span><span>DIC的概念与分期是治疗的前提，简答题与选择题常考。</span></div>
+</section>
+</div>
+<div class="part">
+<div class="part-head"><span class="part-no">PART 03</span><h2 class="part-title">四大调节体系</h2></div>
+<div class="part-line"></div>
+<p class="pintro">DIC不是凝血系统单纯的增强或减弱，而是凝血、抗凝、纤溶与血管内皮整套调控体系的平衡被破坏。</p>
+<section class="mod">
+<h3>凝血系统：抓住凝血酶</h3>
+<p class="lead">凝血的本质：把可溶性纤维蛋白原（因子I）交联为不可溶的纤维蛋白多聚体。</p>
+<figure class="fig" data-visual-id="dic-cascade" data-visual-relation="内外源途径汇入共同途径生成凝血酶原激活物与凝血酶；凝血酶催化血栓形成并正反馈放大，是检查与治疗的核心" data-visual-source="凝血酶原激活物的形成…是DIC的发生的一个核心所在…实验室检查和后续的治疗都是以它为中心展开" data-visual-title="凝血级联与凝血酶枢纽" data-visual-type="级联通路图">
+<div class="scroll-x">
+<svg aria-label="凝血级联通路与凝血酶核心枢纽" class="svgfig" role="img" style="min-width:660px" viewBox="0 0 760 350">
+<defs><marker id="ar-casc" markerHeight="8" markerWidth="8" orient="auto" refX="7" refY="4"><path class="mk" d="M0,0L8,4L0,8z"></path></marker></defs>
+<rect class="nbox" height="56" rx="10" width="255" x="25" y="18"></rect>
+<text class="nt" text-anchor="middle" x="152" y="42">内源性途径</text>
+<text class="ns" text-anchor="middle" x="152" y="63">内皮损伤、胶原暴露等启动</text>
+<rect class="nbox" height="56" rx="10" width="255" x="480" y="18"></rect>
+<text class="nt" text-anchor="middle" x="607" y="42">外源性途径</text>
+<text class="ns" text-anchor="middle" x="607" y="63">组织损伤释放组织因子启动</text>
+<line class="fl" marker-end="url(#ar-casc)" x1="152" x2="298" y1="74" y2="116"></line>
+<line class="fl" marker-end="url(#ar-casc)" x1="607" x2="462" y1="74" y2="116"></line>
+<rect class="nboxa" height="44" rx="10" width="280" x="240" y="120"></rect>
+<text class="nt na" text-anchor="middle" x="380" y="148">共同途径：凝血酶原激活物</text>
+<line class="fl" marker-end="url(#ar-casc)" x1="380" x2="380" y1="164" y2="192"></line>
+<rect class="nbox-solid" height="44" rx="10" width="180" x="290" y="196"></rect>
+<text class="ntw" text-anchor="middle" x="380" y="224">凝血酶 · 核心枢纽</text>
+<line class="fl" marker-end="url(#ar-casc)" x1="330" x2="222" y1="240" y2="284"></line>
+<line class="fl" marker-end="url(#ar-casc)" x1="430" x2="538" y1="240" y2="284"></line>
+<rect class="nbox" height="50" rx="10" width="280" x="70" y="288"></rect>
+<text class="nt" style="font-size:14.5px" text-anchor="middle" x="210" y="309">催化纤维蛋白原→纤维蛋白多聚体</text>
+<text class="ns" text-anchor="middle" x="210" y="328">血栓形成</text>
+<rect class="nbox" height="50" rx="10" width="270" x="420" y="288"></rect>
+<text class="nt" style="font-size:14.5px" text-anchor="middle" x="555" y="309">正反馈激活更多凝血因子</text>
+<text class="ns" text-anchor="middle" x="555" y="328">放大凝血反应</text>
+<path class="fl dash" d="M660,288 L660,142 L526,142" marker-end="url(#ar-casc)"></path>
+</svg>
+</div>
+</figure>
+<p>凝血酶原激活物即凝血酶原复合物，是共同途径的第一步，也是DIC发生的核心所在。它催化凝血酶原（因子II）活化为凝血酶——凝血酶一方面催化纤维蛋白原变为纤维蛋白单体、进而交联成多聚体，另一方面正反馈激活更多凝血因子、放大反应。正因为这个枢纽位置，<b>抓住凝血酶，就抓住了DIC凝血环节的牛鼻子</b>：DIC中它被大量生成与消耗，实验室检查与后续治疗都以它为中心展开。</p>
+<p class="muted" style="font-size:14px">内外源途径的区分主要帮助判断病因来源：外源性途径由组织损伤释放组织因子启动，全身各处脏器损害均可激活。关于启动方式的看法也在更新——过去更重视内源性途径，现在认为<b>外源性途径主导激活</b>，内源性途径更多在发展进程中起推动作用。</p>
+</section>
+<section class="mod">
+<h3>抗凝系统：清理＋灭火</h3>
+<figure class="fig" data-visual-id="dic-anticoag" data-visual-relation="细胞抗凝清理战场清除活化因子，体液抗凝就地灭火直接封闭凝血因子活性中心，两层防线共同防失控" data-visual-source="细胞抗凝…侧重于清理战场…体液抗凝…侧重就地灭火…共同把这个凝血反应控制在够用但是不失控的范围内" data-visual-title="细胞抗凝与体液抗凝分工" data-visual-type="分工对照图">
+<div class="duo" data-grid="">
+<div class="dcol">
+<div class="dcol-h" style="--ec:var(--ok)">细胞抗凝 · 清理战场</div>
+<ul class="pts small">
+<li><b>单核巨噬细胞系统：</b>清除促凝物质与活化的凝血因子，把凝血控制在一定范围内，防止反应无限放大。</li>
+<li><b>肝细胞：</b>调控最多面——清除活化凝血因子、合成抗凝物质（如抗凝血酶）、灭活凝血因子；II、VII、IX、X等凝血因子本身也在肝细胞合成。</li>
+</ul>
+</div>
+<div class="dcol">
+<div class="dcol-h" style="--ec:var(--accent)">体液抗凝 · 就地灭火</div>
+<ul class="pts small">
+<li><b>抗凝血酶：</b>封闭凝血因子 II、IX、X、XI、XII 的活性中心。</li>
+<li><b>蛋白C系统：</b>灭活辅因子 V、VIII，并抑制纤溶酶原激活物抑制物（PAI）。</li>
+<li><b>TFPI（组织因子途径抑制物）：</b>对组织因子途径的反馈调节，抑制外源性凝血。</li>
+<li><b>肝素：</b>体液中没有、人为添加；作为辅助因子促进、加速抗凝血酶。</li>
+</ul>
+</div>
+</div>
+<div class="figstrip">一前一后、一清一抑，共同把凝血反应控制在"够用但不失控"的范围。DIC往往是这套多层防线被多个方向同时击穿，才会出现高凝与广泛微血栓。</div>
+</figure>
+</section>
+<section class="mod">
+<h3>纤溶系统：刹车与清道夫</h3>
+<p class="lead">凝血激活的同时纤溶也被激活，两系统联动维持动态平衡——既不让血管堵死，也不持续出血。</p>
+<figure class="fig" data-visual-id="dic-fibrinolysis" data-visual-relation="纤溶酶原经tPA、尿激酶型激活物或激肽释放酶激活为纤溶酶溶解血栓，PAI与α2-抗纤溶酶防止纤溶过度" data-visual-source="纤溶酶原…被组织型的纤溶酶原激活物…或激肽释放酶等激活为纤溶酶后…还有纤溶酶原激活物抑制物和α2抗纤溶酶等负向调节" data-visual-title="纤溶系统激活与负向调节" data-visual-type="通路流程图">
+<div class="scroll-x">
+<svg aria-label="纤溶系统激活通路与负向调节" class="svgfig" role="img" style="min-width:640px" viewBox="0 0 760 158">
+<defs><marker id="ar-fib" markerHeight="8" markerWidth="8" orient="auto" refX="7" refY="4"><path class="mk" d="M0,0L8,4L0,8z"></path></marker></defs>
+<rect class="nbox" height="46" rx="10" style="stroke-dasharray:4 4" width="200" x="265" y="8"></rect>
+<text class="nt" style="font-size:14px" text-anchor="middle" x="365" y="27">负向调节</text>
+<text class="ns" text-anchor="middle" x="365" y="45">PAI · α2-抗纤溶酶</text>
+<path class="fl dash" d="M360,54 L352,70" marker-end="url(#ar-fib)"></path>
+<rect class="nbox" height="52" rx="10" width="150" x="20" y="74"></rect>
+<text class="nt" text-anchor="middle" x="95" y="95">纤溶酶原</text>
+<text class="ns" text-anchor="middle" x="95" y="115">血浆中无活性前体</text>
+<line class="fl" marker-end="url(#ar-fib)" x1="170" x2="281" y1="100" y2="100"></line>
+<text class="ns" text-anchor="middle" x="226" y="66">tPA · 尿激酶型激活物</text>
+<text class="ns" text-anchor="middle" x="226" y="84">激肽释放酶</text>
+<rect class="nboxa" height="48" rx="10" width="120" x="287" y="76"></rect>
+<text class="nt na" text-anchor="middle" x="347" y="106">纤溶酶</text>
+<line class="fl" marker-end="url(#ar-fib)" x1="407" x2="497" y1="100" y2="100"></line>
+<text class="ns" text-anchor="middle" x="452" y="88">切割</text>
+<rect class="nbox" height="76" rx="10" width="245" x="501" y="62"></rect>
+<text class="nt" text-anchor="middle" x="623" y="90">纤维蛋白原 / 纤维蛋白</text>
+<text class="ns" text-anchor="middle" x="623" y="114">降解产物：FDP</text>
+</svg>
+</div>
+<figcaption class="figcap">FDP＝纤维蛋白（原）的降解产物；D-二聚体仅来自交联纤维蛋白多聚体的降解。</figcaption>
+</figure>
+<p>激肽释放酶激活凝血的同时也激活纤溶——两个系统在激活层面联通，互为制衡。</p>
+</section>
+<section class="mod">
+<h3>血管内皮：双向的开关</h3>
+<p class="lead">血管内皮细胞是微血管体系最重要的结构成分，功能像在不同状态下截然相反的开关。</p>
+<div class="seg">
+<button class="on" data-endo-btn="0" type="button">正常血流</button>
+<button data-endo-btn="1" type="button">血管破坏</button>
+</div>
+<div class="epanel show" data-endo-panel="0">
+<div class="ep-h" style="--ec:var(--ok)"><span class="ep-chip">正常 · 偏抗凝</span><span class="ep-t">血流要通畅向前流动</span></div>
+<ul class="pts small">
+<li>不表达组织因子。</li>
+<li>生成扩血管物质 PGI2、NO，抑制血小板聚集与凝血因子聚集。</li>
+<li>生成纤溶酶原激活物，促进纤溶。</li>
+<li>产生 TFPI 与肝素样物质，并把已生成的微血栓清除掉。</li>
+</ul>
+</div>
+<div class="epanel" data-endo-panel="1">
+<div class="ep-h" style="--ec:var(--accent)"><span class="ep-chip">破坏 · 转促凝</span><span class="ep-t">当务之急是先修补血管</span></div>
+<ul class="pts small">
+<li>表达并释放组织因子，启动外源性凝血。</li>
+<li>NO、PGI2 减少，扩血管与抑制聚集的作用减弱。</li>
+<li>胶原暴露，血小板粘附、聚集能力增强。</li>
+<li>血管修补好后再转回抗凝——观察DIC病因与影响因素时要考虑这种双向性。</li>
+</ul>
+</div>
+<div class="insight"><b>由此引出治疗观：</b>DIC是整套体系失衡而非某个成分的单纯升降——处理时若出血就只补凝血因子，而促凝因素仍在，反而可能加重血栓。治疗的目标是重建平衡。</div>
+</section>
+</div>
+<div class="part">
+<div class="part-head"><span class="part-no">PART 04</span><h2 class="part-title">病因 · 机制 · 影响因素</h2></div>
+<div class="part-line"></div>
+<section class="mod">
+<h3>病因谱：从感染到产科</h3>
+<figure class="fig" data-visual-id="dic-etiology" data-visual-relation="感染最常见，产科因生理性高凝叠加组织因子丰富而最经典，肿瘤、创伤手术与其他病因各具特点" data-visual-source="严重的感染是临床上非常常见的DIC病因；两个条件叠加，就会使得产科成为DIC最经典最耳熟能详的诱发场景" data-visual-title="DIC 病因谱与产科的特殊性" data-visual-type="分类要点图">
+<div class="etlist" data-grid="">
+<div class="etrow" data-grid=""><div class="etlab">感染性疾病<span class="chip red">最常见</span></div><div class="etbody">细菌（革兰阳性/阴性）与病毒均可，可见于败血症、肺部、腹腔等重症感染。感染越重、机体反应越剧烈，越易广泛激活凝血。革兰阴性菌败血症、内毒素血症尤其值得注意：内毒素损伤血管内皮，刺激单核巨噬细胞释放炎症因子，打破凝血–抗凝平衡。</div></div>
+<div class="etrow" data-grid=""><div class="etlab">产科疾病<span class="chip red">最经典</span></div><div class="etbody">两个条件叠加：妊娠末期生理性高凝（为分娩预做准备）＋胎盘、子宫富含组织因子。羊水栓塞、胎盘早剥、宫内死胎、流产等使大量组织因子入血，强效激活外源性途径——DIC最早就是被产科医生发现的。</div></div>
+<div class="etrow" data-grid=""><div class="etlab">恶性肿瘤</div><div class="etbody">消化道、泌尿生殖系统，实体瘤与血液病均可；组织破坏持续，持续释放组织因子。</div></div>
+<div class="etrow" data-grid=""><div class="etlab">创伤与大手术</div><div class="etbody">大面积血管与组织破坏；器官移植等大手术本身也可引起。</div></div>
+<div class="etrow" data-grid=""><div class="etlab">其他</div><div class="etbody">毒蛇咬伤、输血反应、移植排斥、急性胰腺炎等。</div></div>
+</div>
+</figure>
+<p class="foot-muted">病因可全身性（如全身严重感染），也可局部性（如产科的产道、子宫损害）。记病因最好的方式，是理解发病机制。</p>
+</section>
+<section class="mod">
+<h3>发病机制：四条启动通路</h3>
+<figure class="fig" data-visual-id="dic-start-mechanisms" data-visual-relation="组织因子释放、内皮损伤、血细胞破坏与血小板激活、促凝物质入血，四条通路共同导致凝血系统广泛激活" data-visual-source="要么是组织损伤释放组织因子，要么就是血管内皮细胞去释放相关的凝血调节的那些，要么其他细胞会释放一些促凝物质" data-visual-title="DIC 四大启动机制" data-visual-type="汇聚机制图">
+<div class="scroll-x">
+<svg aria-label="DIC四大启动机制汇聚图" class="svgfig" role="img" style="min-width:680px" viewBox="0 0 760 312">
+<defs><marker id="ar-sm" markerHeight="8" markerWidth="8" orient="auto" refX="7" refY="4"><path class="mk" d="M0,0L8,4L0,8z"></path></marker></defs>
+<rect class="nbox" height="98" rx="10" width="170" x="12" y="14"></rect>
+<text class="nt" style="font-size:14.5px" text-anchor="middle" x="97" y="42">① 组织因子释放</text>
+<text class="ns" text-anchor="middle" x="97" y="64">外源性途径启动</text>
+<text class="ns" text-anchor="middle" x="97" y="82">创伤·手术·产科·肿瘤</text>
+<rect class="nbox" height="98" rx="10" width="170" x="194" y="14"></rect>
+<text class="nt" style="font-size:14.5px" text-anchor="middle" x="279" y="42">② 血管内皮损伤</text>
+<text class="ns" text-anchor="middle" x="279" y="62">内源性途径启动</text>
+<text class="ns" text-anchor="middle" x="279" y="80">感染·内毒素·免疫复合物</text>
+<text class="ns" text-anchor="middle" x="279" y="98">缺血缺氧 · 酸中毒</text>
+<rect class="nbox" height="98" rx="10" width="170" x="376" y="14"></rect>
+<text class="nt" style="font-size:14.5px" text-anchor="middle" x="461" y="42">③ 血细胞大量破坏</text>
+<text class="ns" text-anchor="middle" x="461" y="62">血型不合输血·急性排斥</text>
+<text class="ns" text-anchor="middle" x="461" y="80">内容物入血·血小板激活</text>
+<rect class="nbox" height="98" rx="10" width="170" x="558" y="14"></rect>
+<text class="nt" style="font-size:14.5px" text-anchor="middle" x="643" y="42">④ 促凝物质入血</text>
+<text class="ns" text-anchor="middle" x="643" y="62">羊水 · 蛇毒 · 胰酶等</text>
+<text class="ns" text-anchor="middle" x="643" y="80">直接启动凝血</text>
+<line class="fl" marker-end="url(#ar-sm)" x1="97" x2="322" y1="112" y2="170"></line>
+<line class="fl" marker-end="url(#ar-sm)" x1="279" x2="358" y1="112" y2="170"></line>
+<line class="fl" marker-end="url(#ar-sm)" x1="461" x2="402" y1="112" y2="170"></line>
+<line class="fl" marker-end="url(#ar-sm)" x1="643" x2="438" y1="112" y2="170"></line>
+<rect class="nboxa" height="44" rx="10" width="280" x="240" y="174"></rect>
+<text class="nt na" text-anchor="middle" x="380" y="201">凝血系统广泛激活</text>
+<line class="fl" marker-end="url(#ar-sm)" x1="380" x2="380" y1="218" y2="244"></line>
+<rect class="nbox-solid" height="44" rx="10" width="270" x="245" y="248"></rect>
+<text class="ntw" text-anchor="middle" x="380" y="276">DIC · 弥漫性血管内凝血</text>
+</svg>
+</div>
+</figure>
+<p class="muted" style="font-size:14px">归结起来不外乎三类源头：组织损伤释放组织因子；内皮损伤调整凝血调节物质（如NO、PGI2）的释放；其他细胞破坏释放促凝内容物或激活血小板。</p>
+<ul class="pts">
+<li><b>组织因子的两个来源：</b>既可来自疾病自身进展（如肿瘤细胞破坏组织），也可来自治疗过程——放化疗、药物杀伤大量细胞，尤其是血液肿瘤大量坏死的幼稚细胞，会释放大量组织因子。</li>
+<li><b>内皮损伤的叠加效应：</b>除释放组织因子（回到通路①）外，还使抗凝与纤溶活性降低、胶原暴露激活内源途径。</li>
+</ul>
+<p>机制分开讲，实际是一个整体、多机制协同。以感染为例：内毒素损伤内皮并刺激单核巨噬细胞释放炎症因子，随后组织因子释放、血小板活化聚集、白细胞参与、炎症因子网络激活凝血——多条通路同时推进。</p>
+<p class="foot-muted">课堂病例：节日大吃大喝后发生急性胰腺炎，身上青一块紫一块——正是促凝物质入血型DIC的典型画面。</p>
+</section>
+<section class="mod">
+<h3>影响因素：压低发生阈值</h3>
+<p class="lead">这些因素本身不启动凝血，但会让同样的病因更容易压垮平衡。</p>
+<ul class="pts">
+<li><b>单核吞噬细胞系统功能受损：</b>长期使用糖皮质激素（免疫性疾病常用）、严重感染大量消耗其吞噬能力——对促凝物质的清除不再灵敏。</li>
+<li><b>肝功能受损：</b>肝脏兼具清除凝血因子、合成抗凝与凝血物质、灭活凝血因子等多重调节；受损后不是单向改变，而是整个系统的调节力都减弱；肝细胞自身损伤还会释放组织因子。</li>
+<li><b>血液高凝状态：</b>凝血物质增多或抗凝纤溶减弱，见于妊娠后期；酸中毒损伤内皮、功能由抗凝转促凝——同样的病因在高凝者身上更易发展成DIC。</li>
+<li><b>微循环障碍：</b>微血管体系受损、血小板粘附、内皮损伤——再来一个打击就容易发生。</li>
+<li><b>纤溶功能降低：</b>应用纤溶抑制药，以及高龄、吸烟、糖尿病患者；此时促凝因素介入更易诱发。</li>
+</ul>
+<figure class="fig" data-visual-id="dic-shwartzman" data-visual-relation="首次小剂量内毒素被单核吞噬系统清除，24小时后再次注射时清除能力已耗竭，于是发生DIC" data-visual-source="第二次注入的时候，它们已经被耗竭耗光，所以会出现DIC……调节能力已经被第一次打击消耗耗尽" data-visual-title="Shwartzman反应两次注射" data-visual-type="实验时间线">
+<div class="scroll-x">
+<svg aria-label="Shwartzman反应时间线：两次内毒素注射" class="svgfig" role="img" style="min-width:640px" viewBox="0 0 760 214">
+<defs><marker id="ar-sw" markerHeight="8" markerWidth="8" orient="auto" refX="7" refY="4"><path class="mk" d="M0,0L8,4L0,8z"></path></marker></defs>
+<line class="fl" marker-end="url(#ar-sw)" x1="50" x2="700" y1="105" y2="105"></line>
+<circle cx="150" cy="105" r="9" style="fill:#8d97a3"></circle>
+<circle cx="420" cy="105" r="9" style="fill:#8d97a3"></circle>
+<circle cx="640" cy="105" r="17" style="fill:var(--accent);opacity:.2"></circle>
+<circle cx="640" cy="105" r="9" style="fill:var(--accent)"></circle>
+<text class="nt" style="font-size:15px" text-anchor="middle" x="150" y="66">① 注射小剂量内毒素</text>
+<text class="ns" text-anchor="middle" x="150" y="140">单核吞噬系统正常清除</text>
+<text class="ns" text-anchor="middle" x="150" y="158">24小时内无明显异常</text>
+<text class="nt" style="font-size:15px" text-anchor="middle" x="420" y="66">② 24小时后再次注射</text>
+<text class="ns" text-anchor="middle" x="420" y="140">促凝物质清除能力</text>
+<text class="ns" text-anchor="middle" x="420" y="158">已被第一次打击耗竭</text>
+<text class="nt" style="font-size:15px;fill:var(--accent)" text-anchor="middle" x="640" y="66">③ DIC 发生</text>
+<text class="ns" text-anchor="middle" x="640" y="140">同样的病因</text>
+<text class="ns" text-anchor="middle" x="640" y="158">第二次才致命</text>
+<rect height="30" rx="15" style="fill:var(--accent-soft)" width="540" x="110" y="176"></rect>
+<text style="fill:var(--accent);font-size:13.5px;font-weight:600" text-anchor="middle" x="380" y="196">差别不在病因本身，而在清除促凝物质的调节能力已被耗尽</text>
+</svg>
+</div>
+</figure>
+<div class="insight"><b>由此建立观点：</b>关注DIC的起始状态——血液的高凝固性、凝血系统的过度激活；后续的凝血因子消耗与纤溶亢进都是继发的，病因应落在这条主线上。</div>
+</section>
+</div>
+<div class="part">
+<div class="part-head"><span class="part-no">PART 05</span><h2 class="part-title">分型与四大临床表现</h2></div>
+<div class="part-line"></div>
+<section class="mod">
+<h3>分型：速度与代偿</h3>
+<p class="lead">两条分型轴描述的是同一过程的两面。</p>
+<figure class="fig" data-visual-id="dic-subtypes" data-visual-relation="急性型消耗远大于生成而失代偿显性，慢性型生成勉强跟上而代偿或过度代偿隐匿，速度决定代偿能否跟上" data-visual-source="速度决定了代偿是否跟得上，进展越快越容易失代偿…无非是显性和非显性" data-visual-title="速度分型与代偿分型对照" data-visual-type="分型对照矩阵">
+<div class="tblwrap"><table class="tbl">
+<thead><tr><th>速度分型</th><th>病程</th><th>常见病因</th><th>对应代偿分型</th><th>表现</th></tr></thead>
+<tbody>
+<tr><td>急性型</td><td>1~2天内，快则数小时</td><td>严重感染、血型不合输血、抗原抗体复合物、急性排斥反应等急重原因</td><td>失代偿型</td><td>典型，实验室检查明显异常</td></tr>
+<tr><td>亚急性型</td><td>数天至数月</td><td>介于急性与慢性之间</td><td>—</td><td>介于两者之间</td></tr>
+<tr><td>慢性型</td><td>可达数月</td><td>恶性肿瘤、溶血性疾病、血管瘤等慢性疾病</td><td>代偿型 / 过度代偿型</td><td>轻微隐匿，或仅在抽血做其他化验时被发现，甚至安然度过</td></tr>
+</tbody>
+</table></div>
+</figure>
+<ul class="pts small">
+<li><b>代偿型：</b>消耗与生成大致相同——症状轻，实验室无明显异常。</li>
+<li><b>失代偿型：</b>消耗大于生成——多见于急性重症，凝血因子明显下降、症状典型。</li>
+<li><b>过度代偿型：</b>代偿过度——多见于慢性DIC或恢复期，凝血功能过于亢奋、表现不典型。</li>
+</ul>
+<div class="note"><span class="tag">要点</span><span>速度决定代偿能否跟上：越快越易失代偿、越显性；越慢越易被代偿甚至过度代偿、越隐匿。显性DIC需立即积极干预；非显性以监测与处理原发病为主，防止滑向显性。</span></div>
+</section>
+<section class="mod">
+<h3>出血：最先被看到的症状</h3>
+<p class="lead">名字叫"凝血"，出血却常是DIC最先被观察到的表现。</p>
+<div class="grouplbl">四个特点</div>
+<ol class="pts">
+<li><b>突然发生</b>——看似没有明显诱因。</li>
+<li><b>广泛、多部位</b>，不能用原发病解释——理解了"继发"就能理解这一点。</li>
+<li><b>常伴其他DIC表现</b>，不是孤立信号——从病期看出血已属后期，之前凝血异常或器官损伤已有所表现。</li>
+<li><b>常规止血药无效</b>——止血药多为促凝药；DIC不是不能产生凝血酶，而是凝血酶产生过多、把凝血因子消耗完了。</li>
+</ol>
+<div class="grouplbl">四条机制</div>
+<ol class="pts">
+<li>凝血因子与血小板被大量消耗。</li>
+<li>纤溶系统被激活。</li>
+<li>FDP的正反馈抗凝作用——纤溶切割产物反过来抑制凝固，加重出血。</li>
+<li>微血管壁损伤，加重出血。</li>
+</ol>
+</section>
+<section class="mod">
+<h3>器官功能障碍：肾首当其冲</h3>
+<p>广泛微血栓＋出血导致器官缺血缺氧；DIC是弥漫性的，全身组织器官的微循环都可受累——受累范围越广、程度越重，表现越突出。</p>
+<p><b>肾脏首当其冲：</b>血流最丰富、单位组织灌注量最大，微血栓容易在此"堵车"；肾又对缺血缺氧敏感——肾小球滤过迅速下降，表现为少尿、无尿，甚至急性肾衰竭。肺、心、脑同理：<b>微循环丰富且对缺血敏感的脏器</b>都是高发部位。</p>
+<p>特殊对应：肾上腺皮质损伤 → <span class="kw">华-佛综合征</span>；垂体损伤 → <span class="kw">席汉综合征</span>。</p>
+</section>
+<section class="mod">
+<h3>休克：为什么难治</h3>
+<p class="lead">DIC与休克互为因果——休克晚期可并发DIC，DIC的严重阶段也可出现休克。</p>
+<p>休克的中心环节是微循环障碍。DIC能否引起休克，就看它能否影响三个中心环节：</p>
+<figure class="fig" data-visual-id="dic-shock-links" data-visual-relation="DIC同时影响心功能、有效循环血量与血管床三个休克中心环节，故表现为难治性休克" data-visual-source="DIC可以影响到休克发生的三个中心环节……DIC引起的休克在临床上表现为难治性的休克" data-visual-title="DIC影响休克的三个环节" data-visual-type="环节汇聚图">
+<div class="scroll-x">
+<svg aria-label="DIC影响休克三个中心环节的汇聚图" class="svgfig" role="img" style="min-width:620px" viewBox="0 0 720 228">
+<defs><marker id="ar-sh" markerHeight="8" markerWidth="8" orient="auto" refX="7" refY="4"><path class="mk" d="M0,0L8,4L0,8z"></path></marker></defs>
+<rect class="nbox" height="62" rx="10" width="214" x="12" y="16"></rect>
+<text class="nt" style="font-size:15px" text-anchor="middle" x="119" y="42">心功能下降</text>
+<text class="ns" text-anchor="middle" x="119" y="63">微血栓损伤心肌</text>
+<rect class="nbox" height="62" rx="10" width="214" x="253" y="16"></rect>
+<text class="nt" style="font-size:15px" text-anchor="middle" x="360" y="42">有效循环血量下降</text>
+<text class="ns" text-anchor="middle" x="360" y="63">微血栓＋出血 · 血容量下降</text>
+<rect class="nbox" height="62" rx="10" width="214" x="494" y="16"></rect>
+<text class="nt" style="font-size:15px" text-anchor="middle" x="601" y="42">血管床功能障碍</text>
+<text class="ns" text-anchor="middle" x="601" y="63">FDP扩血管 · 回心血量下降</text>
+<line class="fl" marker-end="url(#ar-sh)" x1="119" x2="312" y1="78" y2="162"></line>
+<line class="fl" marker-end="url(#ar-sh)" x1="360" x2="360" y1="78" y2="162"></line>
+<line class="fl" marker-end="url(#ar-sh)" x1="601" x2="408" y1="78" y2="162"></line>
+<rect class="nbox-solid" height="46" rx="10" width="230" x="245" y="166"></rect>
+<text class="ntw" text-anchor="middle" x="360" y="195">难治性休克</text>
+</svg>
+</div>
+</figure>
+<p>三环节同时受累，补液可能被继续出血与渗漏抵消，升压药难以纠正大面积微血栓造成的组织灌注障碍，FDP扩血管又进一步降低回心血量。所以<b>只有先处理DIC本身、重建凝血纤溶平衡，休克才有望被纠正</b>。</p>
+</section>
+<section class="mod">
+<h3>微血管病性溶血性贫血</h3>
+<figure class="fig" data-visual-id="dic-schistocyte" data-visual-relation="红细胞挤过微血栓中交织的纤维蛋白网被切割为盔形、三角形碎片，超过红细胞总数2%是诊断重要参考" data-visual-source="外周血图片中发现较多的裂解细胞或者裂体细胞，超过了红细胞总数的2%，是诊断DIC的重要参考指标" data-visual-title="裂体细胞的形成机制" data-visual-type="机制示意图">
+<div class="scroll-x">
+<svg aria-label="红细胞被微血栓纤维蛋白网切割为裂体细胞的示意图" class="svgfig" role="img" style="min-width:620px" viewBox="0 0 720 300">
+<defs><marker id="ar-sc" markerHeight="8" markerWidth="8" orient="auto" refX="7" refY="4"><path class="mk" d="M0,0L8,4L0,8z"></path></marker></defs>
+<rect class="nbox" height="150" rx="22" width="310" x="18" y="50"></rect>
+<g opacity=".4" stroke-linecap="round" stroke-width="2" style="stroke:var(--accent)">
+<line x1="45" x2="150" y1="62" y2="196"></line>
+<line x1="115" x2="60" y1="56" y2="198"></line>
+<line x1="185" x2="240" y1="54" y2="198"></line>
+<line x1="255" x2="185" y1="58" y2="196"></line>
+<line x1="305" x2="250" y1="64" y2="198"></line>
+</g>
+<line class="fl dash" opacity=".3" x1="30" x2="316" y1="126" y2="126"></line>
+<circle cx="68" cy="105" r="15" style="fill:var(--st1)"></circle>
+<circle cx="108" cy="160" r="15" style="fill:var(--st1)"></circle>
+<circle cx="150" cy="100" r="15" style="fill:var(--st1)"></circle>
+<text class="ns" text-anchor="middle" x="173" y="232">微血栓内纤维蛋白交织成网</text>
+<line class="fl" marker-end="url(#ar-sc)" x1="345" x2="396" y1="125" y2="125"></line>
+<path d="M425,138 a26,26 0 0 1 52,0 Z" style="fill:var(--st1)"></path>
+<polygon points="515,100 550,136 495,136" style="fill:var(--st1)"></polygon>
+<ellipse cx="592" cy="150" rx="18" ry="7" style="fill:var(--st1)"></ellipse>
+<polygon points="560,168 580,178 556,182" style="fill:var(--st1)"></polygon>
+<text class="nt na" text-anchor="middle" x="470" y="216">裂体细胞</text>
+<text class="ns" text-anchor="middle" x="470" y="236">盔形 · 三角形等异形碎片</text>
+<rect height="44" rx="10" style="fill:var(--accent-soft)" width="684" x="18" y="248"></rect>
+<text style="fill:var(--accent);font-size:14px;font-weight:650" text-anchor="middle" x="360" y="266">外周血涂片裂体细胞 &gt; 红细胞总数2% —— 诊断DIC的重要参考</text>
+<text class="ns" text-anchor="middle" x="360" y="284">血流不畅＋缺血缺氧 → 红细胞能量不足、变形能力下降，更易破碎</text>
+</svg>
+</div>
+</figure>
+<p>拆解名字：贫血 ← 溶血性 ← <b>微血管病变</b>所致——<strong class="repair-key">问题不在红细胞自身，而在微血管的病理变化</strong>。正常红细胞是双面凹陷的圆盘状，靠变形能力挤过微血管与血窦；<strong class="repair-key">微血栓堵塞使血流不畅、缺血缺氧</strong>，<strong class="repair-key">能量供给障碍、变形能力下降，同样加重溶血</strong>。</p>
+<p>鉴别视角：一般溶血性贫血——自身免疫性（AIHA）、遗传性红细胞膜缺陷（如PNH，阵发性睡眠性血红蛋白尿）——问题出在红细胞自身或抗体攻击，<strong class="repair-key">涂片见不到大量裂体细胞</strong>；DIC的溶血是"环境问题"，<strong class="repair-key">红细胞本身正常、被纤维蛋白网搅碎</strong>。<b>见到裂体细胞增多，就要想到微血管病性溶血这条线。</b></p>
+</section>
+</div>
+<div class="part">
+<div class="part-head"><span class="part-no">PART 06</span><h2 class="part-title">实验室检查 · 诊断 · 鉴别</h2></div>
+<div class="part-line"></div>
+<section class="mod">
+<h3>实验室检查的两个方向</h3>
+<figure class="fig" data-visual-id="dic-lab" data-visual-relation="一条线索看凝血物质是否被消耗（血小板、凝血因子、凝血时间），另一条看纤溶系统是否被激活（FDP等）" data-visual-source="DIC的实验室检查围绕两个方向展开：第一是看凝血物质有没有被消耗……第二个就是看纤溶系统有没有被激活" data-visual-title="实验室检查的两个方向" data-visual-type="对照结构图">
+<div class="duo" data-grid="">
+<div class="dcol">
+<div class="dcol-h" style="--ec:var(--accent)">方向一 · 凝血物质被消耗了吗</div>
+<ul class="pts small"><li>血小板计数</li><li>凝血因子</li><li>凝血时间（缩短提示高凝）</li></ul>
+</div>
+<div class="dcol">
+<div class="dcol-h" style="--ec:var(--st3)">方向二 · 纤溶被激活了吗</div>
+<ul class="pts small"><li>FDP</li><li>D-二聚体</li><li>3P实验</li></ul>
+</div>
+</div>
+<figcaption class="figcap">两个方向覆盖DIC的两面；方向二的两个实验在下面两节展开。</figcaption>
+</figure>
+</section>
+<section class="mod">
+<h3>3P实验：鱼精蛋白副凝试验</h3>
+<p class="lead">名称中"鱼精蛋白""副凝"等词的首字母都是P。鱼精蛋白本身<span class="kw">不是促凝剂</span>——若它是，加进去凝固不足为奇；正因不是，凝固才成为信号。</p>
+<figure class="fig" data-visual-id="dic-3p-test" data-visual-relation="FDP先隔开纤维蛋白单体使其不凝，加入鱼精蛋白置换FDP后单体重新交联凝固呈阳性" data-visual-source="鱼精蛋白与FDP的结合力亲和力更高，所以FDP就被排除在外……与纤维蛋白单体又可以相互抱团，于是就出现交联，也就是凝固" data-visual-title="3P实验分步原理" data-visual-type="交互式分步演示">
+<div class="scroll-x">
+<svg aria-label="3P实验原理分步演示" class="svgfig" role="img" style="min-width:600px" viewBox="0 0 640 232">
+<defs><marker id="ar-p3" markerHeight="8" markerWidth="8" orient="auto" refX="7" refY="4"><path class="mk" d="M0,0L8,4L0,8z"></path></marker></defs>
+<rect class="nbox" height="172" rx="20" width="568" x="36" y="22"></rect>
+<g class="p3s" data-p3-step="0">
+<g style="fill:var(--st1)"><circle cx="85" cy="75" r="10"></circle><circle cx="135" cy="115" r="10"></circle><circle cx="190" cy="70" r="10"></circle><circle cx="245" cy="150" r="10"></circle><circle cx="305" cy="85" r="10"></circle><circle cx="365" cy="140" r="10"></circle><circle cx="425" cy="70" r="10"></circle><circle cx="485" cy="115" r="10"></circle><circle cx="545" cy="75" r="10"></circle><circle cx="105" cy="165" r="10"></circle><circle cx="400" cy="170" r="10"></circle><circle cx="520" cy="168" r="10"></circle></g>
+<g style="fill:var(--st3)"><rect height="15" rx="3" width="15" x="107.5" y="84.5"></rect><rect height="15" rx="3" width="15" x="247.5" y="104.5"></rect><rect height="15" rx="3" width="15" x="322.5" y="50.5"></rect><rect height="15" rx="3" width="15" x="447.5" y="90.5"></rect><rect height="15" rx="3" width="15" x="537.5" y="132.5"></rect><rect height="15" rx="3" width="15" x="192.5" y="134.5"></rect></g>
+</g>
+<g class="p3s" data-p3-step="1">
+<g class="fl" style="stroke:var(--st3);stroke-width:1.4">
+<line x1="115" x2="85" y1="78" y2="78"></line><line x1="115" x2="145" y1="78" y2="78"></line>
+<line x1="230" x2="200" y1="125" y2="125"></line><line x1="230" x2="260" y1="125" y2="125"></line>
+<line x1="115" x2="85" y1="165" y2="165"></line><line x1="115" x2="145" y1="165" y2="165"></line>
+<line x1="360" x2="330" y1="78" y2="78"></line><line x1="360" x2="390" y1="78" y2="78"></line>
+<line x1="455" x2="425" y1="140" y2="140"></line><line x1="455" x2="485" y1="140" y2="140"></line>
+</g>
+<g style="fill:var(--st1)"><circle cx="85" cy="78" r="10"></circle><circle cx="145" cy="78" r="10"></circle><circle cx="200" cy="125" r="10"></circle><circle cx="260" cy="125" r="10"></circle><circle cx="85" cy="165" r="10"></circle><circle cx="145" cy="165" r="10"></circle><circle cx="330" cy="78" r="10"></circle><circle cx="390" cy="78" r="10"></circle><circle cx="425" cy="140" r="10"></circle><circle cx="485" cy="140" r="10"></circle><circle cx="545" cy="85" r="10"></circle><circle cx="305" cy="158" r="10"></circle></g>
+<g style="fill:var(--st3)"><rect height="15" rx="3" width="15" x="107.5" y="70.5"></rect><rect height="15" rx="3" width="15" x="222.5" y="117.5"></rect><rect height="15" rx="3" width="15" x="107.5" y="157.5"></rect><rect height="15" rx="3" width="15" x="352.5" y="70.5"></rect><rect height="15" rx="3" width="15" x="447.5" y="132.5"></rect><rect height="15" rx="3" width="15" x="522.5" y="92.5"></rect></g>
+<rect height="26" rx="13" style="fill:var(--surface);stroke:var(--node-line)" width="136" x="452" y="36"></rect>
+<text class="ns" text-anchor="middle" x="520" y="54">不能交联 · 不凝</text>
+</g>
+<g class="p3s" data-p3-step="2">
+<g style="fill:var(--st1)"><circle cx="85" cy="78" r="10"></circle><circle cx="145" cy="78" r="10"></circle><circle cx="200" cy="125" r="10"></circle><circle cx="260" cy="125" r="10"></circle><circle cx="85" cy="165" r="10"></circle><circle cx="145" cy="165" r="10"></circle><circle cx="330" cy="78" r="10"></circle><circle cx="390" cy="78" r="10"></circle><circle cx="425" cy="140" r="10"></circle><circle cx="485" cy="140" r="10"></circle><circle cx="545" cy="85" r="10"></circle><circle cx="305" cy="158" r="10"></circle></g>
+<g style="fill:var(--st3)"><rect height="15" rx="3" width="15" x="107.5" y="79"></rect><rect height="15" rx="3" width="15" x="222.5" y="126"></rect><rect height="15" rx="3" width="15" x="107.5" y="166"></rect><rect height="15" rx="3" width="15" x="352.5" y="79"></rect><rect height="15" rx="3" width="15" x="447.5" y="141"></rect><rect height="15" rx="3" width="15" x="522.5" y="101"></rect></g>
+<g style="fill:var(--st2)"><polygon points="115,81 104,63 126,63"></polygon><polygon points="230,128 219,110 241,110"></polygon><polygon points="115,168 104,150 126,150"></polygon><polygon points="360,81 349,63 371,63"></polygon><polygon points="455,143 444,125 466,125"></polygon><polygon points="530,103 519,85 541,85"></polygon></g>
+<rect height="26" rx="13" style="fill:var(--surface);stroke:var(--node-line)" width="136" x="452" y="36"></rect>
+<text class="ns" text-anchor="middle" x="520" y="54">置换 FDP</text>
+</g>
+<g class="p3s" data-p3-step="3">
+<g class="fl" style="stroke:var(--st1);stroke-width:2;opacity:.75">
+<line x1="250" x2="300" y1="80" y2="70"></line><line x1="300" x2="350" y1="70" y2="80"></line><line x1="250" x2="280" y1="80" y2="110"></line><line x1="300" x2="280" y1="70" y2="110"></line><line x1="350" x2="330" y1="80" y2="110"></line><line x1="280" x2="330" y1="110" y2="110"></line><line x1="230" x2="280" y1="115" y2="110"></line><line x1="330" x2="380" y1="110" y2="115"></line><line x1="280" x2="255" y1="110" y2="150"></line><line x1="330" x2="305" y1="110" y2="150"></line><line x1="255" x2="305" y1="150" y2="150"></line><line x1="305" x2="355" y1="150" y2="150"></line><line x1="230" x2="255" y1="115" y2="150"></line><line x1="380" x2="355" y1="115" y2="150"></line>
+</g>
+<g style="fill:var(--st1)"><circle cx="250" cy="80" r="10"></circle><circle cx="300" cy="70" r="10"></circle><circle cx="350" cy="80" r="10"></circle><circle cx="230" cy="115" r="10"></circle><circle cx="280" cy="110" r="10"></circle><circle cx="330" cy="110" r="10"></circle><circle cx="380" cy="115" r="10"></circle><circle cx="255" cy="150" r="10"></circle><circle cx="305" cy="150" r="10"></circle><circle cx="355" cy="150" r="10"></circle></g>
+<g style="fill:var(--st3)"><rect height="15" rx="3" width="15" x="87.5" y="124"></rect><rect height="15" rx="3" width="15" x="537.5" y="124"></rect><rect height="15" rx="3" width="15" x="550.5" y="172"></rect></g>
+<g style="fill:var(--st2)"><polygon points="95,123 84,105 106,105"></polygon><polygon points="545,123 534,105 556,105"></polygon><polygon points="558,171 547,153 569,153"></polygon></g>
+<rect class="nbox-solid" height="26" rx="13" width="120" x="470" y="36"></rect>
+<text class="ntw" style="font-size:13px" text-anchor="middle" x="530" y="54">凝固（阳性）</text>
+</g>
+</svg>
+</div>
+<div class="legend"><span><i class="lg lg-c"></i>纤维蛋白单体</span><span><i class="lg lg-s"></i>FDP</span><span><i class="lg lg-t"></i>鱼精蛋白</span></div>
+<div class="p3bar">
+<button class="pbtn" id="p3-prev" type="button">上一步</button>
+<div class="dotsrow">
+<button aria-label="第1步" class="dotb on" data-p3-dot="0" type="button"></button>
+<button aria-label="第2步" class="dotb" data-p3-dot="1" type="button"></button>
+<button aria-label="第3步" class="dotb" data-p3-dot="2" type="button"></button>
+<button aria-label="第4步" class="dotb" data-p3-dot="3" type="button"></button>
+</div>
+<button class="pbtn" id="p3-next" type="button">下一步</button>
+</div>
+<p class="p3desc"><b id="p3-title">1. 血样成分</b><br><span id="p3-desc">阳性血样中同时有大量纤维蛋白单体与FDP。</span></p>
+</figure>
+<ul class="pts small">
+<li><b>意义：</b>DIC患者多呈阳性，提示血中存在FDP。</li>
+<li><b>局限：</b>FDP包括纤维蛋白与纤维蛋白原两类降解产物——只要纤维蛋白（原）被降解，无论原发还是继发纤溶都可能阳性；有一定特异性，但不是最核心的实验，正常人也可能假阳性。</li>
+</ul>
+</section>
+<section class="mod">
+<h3>D-二聚体：板上钉钉的证据</h3>
+<p class="lead">DIC是继发性纤溶亢进，理想指标应能证明"先凝固、后纤溶"。</p>
+<figure class="fig" data-visual-id="dic-ddimer" data-visual-relation="3P只提示纤溶强、原发继发均可阳性，D-二聚体仅来自交联多聚体降解，可证明凝固与纤溶先后发生" data-visual-source="单纯的3P实验只能证明它的纤溶作用比较强，而D-二聚体则可以直接的证明它发生过凝固，并且还发生过一个纤溶" data-visual-title="D-二聚体与3P的鉴别价值" data-visual-type="对照表">
+<div class="tblwrap"><table class="tbl">
+<thead><tr><th>比较项</th><th>3P实验</th><th>D-二聚体</th></tr></thead>
+<tbody>
+<tr><td>检测对象</td><td>FDP（纤维蛋白原＋纤维蛋白的降解产物）</td><td>交联纤维蛋白多聚体的特异降解产物</td></tr>
+<tr><td>能否证明发生过凝固</td><td>不能——只提示纤溶作用强</td><td>能——证明先凝固、后纤溶</td></tr>
+<tr><td>原发性纤溶时</td><td>可为阳性</td><td>阴性（正常）</td></tr>
+<tr><td>定位</td><td>有一定特异性，但非最核心</td><td>继发性纤溶亢进的"板上钉钉"证据</td></tr>
+</tbody>
+</table></div>
+</figure>
+<p>原因在切割对象：纤溶酶对纤维蛋白原多切成单体级片段；只有交联的纤维蛋白多聚体被降解，才产生D-二聚体。原发性纤溶没有凝固过程，纤维蛋白原未参与交联，所以D-二聚体正常。</p>
+</section>
+<section class="mod">
+<h3>诊断积分与鉴别诊断</h3>
+<div class="scoreline">
+<div class="score"><b>≥7分</b>非恶性血液病</div>
+<div class="score"><b>≥6分</b>恶性血液病</div>
+</div>
+<p>为什么恶性血液病用更低阈值：急性白血病等本身就会影响血小板计数、凝血因子等指标，实验室结果天然偏低或异常；照搬普通标准会把疾病自身的表现错算进DIC分数。所以恶性血液病降低阈值，且"导致DIC的原发病"一项不参与评分——剔除先天劣势后再公平评估。</p>
+<figure class="fig" data-visual-id="dic-differential" data-visual-relation="原发纤溶无交联故D-二聚体正常，TTP是血小板减少而非凝血因子减少，重症肝炎无微血栓故无裂体细胞" data-visual-source="用D-二聚体实验就可以鉴别……它是由血小板减少引起的……没有微血栓……裂体细胞也不会看到" data-visual-title="DIC鉴别诊断三例" data-visual-type="鉴别对照表">
+<div class="tblwrap"><table class="tbl">
+<thead><tr><th>需要鉴别的疾病</th><th>与DIC的相似点</th><th>鉴别要点</th></tr></thead>
+<tbody>
+<tr><td>原发性纤溶亢进症</td><td>3P可阳性、有出血</td><td>纤溶对象是纤维蛋白原、未形成交联多聚体——<b>D-二聚体正常</b></td></tr>
+<tr><td>TTP（血栓性血小板减少性紫癜）</td><td>也有血栓形成、凝血异常</td><td>由<b>血小板减少</b>引起，而非凝血因子减少</td></tr>
+<tr><td>重症肝炎</td><td>出血倾向、凝血因子减少</td><td>肝病史与肝病表现明显；<b>没有微血栓</b>这一环节，纤溶改变与红细胞破碎、裂体细胞少见</td></tr>
+</tbody>
+</table></div>
+</figure>
+</section>
+</div>
+<div class="part">
+<div class="part-head"><span class="part-no">PART 07</span><h2 class="part-title">防治原则</h2></div>
+<div class="part-line"></div>
+<section class="mod">
+<h3>三大防治原则</h3>
+<figure class="fig" data-visual-id="dic-treatment" data-visual-relation="防治原发病撤掉扳机是根本，改善微循环优先扩容而非直接补血，核心是重建凝血抗凝纤溶的动态平衡" data-visual-source="去除和治疗原发病是根本措施……直接补血补凝血因子会火上浇油……而是要重建这个平衡" data-visual-title="三大防治原则" data-visual-type="原则要点图">
+<div class="prin"><div class="pno">1</div><div><h4 class="p-h">防治原发病<span class="role">根本措施</span></h4><p>原发病是扳机，失衡只是本质。原发病不控制，促凝刺激就持续存在：抗凝压下去会被拉起来，补充的凝血因子变成新血栓的原料。撤掉扳机，凝血–抗凝–纤溶体系才能靠自身调节重回平衡。</p></div></div>
+<div class="prin"><div class="pno">2</div><div><h4 class="p-h">改善微循环</h4><p>有大出血，但改善微循环不等于直接输血——血浆中兼有促凝与抗凝成分。优先用低分子右旋糖酐扩容、疏通微循环；直接补凝血因子是<b>火上浇油</b>——病因还在，输进去的因子会变成新血栓的原料。是否补充凝血物质、如何抗凝，都要结合分期与病因审慎决策。扩容对溶血性贫血、器官功能障碍有一定缓解；休克难以仅靠对症治疗纠正。</p></div></div>
+<div class="prin"><div class="pno">3</div><div><h4 class="p-h">重建凝血–抗凝–纤溶的动态平衡<span class="role">核心原则</span></h4><p>不是单纯抗凝或促凝，把握的是"动态"的平衡——不同阶段原则不同。早期（高凝期）以抗凝为主，肝素是典型用药，作为抗凝血酶的加速剂发挥作用。</p></div></div>
+</figure>
+</section>
+</div>
+</div>
+<script>
+(function(){
+  var nodes=[].slice.call(document.querySelectorAll('[data-stage-node]'));
+  var cards=[].slice.call(document.querySelectorAll('[data-stage-card]'));
+  function setStage(i){
+    nodes.forEach(function(n){n.classList.toggle('active',+n.getAttribute('data-stage-node')===i)});
+    cards.forEach(function(c){c.classList.toggle('active',+c.getAttribute('data-stage-card')===i)});
+  }
+  nodes.forEach(function(n,i){
+    n.addEventListener('click',function(){setStage(i)});
+    n.addEventListener('keydown',function(e){if(e.key==='Enter'||e.key===' '){e.preventDefault();setStage(i)}});
+  });
+  cards.forEach(function(c,i){
+    c.addEventListener('click',function(){setStage(i)});
+    c.addEventListener('keydown',function(e){if(e.key==='Enter'||e.key===' '){e.preventDefault();setStage(i)}});
+  });
+
+  var eb=[].slice.call(document.querySelectorAll('[data-endo-btn]'));
+  var ep=[].slice.call(document.querySelectorAll('[data-endo-panel]'));
+  function setEndo(k){
+    eb.forEach(function(b){b.classList.toggle('on',+b.getAttribute('data-endo-btn')===k)});
+    ep.forEach(function(p){p.classList.toggle('show',+p.getAttribute('data-endo-panel')===k)});
+  }
+  eb.forEach(function(b){b.addEventListener('click',function(){setEndo(+b.getAttribute('data-endo-btn'))})});
+
+  var groups=[].slice.call(document.querySelectorAll('[data-p3-step]'));
+  var dots=[].slice.call(document.querySelectorAll('[data-p3-dot]'));
+  var tEl=document.getElementById('p3-title'),dEl=document.getElementById('p3-desc');
+  var prev=document.getElementById('p3-prev'),next=document.getElementById('p3-next');
+  var steps=[
+    ['血样成分','阳性血样中同时有大量纤维蛋白单体与FDP。'],
+    ['单体被隔开','FDP与单体结合，本应抱团的纤维蛋白单体无法交联——血样不凝。'],
+    ['加入鱼精蛋白','鱼精蛋白与FDP亲和力更高，把FDP从单体上置换出来。'],
+    ['复凝（阳性）','单体重新抱团交联、血液凝固——3P阳性，提示血中存在FDP。']
+  ];
+  var cur=0;
+  function setP3(n){
+    cur=Math.max(0,Math.min(steps.length-1,n));
+    groups.forEach(function(g){g.classList.toggle('show',+g.getAttribute('data-p3-step')===cur)});
+    dots.forEach(function(d,i){d.classList.toggle('on',i===cur)});
+    if(tEl)tEl.textContent=(cur+1)+'. '+steps[cur][0];
+    if(dEl)dEl.textContent=steps[cur][1];
+    if(prev)prev.disabled=(cur===0);
+    if(next)next.disabled=(cur===steps.length-1);
+  }
+  if(prev)prev.addEventListener('click',function(){setP3(cur-1)});
+  if(next)next.addEventListener('click',function(){setP3(cur+1)});
+  dots.forEach(function(d,i){d.addEventListener('click',function(){setP3(i)})});
+  setP3(0);
+})();
+</script>
+<template id="share-cover"><svg height="512" viewBox="0 0 512 512" width="512" xmlns="http://www.w3.org/2000/svg"><rect fill="#f6f7f9" height="512" width="512"></rect><g transform="rotate(-16 256 256)"><rect fill="#ffffff" height="156" rx="78" stroke="#e3e6eb" stroke-width="3" width="360" x="76" y="182"></rect><rect fill="#b3353d" height="156" opacity="0.06" rx="78" width="360" x="76" y="182"></rect><g opacity="0.45" stroke="#b3353d" stroke-linecap="round" stroke-width="3.5"><line x1="112" x2="228" y1="196" y2="330"></line><line x1="170" x2="120" y1="188" y2="332"></line><line x1="236" x2="316" y1="186" y2="334"></line><line x1="312" x2="236" y1="190" y2="330"></line><line x1="382" x2="322" y1="196" y2="330"></line><line opacity="0.5" stroke-dasharray="10 12" x1="96" x2="420" y1="260" y2="260"></line></g><g fill="#b3353d"><circle cx="140" cy="238" r="24"></circle><circle cx="205" cy="292" r="24"></circle><circle cx="252" cy="228" r="24"></circle></g><g fill="#ffffff" opacity="0.35"><circle cx="133" cy="231" r="8"></circle><circle cx="198" cy="285" r="8"></circle><circle cx="245" cy="221" r="8"></circle></g><g fill="#b3353d"><path d="M318 268 a26 26 0 0 1 52 0 Z"></path><polygon points="398,226 428,242 396,258"></polygon><ellipse cx="392" cy="296" rx="20" ry="8"></ellipse></g></g></svg></template>
+
+</body></html>

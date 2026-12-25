@@ -1,0 +1,1085 @@
+<!DOCTYPE html><html lang="zh-CN" data-recap-state="ok"><head><script>(function (measureRoot) {
+  var RESIZE = 'voice-recorder:resize';
+  var MEASURE = 'voice-recorder:measure';
+  var SCROLL = 'voice-recorder:scroll';
+  var STATE_ATTRIBUTE = 'data-recap-state';
+  var DEFAULT_STATE = 'ok';
+  var MEASURE_FALLBACK_DELAY = 120;
+  var pending = false;
+  var pendingTimer = null;
+  var lastHeight = 0;
+  var lastBackgroundColor;
+  var lastViewportHeight = window.innerHeight;
+  var expanding = 0;
+  var raf = window.requestAnimationFrame
+    || window.webkitRequestAnimationFrame
+    || function (callback) { return setTimeout(callback, 16); };
+
+  function readState() {
+    try {
+      return document.documentElement.getAttribute(STATE_ATTRIBUTE) || DEFAULT_STATE;
+    } catch (error) {
+      return DEFAULT_STATE;
+    }
+  }
+
+  function isBlankColor(color) {
+    return !color || color === 'transparent' || /^rgba\([^)]*,\s*0\s*\)$/.test(color);
+  }
+
+  function readBackgroundColor() {
+    try {
+      var elements = [document.body, document.documentElement];
+      for (var i = 0; i < elements.length; i += 1) {
+        if (!elements[i]) continue;
+        var color = getComputedStyle(elements[i]).backgroundColor;
+        if (isBlankColor(color)) continue;
+        // 半透明色无法直接作为外层底色，交给现有主题默认色兜底。
+        if (/^rgba\(/.test(color) && !/,\s*1\s*\)$/.test(color)) return '';
+        return color;
+      }
+    } catch (error) {
+      // 取色失败不影响高度同步。
+    }
+    return '';
+  }
+
+  function measure() {
+    pending = false;
+    if (pendingTimer) {
+      clearTimeout(pendingTimer);
+      pendingTimer = null;
+    }
+    var body = document.body;
+    if (!body) return;
+    var style = getComputedStyle(body);
+    var height = Math.ceil(Math.max(body.scrollHeight, body.offsetHeight)
+      + (parseFloat(style.marginTop) || 0) + (parseFloat(style.marginBottom) || 0));
+    // 纪要只量 body。html 的百分比高度会跟随 iframe，叠加内边距后会反复撑高。
+    if (measureRoot) {
+      // 图文网页还要包含折叠到 body 外的首尾边距和小数像素。
+      var root = document.documentElement;
+      var rootHeight = root.getBoundingClientRect ? root.getBoundingClientRect().height : root.offsetHeight;
+      height = Math.max(height, Math.ceil(rootHeight || 0));
+      // 例如 100vh 封面后还有正文，iframe 每次扩高都会让封面再变高。
+      var resizedByParent = window.innerHeight !== lastViewportHeight && window.innerHeight === lastHeight;
+      lastViewportHeight = window.innerHeight;
+      expanding = resizedByParent && height > lastHeight ? expanding + 1 : 0;
+    }
+    var backgroundColor = readBackgroundColor();
+    if (height <= 0 || (height === lastHeight && backgroundColor === lastBackgroundColor)) return;
+    lastHeight = height;
+    lastBackgroundColor = backgroundColor;
+    var layout = {
+      type: RESIZE,
+      height: height,
+      backgroundColor: backgroundColor,
+      state: readState(),
+    };
+    if (expanding >= 2) layout.useViewportHeight = true;
+    window.parent.postMessage(layout, '*');
+  }
+
+  function reportHeight() {
+    if (pending) return;
+    pending = true;
+    // rAF 在后台标签或被节流时可能长期不触发，用定时器兜底解锁，避免闩锁永久卡住。
+    pendingTimer = setTimeout(measure, MEASURE_FALLBACK_DELAY);
+    raf(measure);
+  }
+
+  window.addEventListener('message', function (event) {
+    if (event.source !== window.parent || !event.data || event.data.type !== MEASURE) return;
+    lastHeight = 0;
+    reportHeight();
+  });
+
+  function scrollToAnchor(hash) {
+    if (window.parent === window || !hash || hash.charAt(0) !== '#') return;
+    // 保留原生导航，直接读取浏览器选中的目标；ID 编码、旧式 name 和 :target 语义均由浏览器处理。
+    var target = document.querySelector(':target');
+    if (!target) {
+      var name = hash.slice(1);
+      try { name = decodeURIComponent(name); } catch (error) { /* 保留非标准编码的 ID。 */ }
+      if (name && name.toLowerCase() !== 'top') return;
+    }
+    if (target && !target.getClientRects().length) return;
+    // :target 或正文 hashchange 处理可能展开内容，先同步高度，避免父页按旧高度截断坐标。
+    measure();
+    // 使用正文文档坐标：原生导航可能先滚动旧尺寸的 iframe，全文扩高后内部滚动会归零。
+    var top = target ? target.getBoundingClientRect().top + (window.pageYOffset || 0) : 0;
+    if (target) top -= parseFloat(getComputedStyle(target).scrollMarginTop) || 0;
+    if (!isFinite(top)) return;
+    window.parent.postMessage({ type: SCROLL, top: Math.max(0, top) }, '*');
+  }
+
+  if (document.addEventListener) {
+    document.addEventListener('click', function (event) {
+      if (event.defaultPrevented || event.button !== 0
+        || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+      var link = event.target;
+      while (link && (!link.tagName || link.tagName.toLowerCase() !== 'a')) link = link.parentNode;
+      if (!link || window.parent === window) return;
+      var previousURL = window.location.href;
+      // 捕获阶段只观察。等正文的 document/window 委托及默认动作完成后再检查是否被取消。
+      setTimeout(function () {
+        if (event.defaultPrevented || window.location.href !== previousURL || link.hasAttribute('download')) return;
+        var base = document.querySelector('base[target]');
+        var target = link.getAttribute('target') || (base && base.getAttribute('target'));
+        if (target && target.toLowerCase() !== '_self') return;
+        var href = link.href;
+        if (typeof href !== 'string' || href !== previousURL) return;
+        var separator = href.indexOf('#');
+        // 只补同一 URL 的重复点击；新的 fragment 由原生导航和 hashchange 处理。
+        if (separator >= 0) scrollToAnchor(href.slice(separator));
+      }, 0);
+    }, true);
+  }
+  window.addEventListener('hashchange', function () {
+    var href = window.location.href;
+    setTimeout(function () {
+      if (window.location.href !== href) return;
+      var separator = href.indexOf('#');
+      // location.hash 无法区分没有 fragment 和空 #；前者保留浏览器的历史位置恢复。
+      if (separator >= 0) scrollToAnchor(href.slice(separator));
+    }, 0);
+  });
+
+  function watchImages() {
+    var images = document.images || [];
+    for (var i = 0; i < images.length; i += 1) {
+      if (images[i].complete || !images[i].addEventListener) continue;
+      images[i].addEventListener('load', reportHeight);
+      images[i].addEventListener('error', reportHeight);
+    }
+  }
+
+  function observe() {
+    if (window.ResizeObserver) {
+      var sizeObserver = new ResizeObserver(reportHeight);
+      sizeObserver.observe(document.documentElement);
+      if (document.body) sizeObserver.observe(document.body);
+    }
+    if (window.MutationObserver) {
+      // 子树变化也要观察：未标注宽高的图片和异步样式都会改变正文高度。
+      new MutationObserver(reportHeight).observe(document.documentElement, {
+        attributes: true,
+        attributeFilter: ['class', 'style', 'data-theme'],
+        childList: true,
+        subtree: true,
+      });
+    }
+    if (window.matchMedia) {
+      var theme = window.matchMedia('(prefers-color-scheme: dark)');
+      if (theme.addEventListener) theme.addEventListener('change', reportHeight);
+      else if (theme.addListener) theme.addListener(reportHeight);
+    }
+    watchImages();
+    reportHeight();
+    if (document.fonts && document.fonts.ready && document.fonts.ready.then) {
+      document.fonts.ready.then(reportHeight);
+    }
+  }
+
+  if (document.readyState === 'loading' && document.addEventListener) {
+    document.addEventListener('DOMContentLoaded', observe);
+  } else {
+    observe();
+  }
+  window.addEventListener('load', reportHeight);
+  window.addEventListener('resize', reportHeight);
+})(false);</script>
+<meta charset="utf-8">
+<meta content="width=device-width, initial-scale=1" name="viewport">
+<meta content="substantive" name="content-status">
+<meta content="mixed" name="artifact-kind">
+<title>淋巴瘤病理：NK/T、浆细胞与霍奇金</title>
+<style>
+:root{
+  color-scheme: light dark;
+  --page-bg:#eef4f5;
+  --surface:#ffffff;
+  --surface-2:#f4f9fa;
+  --ink:#17282d;
+  --ink-2:#48626b;
+  --ink-3:#7c939b;
+  --accent:#0d6f80;
+  --accent-strong:#0b5e6d;
+  --accent-contrast:#ffffff;
+  --accent-soft:#dceff2;
+  --border:#c3d2d6;
+  --border-soft:#dde9ec;
+  --pos:#b4552f;
+  --pos-soft:#f6e7de;
+  --neg:#5d7178;
+  --neg-soft:#e9eff1;
+  --warn:#9a5b0f;
+  --warn-soft:#fbf1df;
+  --ok:#20714b;
+  --ok-soft:#e2f2e9;
+  --nuc:#41616f;
+  --nuc-dot:#c2552e;
+  --radius:16px;
+  --font:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif;
+}
+@media (prefers-color-scheme: dark){
+  :root{
+    --page-bg:#0f181b;
+    --surface:#16242a;
+    --surface-2:#1c2e35;
+    --ink:#e6eff1;
+    --ink-2:#a9bec5;
+    --ink-3:#7e959c;
+    --accent:#4fc3d4;
+    --accent-strong:#82d6e3;
+    --accent-contrast:#06272c;
+    --accent-soft:#16333b;
+    --border:#31464c;
+    --border-soft:#25383e;
+    --pos:#e79b74;
+    --pos-soft:#3c2a20;
+    --neg:#93a8ae;
+    --neg-soft:#223238;
+    --warn:#e2a94e;
+    --warn-soft:#332815;
+    --ok:#6fc79a;
+    --ok-soft:#163024;
+    --nuc:#9ec6d3;
+    --nuc-dot:#e79b74;
+  }
+}
+*,*::before,*::after{box-sizing:border-box}
+html{scroll-behavior:smooth}
+html,body{background-color:var(--page-bg)}
+body{margin:0;color:var(--ink);font-family:var(--font);font-size:16px;line-height:1.78;-webkit-font-smoothing:antialiased}
+.topline{height:4px;background:linear-gradient(90deg,var(--accent),transparent 72%)}
+.page{max-width:880px;margin:0 auto;padding:0 18px 72px}
+.hero{padding:42px 0 20px;border-bottom:1px solid var(--border-soft);margin-bottom:10px}
+.kicker{font-size:13px;font-weight:700;letter-spacing:.1em;color:var(--accent)}
+h1{font-size:clamp(25px,5vw,34px);line-height:1.32;margin:10px 0 12px;font-weight:800;letter-spacing:.01em}
+.lead{margin:0;color:var(--ink-2);font-size:15.5px;max-width:660px}
+.nav{display:flex;flex-wrap:wrap;gap:8px;margin:16px 0 4px}
+.nav a{display:inline-block;padding:6px 14px;border:1px solid var(--border);border-radius:999px;color:var(--ink-2);text-decoration:none;font-size:13.5px;background:var(--surface)}
+.nav a:hover{border-color:var(--accent);color:var(--accent-strong)}
+.part{display:flex;align-items:center;gap:12px;margin:46px 0 14px;scroll-margin-top:20px}
+.part-no{font-size:12px;font-weight:800;letter-spacing:.14em;color:var(--accent);white-space:nowrap}
+.part h2{margin:0;font-size:21px;font-weight:700;letter-spacing:.01em}
+.part-line{flex:1;height:1px;background:var(--border)}
+.mod{background:var(--surface);border:1px solid var(--border-soft);border-radius:var(--radius);padding:22px 22px 20px;margin:16px 0 22px;box-shadow:0 1px 2px rgba(23,40,45,.04)}
+.mod h3{margin:0 0 10px;font-size:18.5px;font-weight:700;display:flex;align-items:center;gap:10px;line-height:1.4}
+.mod h3::before{content:"";flex:none;width:4px;height:18px;border-radius:2px;background:var(--accent)}
+.mod p{margin:8px 0;font-size:15px}
+.mod ul{margin:10px 0;padding-left:1.25em}
+.mod li{margin:5px 0;font-size:15px}
+.mod .sub{font-size:13.5px;color:var(--ink-3);margin:10px 0 4px;font-weight:600}
+strong{font-weight:650;color:var(--accent-strong)}
+b{font-weight:650;color:inherit}
+.note{background:var(--accent-soft);border-left:3px solid var(--accent);border-radius:10px;padding:12px 14px;margin:14px 0;font-size:14.5px;line-height:1.7}
+.note .tag{display:inline-block;font-size:12px;font-weight:800;letter-spacing:.06em;color:var(--accent-strong);margin-right:8px}
+.note.warn{background:var(--warn-soft);border-color:var(--warn)}
+.note.warn .tag{color:var(--warn)}
+.note.warn strong{color:var(--warn)}
+figure{margin:16px 0 4px}
+figure svg{display:block;width:100%;height:auto}
+figcaption{font-size:13px;color:var(--ink-3);margin-top:8px;line-height:1.6}
+.chips{display:flex;flex-wrap:wrap;gap:8px;margin:12px 0 4px}
+.chip{background:var(--surface-2);border:1px solid var(--border-soft);border-radius:999px;padding:5px 12px;font-size:13.5px;color:var(--ink-2)}
+.chip b{color:var(--ink);font-weight:650}
+.stats{display:flex;flex-wrap:wrap;gap:10px;margin:12px 0 4px}
+.stat{display:inline-flex;align-items:baseline;gap:7px;background:var(--accent-soft);border-radius:12px;padding:8px 14px;font-size:13px;font-weight:600;color:var(--accent-strong)}
+.stat b{font-size:20px;font-weight:800;color:var(--accent-strong)}
+.mgrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;margin-top:12px}
+.mcard{border:1px solid var(--border-soft);background:var(--surface-2);border-radius:12px;padding:10px 12px}
+.mcard .mk{font-size:13px;font-weight:700;color:var(--ink);display:flex;justify-content:space-between;align-items:center;gap:6px}
+.mcard .mv{font-size:12.5px;color:var(--ink-2);margin-top:4px;line-height:1.55}
+.bd{display:inline-flex;align-items:center;justify-content:center;min-width:22px;height:22px;border-radius:7px;font-weight:800;font-size:13px;padding:0 6px}
+.bd-p{background:var(--pos-soft);color:var(--pos)}
+.bd-n{background:var(--neg-soft);color:var(--neg)}
+.tscroll{overflow-x:auto;margin:14px 0 4px;border:1px solid var(--border-soft);border-radius:12px;-webkit-overflow-scrolling:touch}
+table.tbl{border-collapse:collapse;width:100%;min-width:720px;font-size:13.2px;line-height:1.6}
+table.tbl.mx{min-width:440px}
+.tbl th,.tbl td{padding:9px 12px;text-align:left;border-bottom:1px solid var(--border-soft);vertical-align:top}
+.tbl thead th{background:var(--surface-2);font-size:12.5px;letter-spacing:.02em;white-space:nowrap;color:var(--ink)}
+.tbl tbody tr:last-child td{border-bottom:none}
+.tbl th:first-child{position:sticky;left:0;background:var(--surface-2);z-index:2;box-shadow:1px 0 0 var(--border-soft)}
+.tbl td:first-child{position:sticky;left:0;background:var(--surface);z-index:1;box-shadow:1px 0 0 var(--border-soft)}
+.tagc{display:inline-block;padding:2px 8px;border-radius:999px;font-size:11.5px;font-weight:700;margin-top:5px;white-space:nowrap}
+.tagc+ .tagc{margin-left:4px}
+.tag-best{background:var(--ok-soft);color:var(--ok)}
+.tag-worst{background:var(--warn-soft);color:var(--warn)}
+.tag-common{background:var(--accent-soft);color:var(--accent-strong)}
+.cells-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px;margin-top:14px}
+.cellcard{border:1px solid var(--border-soft);background:var(--surface-2);border-radius:12px;padding:10px 10px 10px;text-align:center}
+.cellcard svg{width:100%;max-width:150px;margin:0 auto}
+.cellcard figcaption{text-align:left;margin-top:6px}
+.cellcard b{display:block;font-size:13px;color:var(--ink);font-weight:700}
+.cellcard span{display:block;font-size:12px;color:var(--ink-2);line-height:1.55;margin-top:2px}
+.cyto{fill:var(--accent-soft);stroke:var(--accent);stroke-width:1.5}
+.nuc{fill:var(--nuc)}
+.halo{fill:var(--surface)}
+.dot{fill:var(--nuc-dot)}
+.lac{fill:none;stroke:var(--border);stroke-dasharray:4 4;stroke-width:1.5}
+.mum{fill:var(--nuc);opacity:.9}
+.clot{fill:var(--ink);opacity:.45}
+.comp{margin-top:14px}
+.comp-tagline{margin:0 0 6px}
+.comp-tag{display:inline-block;font-size:12.5px;font-weight:700;color:var(--accent-strong);background:var(--accent-soft);padding:3px 10px;border-radius:999px}
+.comp-bar{display:flex;height:38px;border-radius:10px;overflow:hidden;border:1px solid var(--border-soft)}
+.comp-bar .t{width:4%;min-width:8px;background:var(--accent)}
+.comp-bar .b{flex:1;background:var(--surface-2);display:flex;align-items:center;padding-left:12px;font-size:13px;color:var(--ink-2)}
+.comp-chips{margin-top:10px}
+.crab{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:10px;margin-top:14px}
+.crab-t{background:var(--surface-2);border:1px solid var(--border-soft);border-radius:12px;padding:12px 8px;text-align:center}
+.crab-t b{display:block;font-size:26px;color:var(--accent);font-weight:800;line-height:1.25}
+.crab-t span{font-size:13.5px;color:var(--ink-2)}
+svg text{font-family:var(--font)}
+.s-surface2{fill:var(--surface-2)}
+.s-soft{fill:var(--accent-soft)}
+.s-acc{fill:var(--accent)}
+.s-warn{fill:var(--warn)}
+.s-pos{fill:var(--pos)}
+.st-acc{stroke:var(--accent);fill:none}
+.st-i3{stroke:var(--ink-3);fill:none}
+.tx{fill:var(--ink)}
+.tx2{fill:var(--ink-2)}
+.tx3{fill:var(--ink-3)}
+.txa{fill:var(--accent-strong)}
+.txw{fill:var(--warn)}
+.txp{fill:var(--pos)}
+.demo{border:1px solid var(--border-soft);background:var(--surface-2);border-radius:14px;padding:16px;margin-top:14px}
+.demo-hint{font-size:12.5px;color:var(--ink-3);margin:0 0 10px}
+.seg{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:12px}
+.seg-label{width:100%;font-size:12px;color:var(--ink-3);letter-spacing:.04em;margin-bottom:-2px}
+.seg button{font-family:inherit;font-size:14px;padding:9px 14px;border-radius:10px;border:1px solid var(--border);background:var(--surface);color:var(--ink-2);cursor:pointer}
+.seg button:hover{border-color:var(--accent)}
+.seg button[aria-pressed="true"]{background:var(--accent);border-color:var(--accent);color:var(--accent-contrast);font-weight:700}
+.seg button:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.demo-stage{display:flex;gap:16px;align-items:center;flex-wrap:wrap}
+.cellwrap{flex:1 1 230px;min-width:200px;max-width:330px}
+.cellwrap svg{width:100%;height:auto}
+.demo-result{flex:1 1 210px;min-width:200px;align-self:center}
+.result-badge{display:inline-block;padding:4px 14px;border-radius:999px;font-weight:800;font-size:14px}
+.result-badge.p{background:var(--pos-soft);color:var(--pos)}
+.result-badge.n{background:var(--neg-soft);color:var(--neg)}
+.demo-result p{font-size:14px;color:var(--ink-2);margin:8px 0 0}
+#demo-cd3 .membrane{fill:var(--accent-soft);stroke:var(--accent);stroke-width:2.5}
+#demo-cd3 .nucfill{fill:var(--nuc);opacity:.3}
+#demo-cd3 .s-comp{fill:var(--pos)}
+#demo-cd3 .zeta{fill:var(--warn)}
+#demo-cd3 #abY path{stroke:var(--pos);stroke-width:3;fill:none;stroke-linecap:round}
+#demo-cd3 .leader{stroke:var(--ink-3);stroke-width:1.2;fill:none}
+#demo-cd3 .cap{fill:var(--ink-2);font-size:12.5px}
+#demo-cd3 .capw{fill:var(--warn);font-size:12.5px}
+#demo-cd3 .ab,#demo-cd3 .only-t,#demo-cd3 .only-nk{display:none}
+#demo-cd3.cell-t .only-t{display:inline}
+#demo-cd3.cell-nk .only-nk{display:inline}
+#demo-cd3.cell-t.m-flow .ab-flow-t{display:inline}
+#demo-cd3.cell-nk.m-flow .ab-flow-nk{display:inline}
+#demo-cd3.cell-t.m-permea .ab-in-t,#demo-cd3.cell-t.m-ihc .ab-in-t{display:inline}
+#demo-cd3.cell-nk.m-permea .ab-in-nk,#demo-cd3.cell-nk.m-ihc .ab-in-nk{display:inline}
+#demo-cd3.m-permea .membrane,#demo-cd3.m-ihc .membrane{stroke-dasharray:7 7}
+@media (max-width:560px){
+  .mod{padding:18px 15px 16px}
+  .page{padding:0 13px 60px}
+}
+</style>
+<style id="recording-agent-mobile-safety">
+/* Component-name-agnostic mobile safety net.
+   Structural guarantees are expressed against CSS Grid/Flex behaviour and
+   generic attribute hooks rather than a fixed class vocabulary, so generating
+   models may invent component names freely for any recording type. */
+*, *::before, *::after { box-sizing: border-box; }
+html { width: 100%; min-width: 0; -webkit-text-size-adjust: 100%; text-size-adjust: 100%; }
+body { width: 100%; min-width: 0; margin: 0; overflow-wrap: break-word; }
+main, header, footer, nav, section, article, aside, figure, div, ul, ol, li, dl, dd, details { min-width: 0; }
+img, picture, video, canvas, svg { display: block; max-width: 100%; height: auto; }
+pre, code, kbd, samp { max-width: 100%; overflow-wrap: anywhere; word-break: break-word; }
+h1, h2, h3, h4, h5, h6, p, li, td, th, dt, dd, blockquote, figcaption { overflow-wrap: anywhere; }
+input, textarea, select, button { max-width: 100%; font: inherit; }
+/* Any table gets a scroll container by intent or by generic hook. */
+.table-scroll, .table-wrap, .matrix-wrap, [data-table-scroll], [data-scroll-x] {
+  max-width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch;
+}
+.table-scroll > table, .table-wrap > table, .matrix-wrap > table,
+[data-table-scroll] > table, [data-scroll-x] > table { margin: 0; }
+/* Numbered step rows: keep body copy out of the counter track. */
+.step-item, [data-step-item] { grid-template-columns: 32px minmax(0, 1fr) !important; }
+.step-item::before, [data-step-item]::before { grid-column: 1 !important; grid-row: 1 !important; }
+.step-item > :empty, [data-step-item] > :empty { display: none !important; }
+.step-item > *, [data-step-item] > * { grid-column: 2 !important; min-width: 0 !important; }
+.data-value, .metric-value, [data-value] { max-width: 100%; font-variant-numeric: tabular-nums; }
+/* A single surviving child of ANY grid spans the full row. Applied to every
+   element that declares a grid, so unknown component names are covered too. */
+[class*="grid"] > :only-child,
+[class*="board"] > :only-child,
+[class*="cluster"] > :only-child,
+[class*="row"] > :only-child,
+[class*="split"] > :only-child,
+[class*="cols"] > :only-child,
+[class*="columns"] > :only-child,
+[class*="layout"] > :only-child,
+[class*="panel"] > :only-child,
+[data-grid] > :only-child,
+[data-cols] > :only-child {
+  grid-column: 1 / -1 !important;
+  width: 100% !important;
+}
+@media (max-width: 600px) {
+  body { font-size: 14.5px !important; line-height: 1.62 !important; }
+  :where(body > main, body > .report-shell, body > .report, body > .container, body > [data-shell]) {
+    width: calc(100% - 40px) !important;
+    max-width: 100% !important;
+    margin-inline: auto !important;
+  }
+  h1 { font-size: 29px !important; line-height: 1.22 !important; letter-spacing: 0 !important; }
+  h2 { font-size: 22px !important; line-height: 1.3 !important; letter-spacing: 0 !important; }
+  h3 { font-size: 16px !important; line-height: 1.42 !important; letter-spacing: 0 !important; }
+  /* Generic collapse: every multi-column grid becomes single column unless it
+     explicitly opts into staying paired (data-keep-columns) or is a table. */
+  [class*="grid"]:not([data-keep-columns]),
+  [class*="board"]:not([data-keep-columns]),
+  [class*="split"]:not([data-keep-columns]),
+  [class*="cols"]:not([data-keep-columns]),
+  [class*="columns"]:not([data-keep-columns]),
+  [class*="layout"]:not([data-keep-columns]),
+  [data-grid]:not([data-keep-columns]) {
+    grid-template-columns: minmax(0, 1fr) !important;
+  }
+  /* Compact numeric clusters may stay two-up, but a trailing odd card must
+     span both columns so no empty half-row is left on narrow screens. */
+  [data-keep-columns] { grid-template-columns: repeat(2, minmax(0, 1fr)) !important; }
+  [data-keep-columns] > :last-child:nth-child(odd) { grid-column: 1 / -1 !important; }
+  [data-span-all], [data-value-kind="formula"], [data-value-kind="range"] { grid-column: 1 / -1 !important; }
+  /* Horizontal flows become vertical. */
+  [class*="flow"], [class*="chain"], [class*="timeline"] { flex-direction: column !important; }
+  [class*="arrow"] { transform: rotate(90deg); min-height: 16px !important; }
+  table { font-size: 12.5px; }
+  th, td { padding: 9px 8px !important; }
+  nav { max-width: 100%; }
+  nav[data-scrollable] { overflow-x: auto; overscroll-behavior-inline: contain; scrollbar-width: thin; }
+  button, summary, [role="button"] { min-width: 44px; min-height: 44px; }
+  nav a { display: inline-flex; min-width: 44px; min-height: 44px; padding: 6px 10px !important; align-items: center; justify-content: center; font-size: 12.5px !important; }
+}
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { scroll-behavior: auto !important; animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important; }
+}
+</style>
+<style id="recording-agent-first-viewport-safety">
+body > :first-child { margin-top: 0 !important; }
+:where(body, body > main, [class*="shell"], [class*="container"]) > :where(
+  [class*="hero"], [class*="cover"], [data-hero]
+):first-child {
+  min-height: auto !important;
+  max-height: none !important;
+  margin-top: 0 !important;
+  padding-top: min(40px, 8vw) !important;
+}
+@media (max-width: 600px) {
+  :where(body, body > main, [class*="shell"], [class*="container"]) > :where(
+    [class*="hero"], [class*="cover"], [data-hero]
+  ):first-child { padding-top: 20px !important; }
+}
+</style>
+<style>article:nth-of-type(8) figure > svg text{}text.tx3[data-ax-label]{y:182}</style></head>
+<body>
+<div class="topline"></div>
+<main class="page">
+<header class="hero">
+<div class="kicker">病理学笔记 · 淋巴组织肿瘤（承接上节）</div>
+<h1>淋巴瘤病理：NK/T、浆细胞与霍奇金</h1>
+<p class="lead">先用 Ann Arbor 分期打底，再依次讲结外NK/T细胞淋巴瘤、浆细胞肿瘤，最后是本课重点——霍奇金淋巴瘤的形态、分型与免疫表型。</p>
+<nav class="nav">
+<a href="#p1">总览与分期</a>
+<a href="#p2">结外NK/T淋巴瘤</a>
+<a href="#p3">浆细胞肿瘤</a>
+<a href="#p4">霍奇金淋巴瘤</a>
+</nav>
+</header>
+<div class="part" id="p1">
+<span class="part-no">PART 1</span>
+<h2>总览与分期</h2>
+<span class="part-line"></span>
+</div>
+<article class="mod">
+<h3>T细胞淋巴瘤概况与通用分期</h3>
+<p>T细胞淋巴瘤在淋巴瘤总体中<b>占比较小</b>，但<strong>类型繁多、异质性强</strong>，总体预后比B细胞淋巴瘤<strong>差</strong>。非霍奇金淋巴瘤涵盖B、T、NK等不同分化阶段的细胞来源，<b>结外受累常见</b>。</p>
+<p>分期与B细胞淋巴瘤相同，都用 <b>Ann Arbor 分期</b>：</p>
+<figure data-visual-id="staging-map" data-visual-relation="按受累淋巴结区与结外器官分Ⅰ–Ⅳ期，膈肌为Ⅱ/Ⅲ分界，骨髓或肝受累即Ⅳ期" data-visual-source="第一期是单个淋巴结或单个结外器官部位受累……弥漫或扩散累及一个或多个结外器官，包括骨髓和肝脏" data-visual-title="Ann Arbor Ⅰ–Ⅳ期受累范围示意" data-visual-type="分期示意图（SVG）">
+<svg aria-label="Ann Arbor分期一至四期受累范围示意" role="img" viewBox="0 0 360 548">
+<!-- Ⅰ期 -->
+<circle class="s-soft" cx="26" cy="68" r="17" style="stroke:var(--accent);stroke-width:1.5"></circle>
+<text class="txa" font-size="16" font-weight="700" text-anchor="middle" x="26" y="74">Ⅰ</text>
+<rect class="s-surface2" height="104" rx="12" style="stroke:var(--border);stroke-width:1.5" width="92" x="54" y="14"></rect>
+<line class="st-i3" stroke-dasharray="5 4" stroke-width="1.5" x1="46" x2="154" y1="68" y2="68"></line>
+<text class="tx3" font-size="11" x="158" y="72">膈</text>
+<text class="tx3" font-size="11" text-anchor="middle" x="100" y="40">膈上</text>
+<text class="tx3" font-size="11" text-anchor="middle" x="100" y="104">膈下</text>
+<circle class="s-acc" cx="88" cy="46" r="5"></circle>
+<text class="tx" font-size="16" font-weight="700" x="188" y="48">Ⅰ期</text>
+<text class="tx2" font-size="13" x="188" y="74">单个淋巴结区；</text>
+<text class="tx2" font-size="13" x="188" y="94">或单个结外器官受累</text>
+<!-- Ⅱ期 -->
+<circle class="s-soft" cx="26" cy="202" r="17" style="stroke:var(--accent);stroke-width:1.5"></circle>
+<text class="txa" font-size="16" font-weight="700" text-anchor="middle" x="26" y="208">Ⅱ</text>
+<rect class="s-surface2" height="104" rx="12" style="stroke:var(--border);stroke-width:1.5" width="92" x="54" y="148"></rect>
+<line class="st-i3" stroke-dasharray="5 4" stroke-width="1.5" x1="46" x2="154" y1="202" y2="202"></line>
+<text class="tx3" font-size="11" x="158" y="206">膈</text>
+<circle class="s-acc" cx="86" cy="184" r="5"></circle>
+<circle class="s-acc" cx="118" cy="196" r="5"></circle>
+<text class="tx" font-size="16" font-weight="700" x="188" y="182">Ⅱ期</text>
+<text class="tx2" font-size="13" x="188" y="208">膈同侧≥2个淋巴结区；</text>
+<text class="tx2" font-size="13" x="188" y="228">或＋邻近结外器官</text>
+<!-- Ⅲ期 -->
+<circle class="s-soft" cx="26" cy="336" r="17" style="stroke:var(--accent);stroke-width:1.5"></circle>
+<text class="txa" font-size="16" font-weight="700" text-anchor="middle" x="26" y="342">Ⅲ</text>
+<rect class="s-surface2" height="104" rx="12" style="stroke:var(--border);stroke-width:1.5" width="92" x="54" y="282"></rect>
+<line class="st-i3" stroke-dasharray="5 4" stroke-width="1.5" x1="46" x2="154" y1="336" y2="336"></line>
+<text class="tx3" font-size="11" x="158" y="340">膈</text>
+<circle class="s-acc" cx="86" cy="318" r="5"></circle>
+<circle class="s-acc" cx="118" cy="330" r="5"></circle>
+<circle class="s-acc" cx="86" cy="362" r="5"></circle>
+<circle class="s-acc" cx="118" cy="372" r="5"></circle>
+<ellipse class="s-warn" cx="136" cy="372" opacity=".9" rx="7" ry="10"></ellipse>
+<text class="txw" font-size="10.5" text-anchor="middle" x="136" y="390">脾</text>
+<text class="tx" font-size="16" font-weight="700" x="188" y="316">Ⅲ期</text>
+<text class="tx2" font-size="13" x="188" y="342">膈两侧淋巴结区受累，</text>
+<text class="tx2" font-size="13" x="188" y="362">可伴脾或结外器官</text>
+<!-- Ⅳ期 -->
+<circle class="s-soft" cx="26" cy="470" r="17" style="stroke:var(--warn);stroke-width:1.5"></circle>
+<text class="txw" font-size="16" font-weight="700" text-anchor="middle" x="26" y="476">Ⅳ</text>
+<rect class="s-surface2" height="104" rx="12" style="stroke:var(--border);stroke-width:1.5" width="92" x="54" y="416"></rect>
+<line class="st-i3" stroke-dasharray="5 4" stroke-width="1.5" x1="46" x2="154" y1="470" y2="470"></line>
+<text class="tx3" font-size="11" x="158" y="474">膈</text>
+<circle class="s-acc" cx="86" cy="452" r="5"></circle>
+<circle class="s-acc" cx="118" cy="462" r="5"></circle>
+<circle class="s-acc" cx="86" cy="488" r="5"></circle>
+<circle class="s-acc" cx="118" cy="498" r="5"></circle>
+<g class="s-warn">
+<rect height="5" rx="2.5" width="20" x="66" y="512"></rect>
+<circle cx="66" cy="514.5" r="4"></circle>
+<circle cx="86" cy="514.5" r="4"></circle>
+<path d="M108,512 q12,-8 24,-2 q5,5 -3,9 q-13,5 -19,-1 q-3,-3 -2,-6 z"></path>
+</g>
+<text class="txw" font-size="10" text-anchor="middle" x="76" y="528">骨髓</text>
+<text class="txw" font-size="10" text-anchor="middle" x="124" y="528">肝</text>
+<text class="txw" font-size="16" font-weight="700" x="188" y="450">Ⅳ期（弥漫播散）</text>
+<text class="tx2" font-size="13" x="188" y="476">弥漫累及≥1个结外器官：</text>
+<text class="tx2" font-size="13" x="188" y="496">包括骨髓和肝</text>
+</svg>
+<figcaption>膈肌是Ⅱ与Ⅲ的位置分界；脾受累仍可属Ⅲ期，骨髓或肝受累即为Ⅳ期。</figcaption>
+</figure>
+<div class="note warn"><span class="tag">最常考</span>累及<strong>骨髓或肝即Ⅳ期</strong>——两者是血行播散的标志，一旦受累就不再是局部病变，也是最容易忘的一条。</div>
+</article>
+<div class="part" id="p2">
+<span class="part-no">PART 2</span>
+<h2>结外NK/T细胞淋巴瘤</h2>
+<span class="part-line"></span>
+</div>
+<article class="mod">
+<h3>好发部位与临床行为</h3>
+<p>好发于<b>40岁前后</b>的中年人，<strong>男性</strong>为主；绝大多数原发于<strong>结外</strong>，最常见<b>鼻腔及面中线</b>（旧称“致死性中线肉芽肿”），也可累及<b>皮肤、胃肠道、睾丸</b>。</p>
+<p>肿瘤<strong>侵袭性强、破坏力大、预后很差</strong>；病因是<strong>EB病毒感染</strong>。镜下肿瘤细胞呈多形性（小、中、大细胞混合、不规则），常伴明显坏死，呈<strong>血管中心性、血管破坏性</strong>浸润。</p>
+<figure data-visual-id="enktl-sites" data-visual-relation="绝大多数原发于结外，鼻腔及面中线最常见，也可累及皮肤、胃肠道、睾丸" data-visual-source="中介部位在结外……最常见的是鼻腔及面中线，旧称为致死性中线肉芽肿，也可以累积皮肤、胃肠道和睾丸" data-visual-title="结外NK/T淋巴瘤好发部位" data-visual-type="部位示意图（SVG）">
+<svg aria-label="结外NK/T细胞淋巴瘤好发部位示意" role="img" viewBox="0 0 360 400">
+<circle class="s-surface2" cx="175" cy="62" r="32" style="stroke:var(--border);stroke-width:1.5"></circle>
+<circle class="s-pos" cx="165" cy="54" opacity=".5" r="2"></circle>
+<circle class="s-pos" cx="185" cy="54" opacity=".5" r="2"></circle>
+<rect class="s-surface2" height="14" style="stroke:var(--border);stroke-width:1.2" width="16" x="167" y="88"></rect>
+<rect class="s-surface2" height="20" rx="8" style="stroke:var(--border);stroke-width:1.2" width="72" x="139" y="242"></rect>
+<rect class="s-surface2" height="148" rx="18" style="stroke:var(--border);stroke-width:1.5" width="84" x="133" y="98"></rect>
+<rect class="s-surface2" height="112" rx="8" style="stroke:var(--border);stroke-width:1.5" width="17" x="112" y="106"></rect>
+<rect class="s-surface2" height="112" rx="8" style="stroke:var(--border);stroke-width:1.5" width="17" x="221" y="106"></rect>
+<rect class="s-surface2" height="120" rx="10" style="stroke:var(--border);stroke-width:1.5" width="26" x="143" y="258"></rect>
+<rect class="s-surface2" height="120" rx="10" style="stroke:var(--border);stroke-width:1.5" width="26" x="181" y="258"></rect>
+<!-- 高亮：面中线与鼻腔 -->
+<line class="st-warn" stroke-dasharray="3 3" stroke-width="1.3" x1="175" x2="175" y1="36" y2="90"></line>
+<path class="s-warn" d="M175,58 l-8,16 h16 z" opacity=".9"></path>
+<!-- 高亮：胃肠道 -->
+<path class="s-acc" d="M168,158 c-9,3 -12,15 -4,22 c9,7 24,4 26,-5 c1,-7 -7,-7 -10,-11 c-3,-4 -5,-8 -12,-6 z" opacity=".8"></path>
+<!-- 高亮：睾丸 -->
+<circle class="s-acc" cx="171" cy="316" opacity=".8" r="4.5"></circle>
+<circle class="s-acc" cx="179" cy="316" opacity=".8" r="4.5"></circle>
+<!-- 高亮：皮肤 -->
+<ellipse cx="120.5" cy="170" rx="16" ry="30" style="fill:var(--accent);fill-opacity:.12;stroke:var(--accent);stroke-width:1.5;stroke-dasharray:4 3"></ellipse>
+<!-- 标注 -->
+<line class="st-i3" stroke-width="1.2" x1="190" x2="246" y1="62" y2="62"></line>
+<circle class="s-acc" cx="246" cy="62" r="2"></circle>
+<text class="txw" font-size="14" font-weight="700" x="252" y="66">鼻腔及面中线</text>
+<text class="txw" font-size="12" x="252" y="84">最常见</text>
+<line class="st-i3" stroke-width="1.2" x1="196" x2="246" y1="168" y2="168"></line>
+<circle class="s-acc" cx="246" cy="168" r="2"></circle>
+<text class="tx" font-size="14" font-weight="700" x="252" y="172">胃肠道</text>
+<line class="st-i3" stroke-width="1.2" x1="185" x2="246" y1="316" y2="316"></line>
+<circle class="s-acc" cx="246" cy="316" r="2"></circle>
+<text class="tx" font-size="14" font-weight="700" x="252" y="320">睾丸</text>
+<text class="tx" font-size="14" font-weight="700" text-anchor="end" x="60" y="174">皮肤</text>
+<line class="st-i3" stroke-width="1.2" x1="63" x2="128" y1="170" y2="170"></line>
+<circle class="s-acc" cx="130" cy="170" r="2"></circle>
+</svg>
+</figure>
+</article>
+<article class="mod">
+<h3>CD3是什么：TCR的信号转导搭档</h3>
+<p>CD3不是单一分子，而是由<strong>多条肽链组成的跨膜复合物</strong>，与TCR（αβ或γδ链）<strong>非共价结合</strong>，把TCR识别抗原的信号传入胞内；<b>胞内段带ITAM基序</b>（免疫受体酪氨酸激活基序），专门负责传递信号。</p>
+<div class="note"><span class="tag">关键点</span><strong>ζ链胞外区极短</strong>，抗体很难在活细胞表面识别它——这正是后面“表面CD3测不到”的根源。</div>
+<figure data-visual-id="cd3-tcr-complex" data-visual-relation="CD3多肽链跨膜复合物与TCR非共价结合，胞内段ITAM传信号；ζ链胞外极短，表面抗体难以识别" data-visual-source="CD3并非单一分子，而是由多条肽链组成的跨膜复合物，与TCR……非共价结合，胞内段带有ITAM……专门用于传递信号" data-visual-title="CD3–TCR复合物结构" data-visual-type="结构示意图（SVG）">
+<svg aria-label="CD3-TCR复合物结构示意" role="img" viewBox="0 0 360 332">
+<text class="tx3" font-size="14" x="18" y="44">胞外</text>
+<text class="tx3" font-size="14" x="18" y="196">胞浆</text>
+<!-- 膜 -->
+<rect class="s-surface2" height="18" rx="9" style="stroke:var(--border);stroke-width:1.5" width="320" x="20" y="142"></rect>
+<!-- TCR 括注 -->
+<line class="st-acc" stroke-width="1.5" x1="170" x2="230" y1="42" y2="42"></line>
+<text class="txa" font-size="13.5" font-weight="700" text-anchor="middle" x="200" y="32">TCR（αβ 或 γδ）</text>
+<!-- ζ 链标注 -->
+<text class="txw" font-size="14" font-weight="700" x="20" y="68">ζ链胞外极短</text>
+<text class="tx2" font-size="12.5" x="20" y="87">活细胞表面抗体难以识别</text>
+<line class="leader" stroke-width="1.2" x1="36" x2="46" y1="95" y2="114"></line>
+<!-- 肽链 -->
+<rect class="s-warn" height="122" rx="6" width="13" x="37.5" y="130"></rect>
+<rect class="s-warn" height="122" rx="6" width="13" x="55.5" y="130"></rect>
+<rect class="s-pos" height="188" opacity=".75" rx="6" width="13" x="97.5" y="64"></rect>
+<rect class="s-pos" height="188" rx="6" width="13" x="125.5" y="64"></rect>
+<rect class="s-acc" height="188" opacity=".85" rx="6" width="13" x="171.5" y="64"></rect>
+<rect class="s-acc" height="188" opacity=".85" rx="6" width="13" x="215.5" y="64"></rect>
+<rect class="s-pos" height="188" opacity=".75" rx="6" width="13" x="261.5" y="64"></rect>
+<rect class="s-pos" height="188" rx="6" width="13" x="289.5" y="64"></rect>
+<rect class="s-warn" height="5" rx="2" width="10" x="309" y="166"></rect>
+<text class="txw" font-size="14" font-weight="700" text-anchor="middle" x="44" y="122">ζ</text>
+<text class="txw" font-size="14" font-weight="700" text-anchor="middle" x="62" y="122">ζ</text>
+<text class="txp" font-size="15" font-weight="700" text-anchor="middle" x="104" y="54">γ</text>
+<text class="txp" font-size="15" font-weight="700" text-anchor="middle" x="132" y="54">ε</text>
+<text class="txa" font-size="15" font-weight="700" text-anchor="middle" x="178" y="54">β</text>
+<text class="txa" font-size="15" font-weight="700" text-anchor="middle" x="222" y="54">α</text>
+<text class="txp" font-size="15" font-weight="700" text-anchor="middle" x="268" y="54">δ</text>
+<text class="txp" font-size="15" font-weight="700" text-anchor="middle" x="296" y="54">ε</text>
+<!-- 非共价结合虚线 -->
+<line class="st-i3" stroke-dasharray="3 3" stroke-width="1.2" x1="141" x2="168" y1="92" y2="92"></line>
+<line class="st-i3" stroke-dasharray="3 3" stroke-width="1.2" x1="232" x2="258" y1="92" y2="92"></line>
+<!-- ITAM -->
+<circle class="s-warn" cx="104" cy="186" r="3.5"></circle>
+<circle class="s-warn" cx="132" cy="186" r="3.5"></circle>
+<circle class="s-warn" cx="268" cy="186" r="3.5"></circle>
+<circle class="s-warn" cx="296" cy="186" r="3.5"></circle>
+<circle class="s-warn" cx="44" cy="174" r="3.5"></circle><circle class="s-warn" cx="44" cy="190" r="3.5"></circle><circle class="s-warn" cx="44" cy="206" r="3.5"></circle>
+<circle class="s-warn" cx="62" cy="174" r="3.5"></circle><circle class="s-warn" cx="62" cy="190" r="3.5"></circle><circle class="s-warn" cx="62" cy="206" r="3.5"></circle>
+<rect class="st-acc" height="98" rx="8" stroke-dasharray="5 4" stroke-width="1.3" width="302" x="30" y="168"></rect>
+<text class="tx2" font-size="13.5" text-anchor="middle" x="181" y="286">CD3胞内段ITAM：把抗原识别信号传入胞内</text>
+<!-- 图例 -->
+<rect class="s-acc" height="14" rx="3" width="14" x="20" y="306"></rect>
+<text class="tx2" font-size="12.5" x="40" y="317">TCR 链</text>
+<rect class="s-pos" height="14" rx="3" width="14" x="110" y="306"></rect>
+<text class="tx2" font-size="12.5" x="130" y="317">CD3 γ/δ/ε</text>
+<rect class="s-warn" height="14" rx="3" width="14" x="232" y="306"></rect>
+<text class="tx2" font-size="12.5" x="252" y="317">CD3 ζ</text>
+</svg>
+</figure>
+</article>
+<article class="mod">
+<h3>“两种CD3”：检测场景决定结果</h3>
+<p><strong>表面CD3的检测，依赖完整CD3复合体暴露在膜上</strong>；复合体装配失败或缺失时，膜上测不到信号——<b>胞浆里造出了ζ，不等于装到了膜上</b>。因此CD3有两个检测场景：</p>
+<ul>
+<li><strong>流式（不破膜）</strong>：只识别<strong>表面</strong>的完整CD3复合物；</li>
+<li><strong>免疫组化／破膜流式</strong>：可测到<strong>胞浆</strong>内的CD3ε/ζ。</li>
+</ul>
+<p><b>NK细胞在胞浆中表达CD3ε/ζ</b>——免疫组化能染出来，不破膜的流式则测不出。</p>
+<figure data-visual-id="cd3-detection-demo" data-visual-relation="流式只识别膜上完整CD3复合体；组化与破膜流式可测胞浆CD3ε/ζ；NK细胞胞浆阳性、表面流式阴性" data-visual-source="流式细胞术只识别表面的CD3复合物，免疫组化可以检测到胞内的CD3……NK细胞也表达CD3……在胞浆里面" data-visual-title="CD3检测场景：流式与组化对比" data-visual-type="交互演示（HTML/JS）">
+<div class="demo cell-t m-flow" id="demo-cd3">
+<p class="demo-hint">点击切换细胞与检测方法，观察抗体能否“够到”CD3。</p>
+<div aria-label="选择细胞类型" class="seg" role="group">
+<span class="seg-label">细胞</span>
+<button aria-pressed="true" data-cell="t" type="button">T 细胞</button>
+<button aria-pressed="false" data-cell="nk" type="button">NK 细胞</button>
+</div>
+<div aria-label="选择检测方法" class="seg" role="group">
+<span class="seg-label">检测方法</span>
+<button aria-pressed="true" data-method="flow" type="button">流式 · 表面染色</button>
+<button aria-pressed="false" data-method="permea" type="button">破膜流式 · 胞内染色</button>
+<button aria-pressed="false" data-method="ihc" type="button">免疫组化</button>
+</div>
+<div class="demo-stage">
+<div class="cellwrap">
+<svg aria-label="细胞与抗体结合示意" role="img" viewBox="0 0 320 250">
+<defs>
+<g id="abY"><path d="M0,7 L0,-1 M0,-1 L-6,-9 M0,-1 L6,-9"></path></g>
+</defs>
+<ellipse class="membrane" cx="160" cy="125" rx="118" ry="98"></ellipse>
+<ellipse class="nucfill" cx="160" cy="108" rx="46" ry="40"></ellipse>
+<!-- T细胞：膜表面CD3复合体 -->
+<g class="only-t">
+<g transform="translate(57.8,76) rotate(-60)"><rect class="s-comp" height="18" rx="2.5" width="5" x="-2.5" y="-9"></rect></g>
+<g transform="translate(101,40) rotate(-30)"><rect class="s-comp" height="18" rx="2.5" width="5" x="-2.5" y="-9"></rect></g>
+<g transform="translate(160,27)"><rect class="s-comp" height="18" rx="2.5" width="5" x="-2.5" y="-9"></rect></g>
+<g transform="translate(219,40) rotate(30)"><rect class="s-comp" height="18" rx="2.5" width="5" x="-2.5" y="-9"></rect></g>
+<g transform="translate(262.2,76) rotate(60)"><rect class="s-comp" height="18" rx="2.5" width="5" x="-2.5" y="-9"></rect></g>
+</g>
+<!-- T细胞：胞浆ζ（已装到膜上为主） -->
+<g class="only-t">
+<circle class="zeta" cx="118" cy="185" r="4"></circle>
+<circle class="zeta" cx="202" cy="185" r="4"></circle>
+<circle class="zeta" cx="160" cy="208" r="4"></circle>
+</g>
+<!-- NK细胞：胞浆ζ/ε，膜上无复合体 -->
+<g class="only-nk">
+<circle class="zeta" cx="95" cy="150" r="4"></circle>
+<circle class="zeta" cx="120" cy="190" r="4"></circle>
+<circle class="zeta" cx="200" cy="190" r="4"></circle>
+<circle class="zeta" cx="230" cy="150" r="4"></circle>
+<circle class="zeta" cx="160" cy="212" r="4"></circle>
+<circle class="zeta" cx="110" cy="60" r="4"></circle>
+</g>
+<!-- 抗体 -->
+<g class="ab ab-flow-t">
+<use href="#abY" transform="translate(45.7,69) rotate(120)" xlink:href="#abY"></use>
+<use href="#abY" transform="translate(94,27.9) rotate(150)" xlink:href="#abY"></use>
+<use href="#abY" transform="translate(160,13) rotate(180)" xlink:href="#abY"></use>
+<use href="#abY" transform="translate(226,27.9) rotate(210)" xlink:href="#abY"></use>
+<use href="#abY" transform="translate(274.3,69) rotate(240)" xlink:href="#abY"></use>
+</g>
+<g class="ab ab-flow-nk">
+<use href="#abY" transform="translate(70,30) rotate(-15)" xlink:href="#abY"></use>
+<use href="#abY" transform="translate(250,30) rotate(12)" xlink:href="#abY"></use>
+<use href="#abY" transform="translate(288,100) rotate(40)" xlink:href="#abY"></use>
+</g>
+<g class="ab ab-in-t">
+<use href="#abY" transform="translate(118,177) rotate(180)" xlink:href="#abY"></use>
+<use href="#abY" transform="translate(202,177) rotate(180)" xlink:href="#abY"></use>
+<use href="#abY" transform="translate(160,200) rotate(180)" xlink:href="#abY"></use>
+</g>
+<g class="ab ab-in-nk">
+<use href="#abY" transform="translate(95,142) rotate(180)" xlink:href="#abY"></use>
+<use href="#abY" transform="translate(120,182) rotate(180)" xlink:href="#abY"></use>
+<use href="#abY" transform="translate(200,182) rotate(180)" xlink:href="#abY"></use>
+<use href="#abY" transform="translate(230,142) rotate(180)" xlink:href="#abY"></use>
+<use href="#abY" transform="translate(160,204) rotate(180)" xlink:href="#abY"></use>
+<use href="#abY" transform="translate(110,52) rotate(180)" xlink:href="#abY"></use>
+</g>
+<text class="cap only-t" text-anchor="middle" x="160" y="243">T细胞：CD3复合体装在膜上</text>
+<text class="capw only-nk" text-anchor="middle" x="160" y="243">NK细胞：CD3ε/ζ在胞浆，膜上无完整复合体</text>
+</svg>
+</div>
+<div class="demo-result">
+<span class="result-badge p" id="demo-badge">阳性</span>
+<p id="demo-text">T细胞膜上有完整的CD3复合体，抗体可直接结合——表面CD3阳性。</p>
+</div>
+</div>
+</div>
+</figure>
+</article>
+<article class="mod">
+<h3>免疫表型与诊断组合</h3>
+<figure data-visual-id="enktl-marker-panel" data-visual-relation="CD2、胞浆CD3ε、CD56、CD16、细胞毒蛋白与EBER阳性；CD20阴性，CD5/CD7常阴用于与T细胞淋巴瘤鉴别" data-visual-source="CD5，16是NK细胞的阳性标记，是关键标记……细胞毒颗粒TIA-1……CD20是阴性……EB病毒原位检测是阳性……CD5和CD7常常是阴性" data-visual-title="结外NK/T免疫表型组合" data-visual-type="标志组合图示（HTML）">
+<div class="mgrid">
+<div class="mcard"><div class="mk">CD56<span class="bd bd-p">＋</span></div><div class="mv">NK细胞的关键标记</div></div>
+<div class="mcard"><div class="mk">CD16<span class="bd bd-p">＋</span></div><div class="mv">NK细胞阳性标记</div></div>
+<div class="mcard"><div class="mk">CD2<span class="bd bd-p">＋</span></div><div class="mv">NK与T细胞共有的阳性标记</div></div>
+<div class="mcard"><div class="mk">胞浆CD3ε<span class="bd bd-p">＋</span></div><div class="mv">组化可测，表面流式测不出</div></div>
+<div class="mcard"><div class="mk">细胞毒蛋白<span class="bd bd-p">＋</span></div><div class="mv">TIA-1、GrB、穿孔素——有细胞毒性</div></div>
+<div class="mcard"><div class="mk">EBER（EBV原位）<span class="bd bd-p">＋</span></div><div class="mv">诊断所需</div></div>
+<div class="mcard"><div class="mk">CD20<span class="bd bd-n">−</span></div><div class="mv">是T/NK细胞，不是B细胞</div></div>
+<div class="mcard"><div class="mk">CD5 / CD7<span class="bd bd-n">常阴</span></div><div class="mv">与T细胞淋巴瘤鉴别的关键</div></div>
+</div>
+</figure>
+<p>诊断组合：<strong>鼻腔破坏性病变 ＋ 胞浆CD3ε＋、CD56＋、EBER＋</strong>，即支持结外NK/T细胞淋巴瘤。</p>
+<div class="note"><span class="tag">理解</span>ENKTL是<strong>以NK细胞为主体、细胞毒性T细胞为次</strong>的混合性肿瘤。<strong>CD5/CD7常阴性</strong>正是与T细胞淋巴瘤鉴别的关键——阴性<b>不等于没有T细胞成分</b>。</div>
+</article>
+<div class="part" id="p3">
+<span class="part-no">PART 3</span>
+<h2>浆细胞肿瘤</h2>
+<span class="part-line"></span>
+</div>
+<article class="mod">
+<h3>从孤立浆细胞瘤到多发性骨髓瘤</h3>
+<p>浆细胞肿瘤是<strong>终末分化B细胞</strong>的肿瘤。<b>多发性骨髓瘤（MM）</b>为骨髓内<strong>多灶性浆细胞克隆性增生</strong>，分泌<strong>单克隆免疫球蛋白</strong>，临床表现为 <strong>CRAB</strong> 四联：</p>
+<figure data-visual-id="crab-mnemonic" data-visual-relation="C高钙血症、R肾功能损害、A贫血、B骨痛，四类表现对应CRAB" data-visual-source="表现为CRAB……C就是高钙血症，R就是肾功能损害，A就是贫血，B就是骨痛" data-visual-title="多发性骨髓瘤CRAB四联" data-visual-type="记忆图示（HTML）">
+<div class="crab">
+<div class="crab-t"><b>C</b><span>高钙血症</span></div>
+<div class="crab-t"><b>R</b><span>肾功能损害</span></div>
+<div class="crab-t"><b>A</b><span>贫血</span></div>
+<div class="crab-t"><b>B</b><span>骨痛</span></div>
+</div>
+<figcaption>CRAB——多发性骨髓瘤的四大表现。</figcaption>
+</figure>
+<ul>
+<li><b>孤立性浆细胞瘤</b>：单个骨或骨外部位，<strong>可进展为多发性骨髓瘤</strong>；</li>
+<li><b>髓外浆细胞瘤</b>：发生于骨髓外，多见于<strong>上呼吸道、上消化道</strong>；</li>
+<li><b>年龄</b>：基本不见于儿童，几乎所有病例在<strong>40岁以上</strong>。</li>
+</ul>
+<p class="sub">常用标志</p>
+<div class="chips">
+<span class="chip"><b>CD138</b>＋，最为特异</span>
+<span class="chip"><b>MUM1</b>＋（生发中心后标记）</span>
+<span class="chip"><b>CD20</b> 常阴——分化后失去B细胞标记</span>
+<span class="chip">轻链 <b>κ∶λ</b> 单克隆限制性</span>
+</div>
+</article>
+<div class="part" id="p4">
+<span class="part-no">PART 4</span>
+<h2>霍奇金淋巴瘤（重点）</h2>
+<span class="part-line"></span>
+</div>
+<article class="mod">
+<h3>特点：肿瘤细胞极少，背景是炎症</h3>
+<p>霍奇金淋巴瘤与所有非霍奇金淋巴瘤不同：真正的肿瘤细胞——<strong>R-S细胞及其变异型</strong>——只占病变组织的<strong>＜1%–5%</strong>，病变的大部分是<strong>反应性炎症细胞</strong>。</p>
+<p><strong>诊断难点不在肿瘤细胞多，而在少。</strong></p>
+<figure data-visual-id="hl-composition" data-visual-relation="肿瘤性R-S细胞及变异型仅占＜1%–5%，其余为反应性炎症细胞背景" data-visual-source="肿瘤细胞只占病变组织的极少部分，常只在小于1%~5%。而病变组织的大部分是反应性炎症细胞" data-visual-title="霍奇金病变组织构成" data-visual-type="比例图示（HTML）">
+<div aria-label="肿瘤细胞不足百分之五，其余为反应性炎症背景" class="comp" role="img">
+<div class="comp-tagline"><span class="comp-tag">肿瘤细胞（R-S及变异型）＜1%–5%</span></div>
+<div class="comp-bar"><i class="t"></i><i class="b"><span>反应性炎症细胞背景（约95%以上）</span></i></div>
+<div class="chips comp-chips">
+<span class="chip">淋巴细胞</span>
+<span class="chip">浆细胞</span>
+<span class="chip">嗜酸粒细胞</span>
+<span class="chip">组织细胞／纤维细胞</span>
+</div>
+</div>
+</figure>
+</article>
+<article class="mod">
+<h3>流行病学与临床表现</h3>
+<div class="stats">
+<span class="stat">约占全部淋巴瘤 <b>10%</b></span>
+<span class="stat">早期治愈率 <b>80%–90%</b></span>
+</div>
+<figure data-visual-id="hl-age-peaks" data-visual-relation="发病年龄呈双峰：第一峰20–30岁，第二峰55岁以后" data-visual-source="年龄分布呈双峰：第一峰在20~30岁。第二峰在55岁以后" data-visual-title="霍奇金发病年龄双峰" data-visual-type="趋势示意图（SVG）">
+<svg aria-label="发病年龄双峰曲线" role="img" viewBox="0 0 360 190">
+<line style="stroke:var(--border);stroke-width:1.5" x1="30" x2="340" y1="150" y2="150"></line>
+<line style="stroke:var(--border);stroke-width:1.5" x1="30" x2="30" y1="150" y2="40"></line>
+<text class="tx3" font-size="12" x="34" y="46">发病率</text>
+<text class="tx3" font-size="12" text-anchor="end" x="340" y="182">年龄（岁）</text>
+<text class="tx3" font-size="11" x="30" y="166">0</text>
+<text class="tx3" font-size="11" x="103" y="166">20</text>
+<text class="tx3" font-size="11" x="176" y="166">40</text>
+<text class="tx3" font-size="11" x="249" y="166">60</text>
+<text class="tx3" font-size="11" x="322" y="166">80</text>
+<path class="st-acc" d="M30,146 C70,140 92,68 121,64 C146,61 160,124 185,133 C210,142 226,74 249,69 C276,63 316,124 340,142" stroke-width="2.5"></path>
+<circle class="s-acc" cx="121" cy="64" r="5"></circle>
+<circle class="s-acc" cx="249" cy="69" r="5"></circle>
+<text class="tx" font-size="14" font-weight="700" text-anchor="middle" x="121" y="50">20–30岁</text>
+<text class="tx" font-size="14" font-weight="700" text-anchor="middle" x="249" y="55">55岁以后</text>
+</svg>
+</figure>
+<ul>
+<li>男性偏多，<b>结节硬化型则女性偏多</b>；发达国家多见，<b>经济条件较好</b>的人群发病率更高；相关病毒为 <strong>EBV</strong>；</li>
+<li>多起自<b>一个或一组淋巴结</b>：<strong>颈部最常见</strong>，其次纵隔、腋窝；结外器官受累相对较少，晚期可累及肝、脾、骨髓；</li>
+<li>病程相对缓慢，从原发部位逐渐累及附近淋巴结。</li>
+</ul>
+<div class="note"><span class="tag">B症状</span><strong>发热、盗汗、6个月内体重下降＞10%</strong>；可有瘙痒、<b>饮酒后淋巴结肿痛</b>。没有独立的“A症状”——<b>无B症状即记为A</b>，是互斥表达。总体预后较好，是<strong>可治愈恶性肿瘤的典范</strong>。</div>
+</article>
+<article class="mod">
+<h3>连续逐站扩散，决定治疗策略</h3>
+<figure data-visual-id="hl-spread" data-visual-relation="霍奇金沿淋巴管连续逐站扩散（可预测→放疗基础），非霍奇金跳跃式扩散（需系统化疗）" data-visual-source="沿着淋巴管连续逐站扩散，并不像非霍奇金淋巴瘤那样跳跃式扩散……治疗上必须化系统性的化疗" data-visual-title="HL与NHL扩散方式对比" data-visual-type="扩散示意图（SVG）">
+<svg aria-label="霍奇金与非霍奇金扩散方式对比" role="img" viewBox="0 0 360 254">
+<defs>
+<marker id="arrHl" markerHeight="7" markerWidth="7" orient="auto" refX="9" refY="5" viewBox="0 0 10 10"><path class="s-acc" d="M0,0L10,5L0,10z"></path></marker>
+</defs>
+<rect class="s-surface2" height="112" rx="12" style="stroke:var(--border-soft);stroke-width:1.5" width="344" x="8" y="6"></rect>
+<text class="tx" font-size="14.5" font-weight="700" x="22" y="32">霍奇金：沿淋巴管连续逐站扩散</text>
+<line class="st-acc" marker-end="url(#arrHl)" stroke-width="2" x1="76" x2="122" y1="86" y2="86"></line>
+<line class="st-acc" marker-end="url(#arrHl)" stroke-width="2" x1="148" x2="194" y1="86" y2="86"></line>
+<line class="st-acc" marker-end="url(#arrHl)" stroke-width="2" x1="220" x2="266" y1="86" y2="86"></line>
+<circle class="s-acc" cx="64" cy="86" r="8.5"></circle>
+<circle class="s-acc" cx="136" cy="86" r="8.5"></circle>
+<circle class="s-acc" cx="208" cy="86" r="8.5"></circle>
+<circle class="s-acc" cx="280" cy="86" r="8.5"></circle>
+<text class="tx2" font-size="11.5" text-anchor="middle" x="64" y="108">颈部</text>
+<text class="tx2" font-size="11.5" text-anchor="middle" x="136" y="108">纵隔</text>
+<text class="tx2" font-size="11.5" text-anchor="middle" x="208" y="108">腋窝</text>
+<text class="tx2" font-size="11.5" text-anchor="middle" x="280" y="108">继续逐站</text>
+<rect class="s-surface2" height="118" rx="12" style="stroke:var(--border-soft);stroke-width:1.5" width="344" x="8" y="126"></rect>
+<text class="tx" font-size="14.5" font-weight="700" x="22" y="152">非霍奇金：跳跃式扩散</text>
+<path class="st-acc" d="M69,192 C110,156 185,156 226,191" marker-end="url(#arrHl)" stroke-dasharray="6 5" stroke-width="2"></path>
+<text class="txa" font-size="12" font-weight="700" x="147" y="170">跳跃</text>
+<circle class="s-acc" cx="60" cy="200" r="8.5"></circle>
+<circle class="s-surface2" cx="118" cy="200" r="8.5" style="stroke:var(--border);stroke-width:1.5"></circle>
+<circle class="s-surface2" cx="176" cy="200" r="8.5" style="stroke:var(--border);stroke-width:1.5"></circle>
+<circle class="s-acc" cx="234" cy="200" r="8.5"></circle>
+<circle class="s-surface2" cx="292" cy="200" r="8.5" style="stroke:var(--border);stroke-width:1.5"></circle>
+<text class="tx2" font-size="11.5" text-anchor="middle" x="60" y="224">原发部位</text>
+<text class="tx2" font-size="11.5" text-anchor="middle" x="234" y="224">远处受累</text>
+</svg>
+</figure>
+<p>HL沿淋巴管<strong>连续逐站扩散</strong>，路径<strong>可预测</strong>——这正是能用<strong>放疗</strong>治疗的解剖学基础。NHL呈<strong>跳跃式</strong>、不可预测扩散，且结外受累常见，治疗必须<strong>系统性化疗</strong>。</p>
+</article>
+<article class="mod">
+<h3>R-S细胞与变异形态</h3>
+<p><strong>R-S细胞</strong>是诊断性细胞：<b>体积大、胞浆丰富</b>，双核或双叶核、两核<strong>面对面镜像排列</strong>，各有<strong>巨大嗜酸性核仁</strong>、核仁周围有光晕——形似<b>猫头鹰的眼睛</b>。</p>
+<figure data-visual-id="rs-variants" data-visual-relation="经典R-S为双核猫头鹰眼；变异型有霍奇金细胞、陷窝细胞、干尸细胞、爆米花细胞，对应不同亚型" data-visual-source="细胞体积大……两个核面对面排列……像猫头鹰的眼睛……爆米花细胞见于结节性淋巴细胞为主型" data-visual-title="R-S细胞及其变异形态" data-visual-type="细胞形态示意图（SVG组）">
+<div class="cells-grid">
+<figure class="cellcard">
+<svg aria-label="诊断性R-S细胞" role="img" viewBox="0 0 140 112">
+<ellipse class="cyto" cx="70" cy="58" rx="52" ry="37"></ellipse>
+<ellipse class="nuc" cx="52" cy="58" rx="15" ry="19" transform="rotate(14 52 58)"></ellipse>
+<ellipse class="nuc" cx="88" cy="58" rx="15" ry="19" transform="rotate(-14 88 58)"></ellipse>
+<circle class="halo" cx="57" cy="58" r="9.5"></circle>
+<circle class="halo" cx="83" cy="58" r="9.5"></circle>
+<circle class="dot" cx="57" cy="58" r="5.5"></circle>
+<circle class="dot" cx="83" cy="58" r="5.5"></circle>
+</svg>
+<figcaption><b>诊断性R-S细胞（猫头鹰眼）</b><span>双核镜像、巨大嗜酸核仁＋光晕</span></figcaption>
+</figure>
+<figure class="cellcard">
+<svg aria-label="霍奇金细胞" role="img" viewBox="0 0 140 112">
+<ellipse class="cyto" cx="70" cy="58" rx="50" ry="35"></ellipse>
+<ellipse class="nuc" cx="70" cy="58" rx="20" ry="23"></ellipse>
+<circle class="halo" cx="70" cy="60" r="10"></circle>
+<circle class="dot" cx="70" cy="60" r="6"></circle>
+</svg>
+<figcaption><b>霍奇金细胞</b><span>单核R-S，经典型中大量存在</span></figcaption>
+</figure>
+<figure class="cellcard">
+<svg aria-label="陷窝细胞" role="img" viewBox="0 0 140 112">
+<ellipse class="lac" cx="70" cy="58" rx="52" ry="36"></ellipse>
+<ellipse class="cyto" cx="70" cy="58" rx="30" ry="23"></ellipse>
+<ellipse class="nuc" cx="63" cy="56" rx="11" ry="13" transform="rotate(-18 63 56)"></ellipse>
+<ellipse class="nuc" cx="79" cy="62" rx="10" ry="12" transform="rotate(14 79 62)"></ellipse>
+<circle class="dot" cx="64" cy="56" r="3.5"></circle>
+<circle class="dot" cx="78" cy="62" r="3.5"></circle>
+</svg>
+<figcaption><b>陷窝细胞</b><span>甲醛固定后胞浆收缩、落入“陷窝”，核分叶｜结节硬化型</span></figcaption>
+</figure>
+<figure class="cellcard">
+<svg aria-label="干尸细胞" role="img" viewBox="0 0 140 112">
+<path class="mum" d="M28,62 C30,46 46,36 68,40 C90,44 108,42 112,56 C114,68 100,78 80,76 C62,74 46,78 36,72 C30,68 27,66 28,62 Z"></path>
+<circle class="clot" cx="52" cy="56" r="4"></circle>
+<circle class="clot" cx="74" cy="60" r="3.5"></circle>
+<circle class="clot" cx="92" cy="54" r="3"></circle>
+</svg>
+<figcaption><b>干尸（木乃伊）细胞</b><span>凋亡或退变的肿瘤细胞：染色质固缩致密、胞浆嗜酸</span></figcaption>
+</figure>
+<figure class="cellcard">
+<svg aria-label="爆米花细胞" role="img" viewBox="0 0 140 112">
+<ellipse class="cyto" cx="70" cy="58" rx="48" ry="34"></ellipse>
+<circle class="nuc" cx="58" cy="52" r="13"></circle>
+<circle class="nuc" cx="80" cy="50" r="12"></circle>
+<circle class="nuc" cx="90" cy="64" r="11"></circle>
+<circle class="nuc" cx="66" cy="68" r="12"></circle>
+<circle class="nuc" cx="52" cy="66" r="11"></circle>
+<circle class="dot" cx="62" cy="54" r="3"></circle>
+<circle class="dot" cx="84" cy="58" r="3"></circle>
+</svg>
+<figcaption><b>爆米花细胞（LP细胞）</b><span>多叶核折叠如爆开的爆米花｜结节性淋巴细胞为主型</span></figcaption>
+</figure>
+</div>
+</figure>
+<div class="note warn"><span class="tag">不能只看一个细胞</span>孤立的大双核细胞也可见于<strong>反应性增生</strong>（如免疫母细胞、病毒感染后的细胞）——必须结合<b>背景</b>（炎症细胞构成、结节/弥漫结构）与<b>免疫表型</b>（CD30＋/CD20−）综合诊断。</div>
+<p><b>起源：滤泡中心B细胞</b>。证据：R-S细胞内可检出<strong>Ig基因、IGH克隆重排</strong>；部分病例有IGH可变区<strong>体细胞突变</strong>，说明经历过生发中心的亲和力成熟。</p>
+<div class="note"><span class="tag">反直觉考点</span>起源于B细胞，却<strong>CD20阴性、OCT2/BOB1阴性</strong>——说明B细胞表型存在缺陷与重编程。</div>
+</article>
+<article class="mod">
+<h3>分型：两大部分、五个类型</h3>
+<p>霍奇金淋巴瘤分<strong>两大部分、五个类型</strong>；经典型内部的四个亚型在人群、部位、形态与预后上各有特征：</p>
+<figure data-visual-id="hl-classification" data-visual-relation="NLPHL约5%预后最好；经典型95%分四亚型：结节硬化最常见，淋巴细胞减少最少见且预后最差" data-visual-source="霍奇金淋巴瘤一共有五型……结节硬化型最为常见，占经典型的60%~70%……淋巴细胞减少型最少见" data-visual-title="霍奇金淋巴瘤五型对照" data-visual-type="分型对照表（HTML表格）">
+<div class="tscroll">
+<table class="tbl">
+<thead><tr><th>分型</th><th>占比</th><th>好发人群</th><th>常累及</th><th>形态要点</th><th>预后与备注</th></tr></thead>
+<tbody>
+<tr>
+<td><b>结节性淋巴细胞为主型</b><span class="tagc tag-best">预后最好</span></td>
+<td>约5%</td><td>—</td><td>—</td>
+<td>爆米花细胞；结节状小淋巴细胞背景，缺嗜酸粒细胞与浆细胞；背景CD21＋（滤泡树突网）</td>
+<td>惰性；晚期复发率较高</td>
+</tr>
+<tr>
+<td><b>经典型 · 结节硬化型</b><span class="tagc tag-common">最常见</span></td>
+<td>经典型的60%–70%</td><td>青年女性</td><td>纵隔、颈部</td>
+<td>宽大胶原纤维带分隔成结节，可呈洋葱皮样、绳索样排列；陷窝细胞为主；结节内可有干酪样坏死；触诊质硬、影像密度不均</td>
+<td>预后较好；巨大纵隔肿块本身并非有利因素</td>
+</tr>
+<tr>
+<td><b>经典型 · 混合细胞型</b><span class="tagc tag-common">第二常见</span></td>
+<td>20%–25%</td><td>中老年男性</td><td>腹部淋巴结、脾</td>
+<td>淋巴细胞、组织细胞、嗜酸粒细胞、浆细胞、中性粒细胞混杂背景；无明显纤维化与结节；经典R-S与霍奇金细胞易见</td>
+<td>EBV阳性率约70%；发展中国家与HIV感染人群比例较高</td>
+</tr>
+<tr>
+<td><b>经典型 · 淋巴细胞丰富型</b></td>
+<td>约5%</td><td>—</td><td>—</td>
+<td>大量小淋巴细胞背景，肿瘤细胞少而散在、需仔细寻找</td>
+<td>最易与NLPHL混淆——必须靠表型鉴别，不能靠外形</td>
+</tr>
+<tr>
+<td><b>经典型 · 淋巴细胞减少型</b><span class="tagc tag-worst">最少见 · 预后最差</span></td>
+<td>约1%</td><td>老年人，常伴HIV</td><td>—</td>
+<td>肿瘤细胞成片密集，淋巴细胞极少、炎症细胞几乎不见；可弥漫纤维化或呈网状型</td>
+<td>形似弥漫大B或间变大细胞淋巴瘤，易误诊；表型仍为经典型</td>
+</tr>
+</tbody>
+</table>
+</div>
+</figure>
+<div class="note"><span class="tag">记忆锚点</span><strong>最多见</strong>＝结节硬化型；<strong>最少见、预后最差</strong>＝淋巴细胞减少型；<strong>预后最好</strong>＝结节性淋巴细胞为主型。形态锚点：<b>猫头鹰眼＝经典R-S</b>，<b>爆米花＝NLPHL</b>。</div>
+</article>
+<article class="mod">
+<h3>免疫表型：本章核心考点</h3>
+<p>分型的免疫表型是与各种霍奇金样病变鉴别的<strong>可靠证据</strong>，也是本章<strong>最核心的考点</strong>：</p>
+<figure data-visual-id="hl-immuno-matrix" data-visual-relation="经典型CD30＋CD15＋CD20−CD45−、PAX5弱＋；NLPHL恰好相反；两者不同时阳也不同时阴" data-visual-source="经典型的霍奇金淋巴瘤表型是CD30阳性、CD20阴性、CD15阳性……结节性淋巴细胞为主型正好相反" data-visual-title="霍奇金免疫表型对照矩阵" data-visual-type="对照矩阵（HTML表格）">
+<div class="tscroll">
+<table class="tbl mx">
+<thead><tr><th>标记</th><th>结节性淋巴细胞为主型</th><th>经典型（含四亚型）</th></tr></thead>
+<tbody>
+<tr><td>CD30</td><td><span class="bd bd-n">−</span></td><td><span class="bd bd-p">＋</span> 膜＋高尔基区强</td></tr>
+<tr><td>CD15</td><td><span class="bd bd-n">−</span></td><td><span class="bd bd-p">＋</span> 75%–85%（高尔基区）</td></tr>
+<tr><td>CD20</td><td><span class="bd bd-p">＋</span></td><td><span class="bd bd-n">−</span></td></tr>
+<tr><td>CD45（LCA）</td><td><span class="bd bd-p">＋</span></td><td><span class="bd bd-n">−</span></td></tr>
+<tr><td>PAX5</td><td><span class="bd bd-p">＋</span></td><td><span class="bd bd-p">弱＋</span></td></tr>
+<tr><td>OCT2 / BOB1</td><td><span class="bd bd-p">＋</span></td><td><span class="bd bd-n">−</span>（缺失）</td></tr>
+<tr><td>免疫球蛋白</td><td><span class="bd bd-p">＋</span></td><td><span class="bd bd-n">−</span></td></tr>
+<tr><td>CD3</td><td><span class="bd bd-n">−</span></td><td><span class="bd bd-n">−</span></td></tr>
+</tbody>
+</table>
+</div>
+</figure>
+<ul>
+<li><b>CD30</b>在经典型几乎<strong>100%阳性</strong>，着色呈<strong>膜＋高尔基区</strong>（点状＋膜型）；背景<strong>活化免疫母细胞也可CD30＋</strong>，但为弱而弥漫的胞浆着色——不能混淆；</li>
+<li><b>CD15</b>阳性率约<strong>75%–85%</strong>，也在高尔基区着色；</li>
+<li><b>CD45＝LCA</b>（白细胞共同抗原）。</li>
+</ul>
+<div class="note warn"><span class="tag">鉴别警示</span>见到<strong>CD20与CD30同时阳性</strong>，要警惕<strong>间变性大细胞淋巴瘤</strong>等其他疾病——CD30＋的同时可表达部分B或T标记，需结合其他标记排除。</div>
+<div class="note"><span class="tag">口诀</span><strong>经典型：30阳20阴；结节型：30阴20阳</strong>——两者<strong>不同时阳、也不同时阴</strong>，这是最省事的记法。</div>
+</article>
+</main>
+<script>
+(function(){
+  var demo=document.getElementById('demo-cd3');
+  if(!demo) return;
+  var state={cell:'t',method:'flow'};
+  var R={
+    't-flow':[1,'阳性','T细胞膜上有完整的CD3复合体，抗体可直接结合——表面CD3阳性。'],
+    't-permea':[1,'阳性','破膜后抗体进入胞内，表面与胞浆的CD3均可测到。'],
+    't-ihc':[1,'阳性','免疫组化同时显示膜上与胞浆的CD3。'],
+    'nk-flow':[0,'阴性','NK细胞膜上没有完整CD3复合体；ε/ζ链留在胞浆，不破膜时抗体够不到。'],
+    'nk-permea':[1,'阳性','破膜后可测到胞浆CD3ε/ζ——NK细胞由此呈阳性。'],
+    'nk-ihc':[1,'阳性','免疫组化显示胞浆CD3ε/ζ着色，而表面流式为阴性——这正是“两种CD3”。']
+  };
+  var badge=document.getElementById('demo-badge');
+  var txt=document.getElementById('demo-text');
+  function render(){
+    demo.classList.toggle('cell-t',state.cell==='t');
+    demo.classList.toggle('cell-nk',state.cell==='nk');
+    demo.classList.remove('m-flow','m-permea','m-ihc');
+    demo.classList.add('m-'+state.method);
+    var r=R[state.cell+'-'+state.method];
+    badge.textContent=r[1];
+    badge.className='result-badge '+(r[0]?'p':'n');
+    txt.textContent=r[2];
+    var btns=demo.querySelectorAll('.seg button');
+    for(var i=0;i<btns.length;i++){
+      var b=btns[i];
+      var on=(b.dataset.cell===state.cell)||(b.dataset.method===state.method);
+      b.setAttribute('aria-pressed',on?'true':'false');
+    }
+  }
+  demo.addEventListener('click',function(e){
+    var b=e.target.closest('button');
+    if(!b) return;
+    if(b.dataset.cell) state.cell=b.dataset.cell;
+    if(b.dataset.method) state.method=b.dataset.method;
+    render();
+  });
+  render();
+})();
+</script>
+<template id="share-cover"><svg height="512" viewBox="0 0 512 512" width="512" xmlns="http://www.w3.org/2000/svg"><rect fill="#f2f6f7" height="512" width="512"></rect><circle cx="256" cy="256" fill="#ffffff" r="170" stroke="#0d6f80" stroke-width="10"></circle><ellipse cx="205" cy="256" fill="#3f6270" rx="52" ry="66" transform="rotate(14 205 256)"></ellipse><ellipse cx="307" cy="256" fill="#3f6270" rx="52" ry="66" transform="rotate(-14 307 256)"></ellipse><circle cx="222" cy="256" fill="#ffffff" r="30"></circle><circle cx="290" cy="256" fill="#ffffff" r="30"></circle><circle cx="222" cy="256" fill="#d06b3f" r="17"></circle><circle cx="290" cy="256" fill="#d06b3f" r="17"></circle><circle cx="120" cy="120" fill="#0d6f80" opacity=".35" r="10"></circle><circle cx="400" cy="150" fill="#0d6f80" opacity=".3" r="7"></circle><circle cx="392" cy="384" fill="#0d6f80" opacity=".35" r="9"></circle><circle cx="118" cy="398" fill="#d06b3f" opacity=".5" r="6"></circle></svg></template>
+
+</body></html>

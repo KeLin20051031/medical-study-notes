@@ -1,0 +1,1377 @@
+<!--comprehensive-static-repair-v6--><!--comprehensive-static-repair-v1--><!DOCTYPE html><html lang="zh-CN" data-recap-state="ok"><head><script>(function (measureRoot) {
+  var RESIZE = 'voice-recorder:resize';
+  var MEASURE = 'voice-recorder:measure';
+  var SCROLL = 'voice-recorder:scroll';
+  var STATE_ATTRIBUTE = 'data-recap-state';
+  var DEFAULT_STATE = 'ok';
+  var MEASURE_FALLBACK_DELAY = 120;
+  var pending = false;
+  var pendingTimer = null;
+  var lastHeight = 0;
+  var lastBackgroundColor;
+  var lastViewportHeight = window.innerHeight;
+  var expanding = 0;
+  var raf = window.requestAnimationFrame
+    || window.webkitRequestAnimationFrame
+    || function (callback) { return setTimeout(callback, 16); };
+
+  function readState() {
+    try {
+      return document.documentElement.getAttribute(STATE_ATTRIBUTE) || DEFAULT_STATE;
+    } catch (error) {
+      return DEFAULT_STATE;
+    }
+  }
+
+  function isBlankColor(color) {
+    return !color || color === 'transparent' || /^rgba\([^)]*,\s*0\s*\)$/.test(color);
+  }
+
+  function readBackgroundColor() {
+    try {
+      var elements = [document.body, document.documentElement];
+      for (var i = 0; i < elements.length; i += 1) {
+        if (!elements[i]) continue;
+        var color = getComputedStyle(elements[i]).backgroundColor;
+        if (isBlankColor(color)) continue;
+        // 半透明色无法直接作为外层底色，交给现有主题默认色兜底。
+        if (/^rgba\(/.test(color) && !/,\s*1\s*\)$/.test(color)) return '';
+        return color;
+      }
+    } catch (error) {
+      // 取色失败不影响高度同步。
+    }
+    return '';
+  }
+
+  function measure() {
+    pending = false;
+    if (pendingTimer) {
+      clearTimeout(pendingTimer);
+      pendingTimer = null;
+    }
+    var body = document.body;
+    if (!body) return;
+    var style = getComputedStyle(body);
+    var height = Math.ceil(Math.max(body.scrollHeight, body.offsetHeight)
+      + (parseFloat(style.marginTop) || 0) + (parseFloat(style.marginBottom) || 0));
+    // 纪要只量 body。html 的百分比高度会跟随 iframe，叠加内边距后会反复撑高。
+    if (measureRoot) {
+      // 图文网页还要包含折叠到 body 外的首尾边距和小数像素。
+      var root = document.documentElement;
+      var rootHeight = root.getBoundingClientRect ? root.getBoundingClientRect().height : root.offsetHeight;
+      height = Math.max(height, Math.ceil(rootHeight || 0));
+      // 例如 100vh 封面后还有正文，iframe 每次扩高都会让封面再变高。
+      var resizedByParent = window.innerHeight !== lastViewportHeight && window.innerHeight === lastHeight;
+      lastViewportHeight = window.innerHeight;
+      expanding = resizedByParent && height > lastHeight ? expanding + 1 : 0;
+    }
+    var backgroundColor = readBackgroundColor();
+    if (height <= 0 || (height === lastHeight && backgroundColor === lastBackgroundColor)) return;
+    lastHeight = height;
+    lastBackgroundColor = backgroundColor;
+    var layout = {
+      type: RESIZE,
+      height: height,
+      backgroundColor: backgroundColor,
+      state: readState(),
+    };
+    if (expanding >= 2) layout.useViewportHeight = true;
+    window.parent.postMessage(layout, '*');
+  }
+
+  function reportHeight() {
+    if (pending) return;
+    pending = true;
+    // rAF 在后台标签或被节流时可能长期不触发，用定时器兜底解锁，避免闩锁永久卡住。
+    pendingTimer = setTimeout(measure, MEASURE_FALLBACK_DELAY);
+    raf(measure);
+  }
+
+  window.addEventListener('message', function (event) {
+    if (event.source !== window.parent || !event.data || event.data.type !== MEASURE) return;
+    lastHeight = 0;
+    reportHeight();
+  });
+
+  function scrollToAnchor(hash) {
+    if (window.parent === window || !hash || hash.charAt(0) !== '#') return;
+    // 保留原生导航，直接读取浏览器选中的目标；ID 编码、旧式 name 和 :target 语义均由浏览器处理。
+    var target = document.querySelector(':target');
+    if (!target) {
+      var name = hash.slice(1);
+      try { name = decodeURIComponent(name); } catch (error) { /* 保留非标准编码的 ID。 */ }
+      if (name && name.toLowerCase() !== 'top') return;
+    }
+    if (target && !target.getClientRects().length) return;
+    // :target 或正文 hashchange 处理可能展开内容，先同步高度，避免父页按旧高度截断坐标。
+    measure();
+    // 使用正文文档坐标：原生导航可能先滚动旧尺寸的 iframe，全文扩高后内部滚动会归零。
+    var top = target ? target.getBoundingClientRect().top + (window.pageYOffset || 0) : 0;
+    if (target) top -= parseFloat(getComputedStyle(target).scrollMarginTop) || 0;
+    if (!isFinite(top)) return;
+    window.parent.postMessage({ type: SCROLL, top: Math.max(0, top) }, '*');
+  }
+
+  if (document.addEventListener) {
+    document.addEventListener('click', function (event) {
+      if (event.defaultPrevented || event.button !== 0
+        || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+      var link = event.target;
+      while (link && (!link.tagName || link.tagName.toLowerCase() !== 'a')) link = link.parentNode;
+      if (!link || window.parent === window) return;
+      var previousURL = window.location.href;
+      // 捕获阶段只观察。等正文的 document/window 委托及默认动作完成后再检查是否被取消。
+      setTimeout(function () {
+        if (event.defaultPrevented || window.location.href !== previousURL || link.hasAttribute('download')) return;
+        var base = document.querySelector('base[target]');
+        var target = link.getAttribute('target') || (base && base.getAttribute('target'));
+        if (target && target.toLowerCase() !== '_self') return;
+        var href = link.href;
+        if (typeof href !== 'string' || href !== previousURL) return;
+        var separator = href.indexOf('#');
+        // 只补同一 URL 的重复点击；新的 fragment 由原生导航和 hashchange 处理。
+        if (separator >= 0) scrollToAnchor(href.slice(separator));
+      }, 0);
+    }, true);
+  }
+  window.addEventListener('hashchange', function () {
+    var href = window.location.href;
+    setTimeout(function () {
+      if (window.location.href !== href) return;
+      var separator = href.indexOf('#');
+      // location.hash 无法区分没有 fragment 和空 #；前者保留浏览器的历史位置恢复。
+      if (separator >= 0) scrollToAnchor(href.slice(separator));
+    }, 0);
+  });
+
+  function watchImages() {
+    var images = document.images || [];
+    for (var i = 0; i < images.length; i += 1) {
+      if (images[i].complete || !images[i].addEventListener) continue;
+      images[i].addEventListener('load', reportHeight);
+      images[i].addEventListener('error', reportHeight);
+    }
+  }
+
+  function observe() {
+    if (window.ResizeObserver) {
+      var sizeObserver = new ResizeObserver(reportHeight);
+      sizeObserver.observe(document.documentElement);
+      if (document.body) sizeObserver.observe(document.body);
+    }
+    if (window.MutationObserver) {
+      // 子树变化也要观察：未标注宽高的图片和异步样式都会改变正文高度。
+      new MutationObserver(reportHeight).observe(document.documentElement, {
+        attributes: true,
+        attributeFilter: ['class', 'style', 'data-theme'],
+        childList: true,
+        subtree: true,
+      });
+    }
+    if (window.matchMedia) {
+      var theme = window.matchMedia('(prefers-color-scheme: dark)');
+      if (theme.addEventListener) theme.addEventListener('change', reportHeight);
+      else if (theme.addListener) theme.addListener(reportHeight);
+    }
+    watchImages();
+    reportHeight();
+    if (document.fonts && document.fonts.ready && document.fonts.ready.then) {
+      document.fonts.ready.then(reportHeight);
+    }
+  }
+
+  if (document.readyState === 'loading' && document.addEventListener) {
+    document.addEventListener('DOMContentLoaded', observe);
+  } else {
+    observe();
+  }
+  window.addEventListener('load', reportHeight);
+  window.addEventListener('resize', reportHeight);
+})(false);</script>
+<meta charset="utf-8">
+<meta content="width=device-width, initial-scale=1" name="viewport">
+<meta content="substantive" name="content-status">
+<meta content="doc" name="artifact-kind">
+<title>生理性止血：血小板、凝血、抗凝与纤溶</title>
+<style>
+*{box-sizing:border-box}
+html{scroll-behavior:smooth}
+:root{
+  color-scheme:light dark;
+  --page-bg:#eef4f6;--surface:#ffffff;--surface-2:#f5f9fa;--text:#152a30;--muted:#5c7178;
+  --accent:#0e7490;--accent-soft:#e2f0f3;--border:#d9e4e7;--nav-bg:rgba(242,246,247,.92);
+  --red:#b42318;--red-soft:#fdeae7;--amber:#b54708;--amber-soft:#fbf0dd;
+  --blue:#175cd3;--blue-soft:#e7effc;--purple:#6941c6;--purple-soft:#efe9fb;
+  --font:-apple-system,BlinkMacSystemFont,"PingFang SC","Hiragino Sans GB","Microsoft YaHei","Segoe UI",sans-serif;
+  --nav-h:52px;
+}
+@media (prefers-color-scheme:dark){
+  :root{--page-bg:#0e1518;--surface:#152126;--surface-2:#1b2a30;--text:#e2ecee;--muted:#94abb2;
+  --accent:#3cc8b4;--accent-soft:#11352f;--border:#2a3d44;--nav-bg:rgba(14,21,24,.9);
+  --red:#f58a7d;--red-soft:#3c1d1b;--amber:#f0b352;--amber-soft:#3a2c14;
+  --blue:#8fb4f9;--blue-soft:#16283e;--purple:#b8a1f0;--purple-soft:#251d3c;}
+}
+html,body{margin:0;background-color:var(--page-bg);color:var(--text);font-family:var(--font)}
+main{max-width:880px;margin:0 auto;padding:0 18px 90px}
+.hero{padding:36px 0 6px}
+.kicker{margin:0;color:var(--accent);font-weight:700;font-size:12.5px;letter-spacing:2.5px}
+.hero h1{margin:.35em 0 .4em;font-size:clamp(23px,4.6vw,30px);line-height:1.32;letter-spacing:.5px}
+.sub{margin:0;color:var(--muted);font-size:14.5px;line-height:1.75}
+.topnav{position:sticky;top:0;z-index:60;background:var(--nav-bg);backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px);border-bottom:1px solid var(--border);margin-top:16px}
+.navin{max-width:880px;margin:0 auto;padding:9px 14px;display:flex;gap:8px;overflow-x:auto;scrollbar-width:none}
+.navin::-webkit-scrollbar{display:none}
+.topnav a{flex:0 0 auto;padding:6px 14px;border-radius:999px;border:1px solid var(--border);background:var(--surface);color:var(--muted);font-size:13.5px;font-weight:500;text-decoration:none;white-space:nowrap;transition:all .15s}
+.topnav a.active{background:var(--accent-soft);color:var(--accent);border-color:var(--accent);font-weight:700}
+section.sec{margin-top:46px;scroll-margin-top:calc(var(--nav-h) + 14px)}
+.sec-head{display:flex;align-items:center;gap:14px;border-bottom:2px solid var(--border);padding-bottom:14px;margin-bottom:16px}
+.sec-num{flex:0 0 auto;width:40px;height:40px;border-radius:12px;background:var(--accent);color:var(--page-bg);display:grid;place-items:center;font-weight:800;font-size:18px}
+.sec-head h2{margin:0;font-size:21px;letter-spacing:.5px}
+.sec-sub{margin:3px 0 0;color:var(--muted);font-size:13px}
+.mod{background:var(--surface);border:1px solid var(--border);border-radius:16px;padding:20px 20px 16px;margin:16px 0;scroll-margin-top:calc(var(--nav-h) + 18px)}
+.mod h3{display:flex;align-items:center;flex-wrap:wrap;gap:9px;margin:0 0 10px;font-size:17px}
+.mod h3::before{content:"";width:4px;height:17px;border-radius:2px;background:var(--accent);flex:0 0 auto}
+.mod p{margin:8px 0;font-size:14.8px;line-height:1.82}
+.mod ul,.mod ol{margin:8px 0;padding-left:1.35em;font-size:14.8px;line-height:1.8}
+.mod li{margin:4px 0}
+.kn{color:var(--accent);font-weight:700}
+.kr{color:var(--red);font-weight:700}
+.ky{color:var(--amber);font-weight:700}
+.xref{color:var(--accent);font-weight:600;text-decoration:none;border-bottom:1px dashed var(--accent)}
+.tag{display:inline-block;padding:1px 9px;border-radius:999px;font-size:11.5px;font-weight:600;border:1px solid;transform:translateY(-1px)}
+.tag.exam{color:var(--amber);border-color:var(--amber);background:var(--amber-soft)}
+.insight{margin:14px 0 2px;padding:11px 14px;background:var(--accent-soft);border-radius:10px;font-size:13.5px;line-height:1.75}
+.insight b{color:var(--accent)}
+.note{font-size:13px;color:var(--muted);line-height:1.7;margin:8px 0 0}
+figure.fig{margin:14px 0 2px;padding:0}
+.figwrap{overflow-x:auto;border:1px solid var(--border);border-radius:12px;background:var(--surface-2);padding:12px 10px 8px}
+.figwrap svg{display:block;margin:0 auto;width:100%;height:auto}
+figcaption{font-size:12.8px;color:var(--muted);margin:9px 2px 0;line-height:1.65}
+figcaption b{color:var(--text)}
+table.cmp{width:100%;border-collapse:collapse;font-size:13.8px;line-height:1.6}
+.cmp th,.cmp td{border:1px solid var(--border);padding:9px 11px;vertical-align:top;text-align:left}
+.cmp th{background:var(--surface-2);font-weight:600;font-size:13px;color:var(--muted);white-space:nowrap}
+.tblwrap{overflow-x:auto;margin:12px 0 2px}
+.tblwrap .cmp{min-width:520px}
+.duo{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin:4px 0}
+@media(max-width:560px){.duo{grid-template-columns:1fr}}
+.panel{border:1px solid var(--border);border-radius:12px;padding:12px 12px 10px;background:var(--surface-2)}
+.panel h4{margin:0 0 4px;font-size:13.5px;text-align:center}
+.panel .pd{font-size:12.3px;color:var(--muted);line-height:1.65;margin:6px 0 0;text-align:center}
+.panel svg{display:block;width:100%;height:auto;max-width:280px;margin:4px auto 0}
+.grid3{display:grid;grid-template-columns:repeat(auto-fit,minmax(232px,1fr));gap:12px;margin:12px 0 2px}
+.mcard{border:1px solid var(--border);border-radius:12px;padding:13px 14px;background:var(--surface-2)}
+.mcard h4{margin:0 0 6px;font-size:14.5px}
+.mcard p,.mcard li{font-size:13.2px;line-height:1.72;margin:5px 0;color:var(--text)}
+.mcard ul{padding-left:1.2em;margin:4px 0}
+.mcard .lbl{display:block;font-size:11.5px;color:var(--muted);font-weight:600;margin-top:8px}
+.flow{display:flex;flex-direction:column;margin:14px 0 4px}
+.fstep{border:1px solid var(--border);border-radius:12px;background:var(--surface-2);padding:12px 15px}
+.fstep h4{margin:0 0 4px;font-size:14.5px;display:flex;gap:8px;align-items:baseline}
+.fstep h4 .st{color:var(--accent);font-weight:800;font-size:12.5px;letter-spacing:1px}
+.fstep p{margin:0;font-size:13.4px;line-height:1.72}
+.farrow{align-self:center;color:var(--accent);line-height:0;margin:3px 0}
+.farrow svg{width:22px;height:16px;display:block}
+.duo2{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:9px}
+@media(max-width:560px){.duo2{grid-template-columns:1fr}}
+.substep{border:1px dashed var(--border);border-radius:10px;padding:9px 11px;background:var(--surface)}
+.substep b{font-size:13px}
+.substep p{font-size:12.5px;color:var(--muted);margin:3px 0 0;line-height:1.65}
+.chainwrap{border:1px solid var(--border);border-radius:12px;padding:12px 14px;background:var(--surface-2);margin:10px 0}
+.chainwrap h4{margin:0 0 2px;font-size:13.5px;color:var(--accent)}
+.chainwrap .cd{font-size:12.3px;color:var(--muted);margin:0 0 4px;line-height:1.6}
+.chain{display:flex;flex-wrap:wrap;align-items:center;gap:7px;margin:8px 0 0}
+.cnode{border:1px solid var(--border);background:var(--surface);border-radius:9px;padding:6px 10px;font-size:12.8px;line-height:1.55}
+.carr{color:var(--accent);font-weight:700;font-size:14px}
+.seg{display:flex;flex-wrap:wrap;gap:8px;margin:12px 0 10px}
+.seg button{padding:7px 14px;border-radius:999px;border:1px solid var(--border);background:var(--surface);color:var(--muted);font-size:13px;cursor:pointer;font-family:inherit;transition:all .15s}
+.seg button.active{background:var(--accent);border-color:var(--accent);color:var(--page-bg);font-weight:700}
+.casepanel{border:1px solid var(--border);border-radius:12px;padding:14px 16px;background:var(--surface-2)}
+.casepanel ol{margin:0;padding-left:1.3em;font-size:13.8px;line-height:1.78}
+.hidden{display:none}
+#agg-desc{font-size:13px;color:var(--muted);margin:8px 2px 0;line-height:1.7;min-height:2.7em}
+.legend{display:flex;flex-wrap:wrap;gap:6px 16px;margin-top:8px;font-size:12.3px;color:var(--muted)}
+.dot{display:inline-block;width:10px;height:10px;border-radius:50%;margin-right:5px;vertical-align:-1px}
+.dR{background:var(--red)}.dY{background:var(--amber);opacity:.75}.dB{background:var(--blue);opacity:.8}
+.dL{background:none;border-bottom:3px solid var(--blue);height:8px;border-radius:2px}
+svg{font-family:var(--font)}
+.hA{font-size:14px;font-weight:600;fill:var(--text)}
+.hE{font-size:14px;font-weight:700;fill:var(--text)}
+.hD{font-size:12.5px;font-weight:700;fill:var(--text)}
+.hC{font-size:11.5px;fill:var(--muted)}
+.hAnn{font-size:11.5px;font-weight:600;fill:var(--red)}
+.fA{fill:var(--accent)}.fR{fill:var(--red)}.fB{fill:var(--blue)}.fP{fill:var(--purple)}.fY{fill:var(--amber)}.fM{fill:var(--muted)}
+.bx{fill:var(--surface-2);stroke:var(--border);stroke-width:1.5}
+.bxR{fill:var(--red-soft);stroke:var(--red);stroke-width:1.5}
+.bxA{fill:var(--accent-soft);stroke:var(--accent);stroke-width:1.5}
+.bxB{fill:var(--blue-soft);stroke:var(--blue);stroke-width:1.5}
+.bxP{fill:var(--purple-soft);stroke:var(--purple);stroke-width:1.5}
+.bxY{fill:var(--amber-soft);stroke:var(--amber);stroke-width:1.5}
+.lnM{stroke:var(--muted);stroke-width:2;fill:none}
+.lnB{stroke:var(--blue);stroke-width:2;fill:none}
+.lnP{stroke:var(--purple);stroke-width:2;fill:none}
+.lnY{stroke:var(--amber);stroke-width:2;fill:none}
+.lnR{stroke:var(--red);stroke-width:2;fill:none}
+.lnA{stroke:var(--accent);stroke-width:2;fill:none}
+.dash{stroke-dasharray:5 4}
+.curveR{stroke:var(--red);stroke-width:3.5;fill:none;stroke-linecap:round;stroke-linejoin:round}
+</style>
+<style id="recording-agent-mobile-safety">
+/* Component-name-agnostic mobile safety net.
+   Structural guarantees are expressed against CSS Grid/Flex behaviour and
+   generic attribute hooks rather than a fixed class vocabulary, so generating
+   models may invent component names freely for any recording type. */
+*, *::before, *::after { box-sizing: border-box; }
+html { width: 100%; min-width: 0; -webkit-text-size-adjust: 100%; text-size-adjust: 100%; }
+body { width: 100%; min-width: 0; margin: 0; overflow-wrap: break-word; }
+main, header, footer, nav, section, article, aside, figure, div, ul, ol, li, dl, dd, details { min-width: 0; }
+img, picture, video, canvas, svg { display: block; max-width: 100%; height: auto; }
+pre, code, kbd, samp { max-width: 100%; overflow-wrap: anywhere; word-break: break-word; }
+h1, h2, h3, h4, h5, h6, p, li, td, th, dt, dd, blockquote, figcaption { overflow-wrap: anywhere; }
+input, textarea, select, button { max-width: 100%; font: inherit; }
+/* Any table gets a scroll container by intent or by generic hook. */
+.table-scroll, .table-wrap, .matrix-wrap, [data-table-scroll], [data-scroll-x] {
+  max-width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch;
+}
+.table-scroll > table, .table-wrap > table, .matrix-wrap > table,
+[data-table-scroll] > table, [data-scroll-x] > table { margin: 0; }
+/* Numbered step rows: keep body copy out of the counter track. */
+.step-item, [data-step-item] { grid-template-columns: 32px minmax(0, 1fr) !important; }
+.step-item::before, [data-step-item]::before { grid-column: 1 !important; grid-row: 1 !important; }
+.step-item > :empty, [data-step-item] > :empty { display: none !important; }
+.step-item > *, [data-step-item] > * { grid-column: 2 !important; min-width: 0 !important; }
+.data-value, .metric-value, [data-value] { max-width: 100%; font-variant-numeric: tabular-nums; }
+/* A single surviving child of ANY grid spans the full row. Applied to every
+   element that declares a grid, so unknown component names are covered too. */
+[class*="grid"] > :only-child,
+[class*="board"] > :only-child,
+[class*="cluster"] > :only-child,
+[class*="row"] > :only-child,
+[class*="split"] > :only-child,
+[class*="cols"] > :only-child,
+[class*="columns"] > :only-child,
+[class*="layout"] > :only-child,
+[class*="panel"] > :only-child,
+[data-grid] > :only-child,
+[data-cols] > :only-child {
+  grid-column: 1 / -1 !important;
+  width: 100% !important;
+}
+@media (max-width: 600px) {
+  body { font-size: 14.5px !important; line-height: 1.62 !important; }
+  :where(body > main, body > .report-shell, body > .report, body > .container, body > [data-shell]) {
+    width: calc(100% - 40px) !important;
+    max-width: 100% !important;
+    margin-inline: auto !important;
+  }
+  h1 { font-size: 29px !important; line-height: 1.22 !important; letter-spacing: 0 !important; }
+  h2 { font-size: 22px !important; line-height: 1.3 !important; letter-spacing: 0 !important; }
+  h3 { font-size: 16px !important; line-height: 1.42 !important; letter-spacing: 0 !important; }
+  /* Generic collapse: every multi-column grid becomes single column unless it
+     explicitly opts into staying paired (data-keep-columns) or is a table. */
+  [class*="grid"]:not([data-keep-columns]),
+  [class*="board"]:not([data-keep-columns]),
+  [class*="split"]:not([data-keep-columns]),
+  [class*="cols"]:not([data-keep-columns]),
+  [class*="columns"]:not([data-keep-columns]),
+  [class*="layout"]:not([data-keep-columns]),
+  [data-grid]:not([data-keep-columns]) {
+    grid-template-columns: minmax(0, 1fr) !important;
+  }
+  /* Compact numeric clusters may stay two-up, but a trailing odd card must
+     span both columns so no empty half-row is left on narrow screens. */
+  [data-keep-columns] { grid-template-columns: repeat(2, minmax(0, 1fr)) !important; }
+  [data-keep-columns] > :last-child:nth-child(odd) { grid-column: 1 / -1 !important; }
+  [data-span-all], [data-value-kind="formula"], [data-value-kind="range"] { grid-column: 1 / -1 !important; }
+  /* Horizontal flows become vertical. */
+  [class*="flow"], [class*="chain"], [class*="timeline"] { flex-direction: column !important; }
+  [class*="arrow"] { transform: rotate(90deg); min-height: 16px !important; }
+  table { font-size: 12.5px; }
+  th, td { padding: 9px 8px !important; }
+  nav { max-width: 100%; }
+  nav[data-scrollable] { overflow-x: auto; overscroll-behavior-inline: contain; scrollbar-width: thin; }
+  button, summary, [role="button"] { min-width: 44px; min-height: 44px; }
+  nav a { display: inline-flex; min-width: 44px; min-height: 44px; padding: 6px 10px !important; align-items: center; justify-content: center; font-size: 12.5px !important; }
+}
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { scroll-behavior: auto !important; animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important; }
+}
+</style>
+<style id="recording-agent-first-viewport-safety">
+body > :first-child { margin-top: 0 !important; }
+:where(body, body > main, [class*="shell"], [class*="container"]) > :where(
+  [class*="hero"], [class*="cover"], [data-hero]
+):first-child {
+  min-height: auto !important;
+  max-height: none !important;
+  margin-top: 0 !important;
+  padding-top: min(40px, 8vw) !important;
+}
+@media (max-width: 600px) {
+  :where(body, body > main, [class*="shell"], [class*="container"]) > :where(
+    [class*="hero"], [class*="cover"], [data-hero]
+  ):first-child { padding-top: 20px !important; }
+}
+</style>
+</head>
+<body>
+<svg aria-hidden="true" height="0" style="position:absolute" width="0"><defs>
+<marker id="mAg" markerHeight="7.5" markerWidth="7.5" orient="auto-start-reverse" refX="8.5" refY="5" viewBox="0 0 10 10"><path d="M0 0L10 5L0 10z" fill="var(--muted)"></path></marker>
+<marker id="mAb" markerHeight="7.5" markerWidth="7.5" orient="auto-start-reverse" refX="8.5" refY="5" viewBox="0 0 10 10"><path d="M0 0L10 5L0 10z" fill="var(--blue)"></path></marker>
+<marker id="mAp" markerHeight="7.5" markerWidth="7.5" orient="auto-start-reverse" refX="8.5" refY="5" viewBox="0 0 10 10"><path d="M0 0L10 5L0 10z" fill="var(--purple)"></path></marker>
+<marker id="mAr" markerHeight="7.5" markerWidth="7.5" orient="auto-start-reverse" refX="8.5" refY="5" viewBox="0 0 10 10"><path d="M0 0L10 5L0 10z" fill="var(--red)"></path></marker>
+<marker id="mAt" markerHeight="7.5" markerWidth="7.5" orient="auto-start-reverse" refX="8.5" refY="5" viewBox="0 0 10 10"><path d="M0 0L10 5L0 10z" fill="var(--accent)"></path></marker>
+<marker id="mAm" markerHeight="7.5" markerWidth="7.5" orient="auto-start-reverse" refX="8.5" refY="5" viewBox="0 0 10 10"><path d="M0 0L10 5L0 10z" fill="var(--amber)"></path></marker>
+</defs></svg>
+<main>
+<header class="hero">
+<p class="kicker">生理学复习 · 止血与凝血</p>
+<h1>生理性止血：血小板、凝血、抗凝与纤溶</h1>
+<p class="sub">全讲按五部分整理：止血总览、血小板生理、血液凝固、生理性抗凝、纤维蛋白溶解。<b>点击顶部导航可直接跳转到对应部分。</b></p>
+</header>
+<nav aria-label="章节导航" class="topnav">
+<div class="navin">
+<a href="#sec-overview">① 止血总览</a>
+<a href="#sec-platelet">② 血小板</a>
+<a href="#sec-coag">③ 血液凝固</a>
+<a href="#sec-anticoag">④ 抗凝系统</a>
+<a href="#sec-fib">⑤ 纤溶系统</a>
+</div>
+</nav>
+<!-- ================= ① 止血总览 ================= -->
+<section class="sec" id="sec-overview">
+<div class="sec-head">
+<div class="sec-num">1</div>
+<div><h2>生理性止血总览</h2><p class="sec-sub">三步流程 · 一期与二期 · 止血的局部限定 · BT与CT</p></div>
+</div>
+<div class="mod">
+<h3>止血三步：收缩 → 血栓 → 纤溶</h3>
+<p>生理性止血是机体把破损血管堵住的过程。完整链条为<b>小血管收缩 → 止血栓形成 → 纤维蛋白溶解</b>。</p>
+<figure class="fig" data-visual-id="hemostasis-overview" data-visual-relation="血管收缩→止血栓形成（一期血小板血栓＋二期纤维蛋白凝块）→纤溶恢复血流" data-visual-source="生理性止血的完整链条为血管收缩、止血栓形成、纤维蛋白溶解……一级止血主要是血小板血栓的形成，二级止血指的是纤维蛋白凝块的形成" data-visual-title="生理性止血三步流程" data-visual-type="流程示意图">
+<div class="flow">
+<div class="fstep">
+<h4><span class="st">第①步</span>小血管收缩</h4>
+<p>破损后血管收缩，局部血流减慢、减少出血；血管内皮还参与抗凝与纤溶环节的调节。</p>
+</div>
+<div class="farrow"><svg style="width:22px!important;max-width:22px!important;height:auto!important;flex:0 1 22px!important;min-width:0!important;" viewBox="0 0 22 16"><path d="M11 1v10M5 7l6 7 6-7" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2.4"></path></svg></div>
+<div class="fstep">
+<h4><span class="st">第②步</span>止血栓形成</h4>
+<div class="duo2" data-grid="">
+<div class="substep"><b>一期止血（初步止血）</b><p>血小板粘附、聚集、释放 → 形成<b>松软</b>的血小板血栓。</p></div>
+<div class="substep"><b>二期止血（血液凝固）</b><p>纤维蛋白原 → 纤维蛋白多聚体，网罗血小板与红细胞、血块回缩 → <b>坚实</b>止血栓；局部纤维组织长入凝血块 → 永久性止血。</p></div>
+</div>
+</div>
+<div class="farrow"><svg style="width:22px!important;max-width:22px!important;height:auto!important;flex:0 1 22px!important;min-width:0!important;" viewBox="0 0 22 16"><path d="M11 1v10M5 7l6 7 6-7" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2.4"></path></svg></div>
+<div class="fstep">
+<h4><span class="st">第③步</span>纤维蛋白溶解</h4>
+<p>纤溶系统降解纤维蛋白，血块溶解、血流恢复，破损血管随之修复。</p>
+</div>
+</div>
+<figcaption>血块<b>不能一直存在</b>——必须在一定时间内被溶解，否则会堵塞血管，这就是纤溶的意义。</figcaption>
+</figure>
+</div>
+<div class="mod" id="m-clot">
+<h3>一期与二期止血的松与紧</h3>
+<figure class="fig" data-visual-id="clot-firmness" data-visual-relation="血小板血栓无纤维蛋白加固、松散易被冲走；纤维蛋白网网罗细胞后才坚实" data-visual-source="止血栓还没有纤维蛋白加固，结构松散，容易被血流冲走……纤维蛋白多聚体网罗血小板和红细胞之后，止血栓更加坚固" data-visual-title="松软血小板血栓与坚实纤维蛋白凝块" data-visual-type="对比示意图">
+<div class="duo" data-grid="">
+<div class="panel">
+<h4>一期：血小板血栓（松软）</h4>
+<svg aria-label="松散的血小板血栓" role="img" viewBox="0 0 300 190">
+<g fill="none" opacity=".65" stroke="var(--muted)" stroke-width="2">
+<path d="M232,44 C254,40 272,40 292,46" marker-end="url(#mAg)"></path>
+<path d="M240,66 C260,62 276,62 294,66" marker-end="url(#mAg)"></path>
+<path d="M246,88 C264,86 278,86 294,90" marker-end="url(#mAg)"></path>
+</g>
+<g fill="var(--red-soft)" stroke="var(--red)" stroke-width="2.5">
+<circle cx="110" cy="96" r="24"></circle><circle cx="158" cy="84" r="20"></circle>
+<circle cx="200" cy="104" r="22"></circle><circle cx="132" cy="136" r="20"></circle>
+<circle cx="178" cy="142" r="20"></circle>
+</g>
+</svg>
+<p class="pd">仅有血小板聚集、<b>无纤维蛋白加固</b>——结构松散，易被血流冲走。</p>
+</div>
+<div class="panel">
+<h4>二期：纤维蛋白凝块（坚实）</h4>
+<svg aria-label="纤维蛋白网加固的坚实血栓" role="img" viewBox="0 0 300 190">
+<g fill="var(--red-soft)" stroke="var(--red)" stroke-width="2.5">
+<circle cx="120" cy="98" r="26"></circle><circle cx="158" cy="86" r="24"></circle>
+<circle cx="196" cy="104" r="24"></circle><circle cx="134" cy="132" r="24"></circle>
+<circle cx="176" cy="138" r="24"></circle><circle cx="158" cy="112" r="26"></circle>
+</g>
+<circle cx="170" cy="156" fill="var(--red)" opacity=".6" r="7"></circle>
+<circle cx="118" cy="112" fill="var(--red)" opacity=".6" r="7"></circle>
+<circle cx="208" cy="140" fill="var(--red)" opacity=".6" r="7"></circle>
+<g fill="none" opacity=".8" stroke="var(--red)" stroke-width="2.5">
+<path d="M78,70 C140,90 220,90 268,72"></path>
+<path d="M74,120 C150,108 230,116 272,120"></path>
+<path d="M92,160 C150,140 220,140 258,158"></path>
+<path d="M96,64 C110,120 128,160 150,170"></path>
+<path d="M226,64 C214,120 200,150 184,170"></path>
+</g>
+</svg>
+<p class="pd">纤维蛋白多聚体交织成网，网罗血小板与红细胞 → 坚实；血块回缩后更结实。</p>
+</div>
+</div>
+<figcaption>血管受损和血小板活化均能启动血液凝固。一期与二期<b>缺一不可</b>。</figcaption>
+</figure>
+</div>
+<div class="mod" id="m-btct">
+<h3>BT 与 CT：两个时间各管一段<span class="tag exam">常一起考</span></h3>
+<p><b>BT（出血时间，bleeding time）</b>反映一期止血，正常 <span class="kn">1~3 分钟</span>（不超过 9 分钟）；<b>CT（凝血时间，clotting time）</b>反映二期止血，正常 <span class="kn">4~12 分钟</span>。两个指标互不相关。</p>
+<figure class="fig" data-visual-id="bt-ct-range" data-visual-relation="BT 1–3 min（上限9）反映一期止血；CT 4–12 min 反映二期止血" data-visual-source="出血时间正常时间为1~3分钟，不超过9分钟。凝血时间……4~12分钟……两个指标分别反映1期二期止血" data-visual-title="BT与CT参考范围对照" data-visual-type="参考范围图">
+<div class="figwrap" style="overflow-x:auto">
+<svg aria-label="出血时间与凝血时间参考范围" role="img" style="min-width:600px" viewBox="0 0 680 210">
+<text class="hE" x="64" y="42">BT 出血时间（bleeding time）— 一期止血</text>
+<rect fill="var(--red-soft)" height="18" rx="9" stroke="var(--red)" stroke-width="1.5" width="95" x="117.5" y="54"></rect>
+<text class="hAnn" x="222" y="68">正常 1~3 min</text>
+<line stroke="var(--amber)" stroke-dasharray="3 3" stroke-width="2" x1="497.5" x2="497.5" y1="50" y2="78"></line>
+<text class="hC fY" x="504" y="52">上限 9 min</text>
+<text class="hE" x="64" y="124">CT 凝血时间（clotting time）— 二期止血</text>
+<rect fill="var(--amber-soft)" height="18" rx="9" stroke="var(--amber)" stroke-width="1.5" width="380" x="260" y="136"></rect>
+<text class="hD fY" text-anchor="middle" x="450" y="150">正常 4~12 min</text>
+<line stroke="var(--border)" stroke-width="1.5" x1="70" x2="646" y1="172" y2="172"></line>
+<g stroke="var(--muted)" stroke-width="1.5">
+<line x1="70" x2="70" y1="168" y2="176"></line><line x1="212.5" x2="212.5" y1="168" y2="176"></line>
+<line x1="355" x2="355" y1="168" y2="176"></line><line x1="497.5" x2="497.5" y1="168" y2="176"></line>
+<line x1="640" x2="640" y1="168" y2="176"></line>
+</g>
+<g class="hC" text-anchor="middle">
+<text x="70" y="192">0</text><text x="212.5" y="192">3</text><text x="355" y="192">6</text>
+<text x="497.5" y="192">9</text><text x="640" y="192">12 min</text>
+</g>
+</svg>
+</div>
+<figcaption>BT管血小板（一期），CT管凝血因子（二期）。</figcaption>
+</figure>
+<p><b>测定方法：</b></p>
+<ul>
+<li><b>BT</b>：标准法用出血时间测定器（固有刀片），在前臂掌侧刺一个深度与长度标准化的小口，滤纸每 30 秒轻触伤口吸血一次，记录到出血停止；传统法针刺耳垂或指尖。</li>
+<li><b>CT</b>：试管法——血液在试管中凝固的时间；试管内表面激活Ⅻ、启动内源性途径。</li>
+</ul>
+<p><b>BT 延长的三大原因：</b></p>
+<ol>
+<li>血管壁异常——少见；</li>
+<li>血小板异常——数量减少（ITP、TTP 等）或功能异常（血小板无力症、服用阿司匹林等抗血小板药物）；</li>
+<li>严重凝血因子缺乏——血友病；严重肝病时凝血因子普遍缺乏。</li>
+</ol>
+<div class="insight"><b>提示</b>：三大原因中血小板因素最重要——临床上把 BT 作为一期止血（血小板止血栓形成）的筛选试验；凝血因子缺乏更多影响 CT。</div>
+</div>
+<div class="mod" id="m-contain">
+<h3>止血为何不向四周蔓延</h3>
+<figure class="fig" data-visual-id="hemostasis-containment" data-visual-relation="受损局部正反馈占优势；两侧正常内皮PGI₂/NO抑制聚集；循环抗凝物质限制扩散" data-visual-source="正常血管的内皮细胞会持续释放前列环素PGI2与一氧化氮……抗凝血酶、蛋白质C系统、TFPI……破损处正反馈占优势" data-visual-title="止血局限于受损局部的机制" data-visual-type="机制示意图">
+<div class="figwrap" style="overflow-x:auto">
+<svg aria-label="止血的局部限定机制" role="img" style="min-width:620px" viewBox="0 0 720 300">
+<text class="hD fA" x="56" y="98">正常内皮（PGI₂、NO）</text>
+<text class="hC" x="56" y="118">持续释放：抑制血小板激活与聚集</text>
+<text class="hC" x="56" y="136">并舒张血管</text>
+<rect fill="var(--accent-soft)" height="64" rx="10" stroke="var(--accent)" stroke-dasharray="5 4" stroke-width="1.5" width="236" x="452" y="84"></rect>
+<text class="hD fA" text-anchor="middle" x="570" y="106">循环抗凝物质</text>
+<text class="hC" text-anchor="middle" x="570" y="126">抗凝血酶 · 蛋白质C系统 · TFPI</text>
+<text class="hC" text-anchor="middle" x="570" y="142">限制凝固向外扩散</text>
+<path d="M500,148 C470,164 440,172 418,180" fill="none" stroke="var(--accent)" stroke-dasharray="5 4" stroke-width="1.8"></path>
+<line stroke="var(--accent)" stroke-width="2" x1="418" x2="418" y1="172" y2="188"></line>
+<line stroke="var(--muted)" stroke-linecap="round" stroke-width="8" x1="36" x2="292" y1="180" y2="180"></line>
+<line stroke="var(--muted)" stroke-linecap="round" stroke-width="8" x1="388" x2="684" y1="180" y2="180"></line>
+<line stroke="var(--muted)" stroke-linecap="round" stroke-width="8" x1="36" x2="292" y1="236" y2="236"></line>
+<line stroke="var(--muted)" stroke-linecap="round" stroke-width="8" x1="388" x2="684" y1="236" y2="236"></line>
+<path d="M290,178 l-7,11 l9,6 l-7,11" fill="none" stroke="var(--red)" stroke-width="2.2"></path>
+<path d="M390,178 l7,11 l-9,6 l7,11" fill="none" stroke="var(--red)" stroke-width="2.2"></path>
+<g fill="var(--accent-soft)" stroke="var(--accent)" stroke-width="1.2">
+<rect height="9" rx="4" width="26" x="64" y="186"></rect><rect height="9" rx="4" width="26" x="100" y="186"></rect>
+<rect height="9" rx="4" width="26" x="136" y="186"></rect><rect height="9" rx="4" width="26" x="172" y="186"></rect>
+<rect height="9" rx="4" width="26" x="208" y="186"></rect><rect height="9" rx="4" width="26" x="244" y="186"></rect>
+<rect height="9" rx="4" width="26" x="64" y="221"></rect><rect height="9" rx="4" width="26" x="100" y="221"></rect>
+<rect height="9" rx="4" width="26" x="136" y="221"></rect><rect height="9" rx="4" width="26" x="172" y="221"></rect>
+<rect height="9" rx="4" width="26" x="460" y="186"></rect><rect height="9" rx="4" width="26" x="496" y="186"></rect>
+<rect height="9" rx="4" width="26" x="532" y="186"></rect><rect height="9" rx="4" width="26" x="568" y="186"></rect>
+<rect height="9" rx="4" width="26" x="604" y="186"></rect><rect height="9" rx="4" width="26" x="640" y="186"></rect>
+</g>
+<g fill="var(--red-soft)" stroke="var(--red)" stroke-width="2.2">
+<circle cx="322" cy="196" r="12"></circle><circle cx="356" cy="192" r="13"></circle>
+<circle cx="340" cy="216" r="14"></circle><circle cx="368" cy="214" r="12"></circle>
+<circle cx="312" cy="222" r="11"></circle><circle cx="348" cy="230" r="11"></circle>
+</g>
+<text class="hC fR" text-anchor="end" x="268" y="214">止血栓</text>
+<path d="M180,196 C240,204 276,206 296,208" fill="none" stroke="var(--accent)" stroke-dasharray="4 4" stroke-width="1.8"></path>
+<line stroke="var(--accent)" stroke-width="2" x1="296" x2="296" y1="200" y2="216"></line>
+<path d="M180,222 C240,214 276,210 296,209" fill="none" stroke="var(--accent)" stroke-dasharray="4 4" stroke-width="1.8"></path>
+<path d="M344,162 A46,46 0 1 1 298,208" fill="none" marker-end="url(#mAm)" stroke="var(--amber)" stroke-dasharray="4 4" stroke-width="2"></path>
+<text class="hD fY" text-anchor="middle" x="344" y="272">破损局部：聚集与凝血的正反馈占优势</text>
+</svg>
+</div>
+<figcaption>三重机制把止血钉在局部：正常内皮抗聚集、循环抗凝物质、局部正反馈。</figcaption>
+</figure>
+<ol>
+<li><b>正常血管部位抗血小板聚集</b>：内皮细胞持续释放前列环素 PGI₂ 与一氧化氮（NO），抑制血小板的激活、粘附与聚集——血小板只在受损部位活化。</li>
+<li><b>抗凝物质限制凝血扩散</b>：循环血液中的抗凝血酶（AT）、蛋白质C系统、组织因子途径抑制物（TFPI）限制凝血过程向外扩散。</li>
+<li><b>受损局部正反馈占优势</b>：血管破损处血小板聚集与凝血激活相互加强，使止血栓在局部形成、不沿血管蔓延。</li>
+</ol>
+<div class="insight"><b>提示</b>：这套精密机制正是<b>生理性止血与病理性血栓形成的关键区别</b>。</div>
+</div>
+<div class="mod" id="m-serum">
+<h3>血浆、血清与体外抗凝</h3>
+<figure class="fig" data-visual-id="plasma-serum" data-visual-relation="血清=凝固后剩余液体，较血浆少纤维蛋白原与被消耗的凝血因子" data-visual-source="血清比血浆少了纤维蛋白原……也少了凝血过程中被消耗掉的凝血因子……抽血化验用枸橼酸钠抗凝" data-visual-title="血浆与血清成分对照" data-visual-type="对照表">
+<div class="tblwrap"><table class="cmp">
+<tbody><tr><th style="width:88px"></th><th>血浆</th><th>血清</th></tr>
+<tr><th>本质</th><td>加抗凝剂后分离出的液体</td><td>血液<b>凝固后剩下的液体</b></td></tr>
+<tr><th>纤维蛋白原</th><td>有</td><td><b>无</b>——凝血中被消耗</td></tr>
+<tr><th>凝血因子</th><td>完整</td><td>少了凝血中被消耗的部分</td></tr>
+<tr><th>备注</th><td>临床抽血化验用<b>枸橼酸钠</b>络合 Ca²⁺ 防凝固</td><td>血块回缩析出的淡黄色液体（见 <a class="xref" href="#m-rel">血小板收缩</a>）</td></tr>
+</tbody></table></div>
+</figure>
+<p class="note">其他体外抗凝：草酸铵/草酸钾与枸橼酸钠均通过<b>去除钙离子</b>抗凝；温热盐水纱布压迫则是促进局部凝血。</p>
+</div>
+</section>
+<!-- ================= ② 血小板 ================= -->
+<section class="sec" id="sec-platelet">
+<div class="sec-head">
+<div class="sec-num">2</div>
+<div><h2>血小板生理</h2><p class="sec-sub">数量与形态 · 结构与颗粒 · 功能 · 五大生理特性（粘附、聚集、释放、吸附、收缩）</p></div>
+</div>
+<div class="mod">
+<h3>数量与形态</h3>
+<p>正常 <span class="kn">100~300×10⁹/L</span>。<span class="kr">＜100×10⁹/L</span> 为血小板减少——出血；<span class="kr">＞400×10⁹/L</span> 为增多——血液粘滞性增加，有血栓倾向。</p>
+<figure class="fig" data-visual-id="platelet-count-scale" data-visual-relation="＜50易出血点、＜100减少出血、100~300正常、＞400血栓倾向" data-visual-source="正常值是100~300×10的9次方……小于50毛细血管脆性增大……大于400粘滞性增加有血栓倾向" data-visual-title="血小板计数参考区间与风险" data-visual-type="数值区间图">
+<div class="figwrap" style="overflow-x:auto">
+<svg aria-label="血小板计数区间" role="img" style="min-width:600px" viewBox="0 0 680 190">
+<rect fill="var(--red-soft)" height="32" width="63" x="60" y="48"></rect>
+<rect fill="var(--amber-soft)" height="32" width="63" x="123" y="48"></rect>
+<rect fill="var(--accent-soft)" height="32" width="252" x="186" y="48"></rect>
+<rect fill="var(--surface-2)" height="32" width="126" x="438" y="48"></rect>
+<rect fill="var(--red-soft)" height="32" width="76" x="564" y="48"></rect>
+<rect fill="none" height="32" stroke="var(--muted)" stroke-width="1.2" width="580" x="60" y="48"></rect>
+<line marker-end="url(#mAg)" stroke="var(--muted)" stroke-width="1.6" x1="60" x2="646" y1="96" y2="96"></line>
+<g stroke="var(--muted)" stroke-width="1.4">
+<line x1="60" x2="60" y1="92" y2="100"></line><line x1="123" x2="123" y1="92" y2="100"></line>
+<line x1="186" x2="186" y1="92" y2="100"></line><line x1="438" x2="438" y1="92" y2="100"></line>
+<line x1="564" x2="564" y1="92" y2="100"></line>
+</g>
+<g class="hC" text-anchor="middle">
+<text x="60" y="116">0</text><text x="123" y="116">50</text><text x="186" y="116">100</text>
+<text x="438" y="116">300</text><text x="564" y="116">400</text>
+</g>
+<line stroke="var(--border)" stroke-dasharray="3 3" stroke-width="1.2" x1="91.5" x2="91.5" y1="80" y2="134"></line>
+<text class="hC fR" text-anchor="middle" x="91.5" y="150">＜50：极易出血点</text>
+<line stroke="var(--border)" stroke-dasharray="3 3" stroke-width="1.2" x1="154.5" x2="154.5" y1="80" y2="156"></line>
+<text class="hC fY" text-anchor="middle" x="154.5" y="172">＜100：减少→出血</text>
+<line stroke="var(--border)" stroke-dasharray="3 3" stroke-width="1.2" x1="312" x2="312" y1="80" y2="134"></line>
+<text class="hD fA" text-anchor="middle" x="312" y="150">正常 100~300</text>
+<line stroke="var(--border)" stroke-dasharray="3 3" stroke-width="1.2" x1="602" x2="602" y1="80" y2="134"></line>
+<text class="hC fR" text-anchor="end" x="640" y="150">＞400：血栓倾向</text>
+</svg>
+</div>
+<figcaption>单位：×10⁹/L。血小板计数是评估出血与血栓风险的常规重要指标。</figcaption>
+</figure>
+<figure class="fig" data-visual-id="platelet-morphology" data-visual-relation="静息双凸圆盘状；活化后棘状球体并伸出细丝尾足" data-visual-source="静态的血小板是双凸圆盘状，活化的血小板是球体伴有细丝状的尾足伸出" data-visual-title="血小板静止与活化形态" data-visual-type="形态对比示意图">
+<div class="duo" data-grid="">
+<div class="panel">
+<h4>静息：双凸圆盘状</h4>
+<svg aria-label="静息血小板" role="img" viewBox="0 0 300 180">
+<ellipse cx="150" cy="90" fill="var(--red-soft)" rx="78" ry="46" stroke="var(--red)" stroke-width="3"></ellipse>
+<ellipse cx="150" cy="90" fill="var(--surface)" opacity=".75" rx="38" ry="19" stroke="var(--red)" stroke-dasharray="3 3" stroke-width="1.5"></ellipse>
+</svg>
+</div>
+<div class="panel">
+<h4>活化：棘状球体＋尾足</h4>
+<svg aria-label="活化血小板" role="img" viewBox="0 0 300 180">
+<g stroke="var(--red)" stroke-linecap="round" stroke-width="6">
+<line x1="150" x2="150" y1="48" y2="28"></line><line x1="181" x2="195" y1="61" y2="47"></line>
+<line x1="194" x2="214" y1="92" y2="92"></line><line x1="181" x2="195" y1="123" y2="137"></line>
+<line x1="150" x2="150" y1="136" y2="156"></line><line x1="119" x2="105" y1="123" y2="137"></line>
+<line x1="106" x2="86" y1="92" y2="92"></line><line x1="119" x2="105" y1="61" y2="47"></line>
+</g>
+<path d="M192,128 C230,150 252,146 272,128" fill="none" stroke="var(--red)" stroke-linecap="round" stroke-width="3"></path>
+<path d="M108,58 C88,34 66,32 48,44" fill="none" stroke="var(--red)" stroke-linecap="round" stroke-width="3"></path>
+<circle cx="150" cy="92" fill="var(--red-soft)" r="44" stroke="var(--red)" stroke-width="3"></circle>
+</svg>
+</div>
+</div>
+</figure>
+</div>
+<div class="mod">
+<h3>分泌颗粒与开放管道</h3>
+<figure class="fig" data-visual-id="platelet-granules" data-visual-relation="致密体/α颗粒/溶酶体内容物经开放管道系统排出，管道与细胞外相通" data-visual-source="致密体含ADP、五羟色胺、钙离子……α颗粒含凝血因子……溶酶体含水解酶……管道由细胞膜向内凹陷形成" data-visual-title="血小板分泌颗粒与开放管道系统" data-visual-type="结构示意图">
+<div class="figwrap" style="overflow-x:auto">
+<svg aria-label="血小板内部结构" role="img" style="min-width:560px" viewBox="0 0 620 400">
+<ellipse cx="250" cy="200" fill="var(--surface-2)" rx="150" ry="140" stroke="var(--red)" stroke-width="3"></ellipse>
+<ellipse cx="250" cy="200" fill="none" opacity=".3" rx="140" ry="130" stroke="var(--red)" stroke-width="1"></ellipse>
+<path d="M250,200 C215,160 205,120 240,95 C262,80 275,68 272,58" fill="none" opacity=".85" stroke="var(--blue)" stroke-linecap="round" stroke-width="7"></path>
+<path d="M250,200 C200,225 160,236 114,240" fill="none" opacity=".85" stroke="var(--blue)" stroke-linecap="round" stroke-width="7"></path>
+<path d="M250,200 C280,245 322,276 360,293" fill="none" opacity=".85" stroke="var(--blue)" stroke-linecap="round" stroke-width="7"></path>
+<circle cx="272" cy="57" fill="var(--surface)" r="6.5" stroke="var(--blue)" stroke-width="2.5"></circle>
+<circle cx="112" cy="240" fill="var(--surface)" r="6.5" stroke="var(--blue)" stroke-width="2.5"></circle>
+<circle cx="362" cy="294" fill="var(--surface)" r="6.5" stroke="var(--blue)" stroke-width="2.5"></circle>
+<text class="hC fB" text-anchor="middle" x="272" y="34">膜表面开口</text>
+<circle cx="210" cy="140" fill="var(--red)" opacity=".88" r="16"></circle>
+<circle cx="204" cy="134" fill="#fff" opacity=".9" r="2"></circle><circle cx="216" cy="144" fill="#fff" opacity=".9" r="2"></circle><circle cx="212" cy="136" fill="#fff" opacity=".9" r="2"></circle>
+<circle cx="300" cy="255" fill="var(--red)" opacity=".88" r="13"></circle>
+<circle cx="330" cy="150" fill="var(--amber)" opacity=".7" r="18"></circle>
+<circle cx="195" cy="255" fill="var(--amber)" opacity=".7" r="15"></circle>
+<circle cx="300" cy="318" fill="var(--blue)" opacity=".7" r="12"></circle>
+<text class="hD fB" x="430" y="104">开放管道系统</text>
+<text class="hC" x="430" y="124">细胞膜内陷形成、贯穿胞质</text>
+<text class="hC" x="430" y="142">与细胞外相通，任何位置可排颗粒</text>
+<path d="M426,110 C390,120 340,140 300,158" fill="none" stroke="var(--blue)" stroke-dasharray="4 4" stroke-width="1.5"></path>
+</svg>
+</div>
+<div class="legend">
+<span><i class="dot dR"></i>致密体：ADP、5-羟色胺、Ca²⁺（促聚集）</span>
+<span><i class="dot dY"></i>α颗粒：含凝血因子等多种物质</span>
+<span><i class="dot dB"></i>溶酶体：水解酶</span>
+<span><i class="dot dL"></i>开放管道：颗粒内容物经管道排出</span>
+</div>
+</figure>
+<p>致密体富含 <span class="kn">Ca²⁺</span>——胞质 Ca²⁺ 升高会触发血小板变形、受体暴露与分泌等一系列反应，是聚集的关键信号。</p>
+</div>
+<div class="mod">
+<h3>三大功能与减少原因<span class="tag exam">易考数值</span></h3>
+<ol>
+<li><b>维持血管内皮完整性（最重要）</b>：血小板可与内皮细胞融合、更新膜成分，并释放营养性物质支持内皮存活与修复。当血小板 <span class="kr">＜50×10⁹/L</span> 时毛细血管脆性增大——微小创伤或血压略升即可出现皮肤粘膜出血点；临床可见瘀点瘀斑、刷牙牙龈易出血。</li>
+<li><b>参与生理性止血与凝血</b>：血管损伤后经粘附、聚集、释放形成止血栓，并参与血液凝固（二期止血）。</li>
+<li><b>促进修复</b>：释放血小板源生长因子（PDGF）等，促进血管内皮细胞、平滑肌细胞与成纤维细胞增殖。</li>
+</ol>
+<p><b>血小板减少的两大原因</b>：生成减少（骨髓造血障碍、巨核细胞减少）；破坏增多（如免疫性血小板减少症）。</p>
+</div>
+<div class="mod">
+<h3>生成与破坏：TPO 对 EPO<span class="tag exam">常放一起考</span></h3>
+<figure class="fig" data-visual-id="tpo-epo-compare" data-visual-relation="TPO肝源促血小板生成；EPO肾源促红细胞生成，肾衰减少致肾性贫血" data-visual-source="血小板生成素主要来自于肝脏……促红细胞生成素来自于肾脏，慢性肾衰导致EPO减少引起肾性贫血" data-visual-title="TPO与EPO调节对照" data-visual-type="对照表">
+<div class="tblwrap"><table class="cmp">
+<tbody><tr><th style="width:88px"></th><th>TPO 血小板生成素</th><th>EPO 促红细胞生成素</th></tr>
+<tr><th>来源</th><td><b>肝脏</b></td><td><b>肾脏</b></td></tr>
+<tr><th>作用</th><td>促进骨髓制造与释放血小板</td><td>促进红细胞生成</td></tr>
+<tr><th>临床</th><td>重组人 TPO 已用于血小板减少症治疗</td><td>慢性肾衰 → EPO↓ → 肾性贫血；可补充 EPO</td></tr>
+</tbody></table></div>
+<figcaption>来源（肝/肾）与对象（血小板/红细胞）不同，勿混淆。</figcaption>
+</figure>
+<p><b>生成</b>：骨髓中成熟巨核细胞的胞质脱落成块 → 血小板。<b>破坏</b>：主要在肝、脾、肺；生理性止血中的消耗并非主要途径。</p>
+</div>
+<div class="mod" id="m-adhesion">
+<h3>粘附：三要素与两条路线</h3>
+<p><b>粘附</b>＝血小板附着于非血小板表面（如受损血管壁）。主路线三要素：<b>内皮下胶原纤维 + 血浆 vWF（血管性血友病因子）+ 血小板膜 GPⅠb/Ⅸ/Ⅴ</b>。</p>
+<figure class="fig" data-visual-id="adhesion-chain" data-visual-relation="胶原–vWF变构–GPⅠb/Ⅸ/Ⅴ为主路线；GPⅠa/Ⅱa与GPⅥ直接结合胶原不需vWF" data-visual-source="胶原与vWF结合变构，与GP1B95复合物结合使血小板粘附……糖蛋白1a2a和糖蛋白6直接跟胶原结合不需要vWF" data-visual-title="血小板粘附的两条分子路线" data-visual-type="流程示意图">
+<div class="chainwrap">
+<h4>主路线（需 vWF）</h4>
+<p class="cd">血管内皮受损 → 暴露内皮下组织（尤其胶原纤维）</p>
+<div class="chain">
+<span class="cnode">内皮下<b>胶原纤维</b>暴露</span><span class="carr">→</span>
+<span class="cnode">结合血浆 <b>vWF</b></span><span class="carr">→</span>
+<span class="cnode"><b>vWF 变构</b></span><span class="carr">→</span>
+<span class="cnode">结合膜上 <b>GPⅠb/Ⅸ/Ⅴ</b></span><span class="carr">→</span>
+<span class="cnode" style="border-color:var(--red)"><b>血小板粘附于血管壁</b></span>
+</div>
+</div>
+<div class="chainwrap">
+<h4>备用路线（不需 vWF）</h4>
+<p class="cd">血流缓慢处（如下肢深静脉）内皮受损时易借此成栓——久坐人群的深静脉血栓与此相关</p>
+<div class="chain">
+<span class="cnode">胶原纤维</span><span class="carr">→</span>
+<span class="cnode"><b>GPⅠa/Ⅱa</b> 或 <b>GPⅥ</b> 直接结合</span><span class="carr">→</span>
+<span class="cnode" style="border-color:var(--red)">血小板直接粘附（易成血栓）</span>
+</div>
+</div>
+<figcaption>三要素中任何一个环节受损 → 粘附功能障碍 → 出血（生理性止血机制受损）。</figcaption>
+</figure>
+<p class="note">粘附的血小板随即被活化，进入聚集环节（见下）。</p>
+</div>
+<div class="mod" id="m-aggregation">
+<h3>聚集：GPⅡb/Ⅲa 桥联</h3>
+<p><b>聚集</b>＝血小板互相粘着在一起。三要素：<span class="kn">Ca²⁺、GPⅡb/Ⅲa、纤维蛋白原</span>。<b>致聚剂</b>：生理性——ADP、TXA₂、胶原、凝血酶；病理性——细菌、病毒、免疫复合物、某些药物。</p>
+<figure class="fig" data-visual-id="aggregation-bridge" data-visual-relation="活化使GPⅡb/Ⅲa受体暴露，相邻血小板经同一纤维蛋白原分子在Ca²⁺参与下桥联" data-visual-source="血小板活化之后膜上的糖蛋白2B3a上的纤维蛋白原受体就暴露出来……相邻的血小板跟同一个纤维蛋白原分子结合" data-visual-title="GPⅡb/Ⅲa–纤维蛋白原桥联聚集" data-visual-type="结构示意图">
+<div class="figwrap" style="overflow-x:auto">
+<svg aria-label="血小板聚集的桥联结构" role="img" style="min-width:580px" viewBox="0 0 660 320">
+<text class="hD fP" text-anchor="middle" x="200" y="88">GPⅡb/Ⅲa 暴露</text>
+<text class="hC" text-anchor="middle" x="200" y="100">活化后受体从膜内转出</text>
+<line stroke="var(--purple)" stroke-dasharray="3 3" stroke-width="1.3" x1="246" x2="246" y1="106" y2="168"></line>
+<text class="hD fB" text-anchor="middle" x="330" y="96">纤维蛋白原（桥）</text>
+<text class="hC" text-anchor="middle" x="330" y="78">两端分别结合相邻血小板</text>
+<line stroke="var(--blue)" stroke-dasharray="3 3" stroke-width="1.3" x1="330" x2="330" y1="104" y2="170"></line>
+<circle cx="175" cy="185" fill="var(--red-soft)" r="80" stroke="var(--red)" stroke-width="3"></circle>
+<circle cx="485" cy="185" fill="var(--red-soft)" r="80" stroke="var(--red)" stroke-width="3"></circle>
+<rect fill="var(--purple)" height="28" opacity=".9" rx="6" width="24" x="250" y="172"></rect>
+<rect fill="var(--purple)" height="28" opacity=".9" rx="6" width="24" x="386" y="172"></rect>
+<line stroke="var(--blue)" stroke-width="5" x1="274" x2="386" y1="186" y2="186"></line>
+<circle cx="288" cy="186" fill="var(--blue)" r="11"></circle>
+<circle cx="372" cy="186" fill="var(--blue)" r="11"></circle>
+<circle cx="330" cy="148" fill="var(--amber-soft)" r="8" stroke="var(--amber)" stroke-width="1.5"></circle>
+<circle cx="330" cy="224" fill="var(--amber-soft)" r="8" stroke="var(--amber)" stroke-width="1.5"></circle>
+<text class="hC fY" text-anchor="middle" x="330" y="248">Ca²⁺参与</text>
+<text class="hC" text-anchor="middle" x="330" y="298">已活化血小板释放的 ADP、TXA₂ 使邻近游离血小板活化（正反馈）</text>
+</svg>
+</div>
+<figcaption>静息血小板膜上的 GPⅡb/Ⅲa 处于低亲和力状态、藏于膜内，不能结合纤维蛋白原；<b>活化后才暴露受体</b>。</figcaption>
+</figure>
+<div class="insight"><b>区分</b>：粘附＝附着于<b>非血小板表面</b>（血管壁）；聚集＝<b>血小板之间</b>相互粘着。</div>
+</div>
+<div class="mod" id="m-curve">
+<h3>聚集时相与聚集曲线<span class="tag exam">浓度分级常考</span></h3>
+<p>透光性越高＝聚集越强；平台＝聚集完成；回落＝解聚。点击切换不同致聚剂条件：</p>
+<figure class="fig" data-visual-id="aggregation-curve" data-visual-relation="低浓度可逆第一时相；中浓度经内源性ADP进入第二时相；高浓度与胶原直接不可逆" data-visual-source="低浓度的ADP凝血酶一般引起第一相……中等浓度第一相结束后达到第二相……高浓度直接引发第二相……胶原直接引起第二相" data-visual-title="不同致聚剂浓度下的聚集曲线" data-visual-type="交互曲线图">
+<div class="seg" id="agg-seg">
+<button data-mode="low">低浓度 ADP/凝血酶</button>
+<button data-mode="mid">中浓度 ADP/凝血酶</button>
+<button data-mode="high">高浓度 ADP/凝血酶</button>
+<button data-mode="col">胶原</button>
+</div>
+<div class="figwrap" style="overflow-x:auto">
+<svg aria-label="血小板聚集曲线（可切换条件）" role="img" style="min-width:580px" viewBox="0 0 640 372">
+<line class="lnM" marker-end="url(#mAg)" x1="64" x2="64" y1="332" y2="36"></line>
+<line class="lnM" marker-end="url(#mAg)" x1="64" x2="612" y1="332" y2="332"></line>
+<line stroke="var(--border)" stroke-dasharray="3 4" stroke-width="1.5" x1="110" x2="110" y1="332" y2="66"></line>
+<text class="hC" text-anchor="middle" x="110" y="56">加入致聚剂</text>
+<line opacity=".45" stroke="var(--muted)" stroke-dasharray="4 5" stroke-width="1" x1="64" x2="612" y1="84" y2="84"></line>
+<text class="hC" text-anchor="end" x="606" y="76">平台＝聚集完成（最大聚集率）</text>
+<text class="hC" x="64" y="28">透光度（越高＝聚集越强）</text>
+<text class="hC" text-anchor="end" x="612" y="356">时间 →</text>
+<path class="curveR" d="M64,302 L110,302 C150,298 168,252 200,208 C228,170 254,140 284,148 C304,154 314,164 330,166 C354,168 368,150 396,118 C424,90 456,84 495,84 L612,84" id="agg-path"></path>
+<g id="ann-low" style="display:none">
+<text class="hAnn" text-anchor="middle" x="245" y="126">第一时相（可逆）</text>
+<text class="hAnn" text-anchor="middle" x="445" y="262">回落＝解聚（正常）</text>
+</g>
+<g id="ann-mid">
+<text class="hAnn" text-anchor="middle" x="195" y="150">第一时相</text>
+<text class="hC" text-anchor="middle" x="345" y="205">释放内源性ADP</text>
+<text class="hAnn" text-anchor="middle" x="500" y="122">第二时相（不可逆）</text>
+</g>
+<g id="ann-high" style="display:none">
+<text class="hAnn" text-anchor="middle" x="410" y="150">第二时相（不可逆）</text>
+</g>
+<g id="ann-col" style="display:none">
+<text class="hAnn" text-anchor="middle" x="415" y="150">胶原：直接第二时相</text>
+</g>
+</svg>
+</div>
+<p id="agg-desc">中等浓度：第一时相后，活化血小板释放内源性ADP（及TXA₂）→ 自动进入第二时相。</p>
+<figcaption>临床功能检测：以 ADP、肾上腺素、胶原、花生四烯酸作致聚剂诱发聚集，观察最大聚集率。</figcaption>
+</figure>
+</div>
+<div class="mod" id="m-adp">
+<h3>ADP 受体、Ca²⁺与抗血小板药</h3>
+<figure class="fig" data-visual-id="adp-receptor-drug-map" data-visual-relation="ADP经P2Y12（Gi→cAMP↓）与P2Y1（Gq→Ca²⁺↑）促聚集；氯吡格雷拮抗P2Y12" data-visual-source="P2Y12偶联Gi cAMP减少；P2Y1偶联Gq钙离子浓度升高……氯吡格雷就是P2Y12受体的拮抗剂" data-visual-title="ADP受体信号与氯吡格雷靶点" data-visual-type="机制示意图">
+<div class="figwrap" style="overflow-x:auto">
+<svg aria-label="ADP受体信号通路与药物靶点" role="img" style="min-width:620px" viewBox="0 0 720 302">
+<rect class="bx" height="64" rx="10" width="130" x="36" y="116"></rect>
+<text class="hE" text-anchor="middle" x="101" y="144">ADP</text>
+<text class="hC" text-anchor="middle" x="101" y="164">外源/内源机制相同</text>
+<path class="lnP" d="M166,138 C230,110 250,84 298,70" marker-end="url(#mAp)"></path>
+<path class="lnB" d="M166,158 C230,186 250,212 298,226" marker-end="url(#mAb)"></path>
+<rect fill="var(--purple-soft)" height="26" rx="13" stroke="var(--purple)" stroke-dasharray="4 3" stroke-width="1.3" width="220" x="300" y="2"></rect>
+<text class="hC fP" text-anchor="middle" x="410" y="20">氯吡格雷（P2Y12 拮抗剂）</text>
+<rect class="bxP" height="90" rx="10" width="220" x="300" y="34"></rect>
+<text class="hD fP" text-anchor="middle" x="410" y="60">P2Y12（主要受体）</text>
+<text class="hC" text-anchor="middle" x="410" y="82">偶联 Gi：抑制腺苷酸环化酶</text>
+<text class="hC" text-anchor="middle" x="410" y="102">cAMP ↓</text>
+<rect class="bxB" height="90" rx="10" width="220" x="300" y="182"></rect>
+<text class="hD fB" text-anchor="middle" x="410" y="208">P2Y1</text>
+<text class="hC" text-anchor="middle" x="410" y="230">偶联 Gq：胞质 Ca²⁺ ↑</text>
+<text class="hC" text-anchor="middle" x="410" y="250">Ca²⁺ ↑</text>
+<path class="lnM" d="M520,80 C560,95 578,112 590,130" marker-end="url(#mAg)"></path>
+<path class="lnM" d="M520,226 C560,212 578,196 590,178" marker-end="url(#mAg)"></path>
+<rect class="bxY" height="72" rx="10" width="110" x="590" y="118"></rect>
+<text class="hD fY" text-anchor="middle" x="645" y="160">促聚集</text>
+<text class="hC" text-anchor="middle" x="370" y="294">阿昔单抗 ⊣ GPⅡb/Ⅲa　｜　血小板无力症＝GPⅡb/Ⅲa缺乏　｜　最终通路：↑cAMP 或 ↓Ca²⁺ 即抗聚集</text>
+</svg>
+</div>
+<figcaption>ADP 的两条受体通路殊途同归：cAMP↓ 与 Ca²⁺↑ 都促进聚集。</figcaption>
+</figure>
+<p><b>Ca²⁺升高促聚集的机制</b>：</p>
+<ul>
+<li>激活收缩蛋白系统（肌动蛋白、肌球蛋白、微管）——类似肌肉收缩、分解 ATP，血小板变形、伸出尾足（对应活化形态）；</li>
+<li>促进致密体释放内源性 ADP 等致聚物质。注意：<b>GPⅡb/Ⅲa 受体的暴露由「血小板活化」触发</b>，而非 Ca²⁺直接触发；游离血小板的活化来自已活化血小板释放的 ADP、TXA₂——正反馈。</li>
+</ul>
+<p><b>TXA₂ 的作用</b>：下调血小板内 cAMP、上调 GPⅡb/Ⅲa 表达，正反馈促进聚集。</p>
+<div class="insight"><b>药理原则</b>：抗血小板聚集归根到底是<b>提高胞质 cAMP 或降低胞质 Ca²⁺</b>——氯吡格雷阻断 ADP-P2Y12 通路，阿昔单抗直接拮抗 GPⅡb/Ⅲa；血小板无力症即 GPⅡb/Ⅲa 缺乏。</div>
+</div>
+<div class="mod" id="m-rel">
+<h3>释放、吸附与收缩</h3>
+<div class="grid3">
+<div class="mcard">
+<h4>③ 释放</h4>
+<p>致聚剂（如凝血酶）作用于膜受体 → 血小板激活 → 排出致密体、α颗粒、溶酶体内容物。</p>
+<span class="lbl">释放物四类</span>
+<ul>
+<li>缩血管：5-羟色胺、TXA₂</li>
+<li>促聚集：ADP、TXA₂（既缩血管又促聚集——正反馈扩大聚集）</li>
+<li>促凝：血小板第3因子（PF3，磷脂）、部分凝血因子、Ca²⁺</li>
+<li>修复：PDGF 等生长因子</li>
+</ul>
+</div>
+<div class="mcard">
+<h4>④ 吸附</h4>
+<p>血小板膜外表面吸附凝血因子 <b>Ⅱ、Ⅶ、Ⅸ、Ⅹ</b>——经 Ca²⁺ 连于带负电的磷脂表面（即<a class="xref" href="#m-calcium">钙桥</a>）。</p>
+<span class="lbl">意义</span>
+<p>局部血小板膜外凝血因子浓度升高，有利于血液凝固进行。</p>
+</div>
+<div class="mcard">
+<h4>⑤ 收缩</h4>
+<p>活化后胞质 Ca²⁺↑ → 收缩蛋白系统收缩 → <b>血块回缩</b>，形成坚实止血栓。</p>
+<span class="lbl">产物</span>
+<p>析出的淡黄色液体即<b>血清</b>（见 <a class="xref" href="#m-serum">血浆与血清</a>）。</p>
+</div>
+</div>
+</div>
+<div class="mod">
+<h3>血管平衡与阿司匹林</h3>
+<p>正常血管内皮释放 <b>PGI₂、NO</b>（抗聚集＋舒血管）；受损血管则两者释放减少，且活化血小板临时合成释放 <b>TXA₂</b>（正反馈促聚集）——血小板血栓容易在受损处形成。血管内皮受损是血栓性疾病最常见的原因。</p>
+<figure class="fig" data-visual-id="aspirin-cox-map" data-visual-relation="血小板COX-1→TXA₂促聚集，内皮COX-2→PGI₂抗聚集；小剂量阿司匹林抑COX-1" data-visual-source="血管内皮里面是COX2生成PGI2，血小板里面是COX1生成TXA2。小剂量阿司匹林抑制COX1……罗非昔布已不在市场流通" data-visual-title="阿司匹林对COX两条通路的影响" data-visual-type="机制示意图">
+<div class="figwrap" style="overflow-x:auto">
+<svg aria-label="花生四烯酸代谢与阿司匹林" role="img" style="min-width:620px" viewBox="0 0 720 340">
+<rect fill="var(--purple-soft)" height="30" rx="15" stroke="var(--purple)" stroke-width="1.4" width="272" x="36" y="16"></rect>
+<text class="hC fP" text-anchor="middle" x="172" y="36">小剂量阿司匹林 ⊣ COX-1 → 抗血小板聚集</text>
+<rect class="bx" height="30" rx="15" stroke-dasharray="4 3" width="180" x="322" y="16"></rect>
+<text class="hC fM" text-anchor="middle" x="412" y="36">大剂量：同时抑制 COX-2</text>
+<rect class="bx" height="60" rx="10" width="140" x="36" y="130"></rect>
+<text class="hA" text-anchor="middle" x="106" y="156">花生四烯酸</text>
+<text class="hC" text-anchor="middle" x="106" y="176">共同底物</text>
+<path class="lnR" d="M176,148 C214,136 236,116 252,102" marker-end="url(#mAr)"></path>
+<text class="hD fR" text-anchor="middle" x="216" y="104">COX-1</text>
+<rect class="bxR" height="56" rx="10" width="158" x="252" y="64"></rect>
+<text class="hE fR" text-anchor="middle" x="331" y="88">TXA₂</text>
+<text class="hC" text-anchor="middle" x="331" y="108">血小板：临时合成释放</text>
+<path class="lnR" d="M410,92 L444,92" marker-end="url(#mAr)"></path>
+<rect class="bxR" height="96" rx="10" width="244" x="446" y="58"></rect>
+<text class="hC" x="460" y="86">cAMP↓、维持 Ca²⁺↑</text>
+<text class="hC" x="460" y="108">上调 GPⅡb/Ⅲa 表达</text>
+<text class="hD fR" x="460" y="134">→ 促聚集（正反馈）</text>
+<path class="lnA" d="M176,176 C214,190 236,210 252,222" marker-end="url(#mAt)"></path>
+<text class="hD fA" text-anchor="middle" x="216" y="208">COX-2</text>
+<rect class="bxA" height="56" rx="10" width="158" x="252" y="194"></rect>
+<text class="hE fA" text-anchor="middle" x="331" y="218">PGI₂</text>
+<text class="hC" text-anchor="middle" x="331" y="238">血管内皮：前列环素</text>
+<path class="lnA" d="M410,222 L444,222" marker-end="url(#mAt)"></path>
+<rect class="bxA" height="96" rx="10" width="244" x="446" y="188"></rect>
+<text class="hC" x="460" y="216">抑制血小板聚集</text>
+<text class="hC" x="460" y="238">舒张血管</text>
+<text class="hD fA" x="460" y="264">→ 正常血管难以成栓</text>
+<rect fill="var(--red-soft)" height="30" rx="15" stroke="var(--red)" stroke-dasharray="4 3" stroke-width="1.4" width="470" x="36" y="300"></rect>
+<text class="hC fR" text-anchor="middle" x="271" y="319">罗非昔布 ⊣ COX-2 → PGI₂↓ → 促血栓（心梗风险↑）→ 已退市</text>
+<path d="M250,300 C226,278 216,252 216,232" fill="none" marker-end="url(#mAr)" stroke="var(--red)" stroke-dasharray="4 3" stroke-width="1.5"></path>
+</svg>
+</div>
+<figcaption>小剂量阿司匹林抑制 COX-1 → 减少 TXA₂ → 抗血小板聚集；氯吡格雷则从 ADP-P2Y12 通路独立抗聚集——<b>冠脉支架术后两药常联用</b>。大剂量时阿司匹林同时抑制 COX-2（一个通路抗聚集、一个通路促聚集），净效应取决于对哪条通路抑制更强。</figcaption>
+</figure>
+</div>
+</section>
+<!-- ================= ③ 血液凝固 ================= -->
+<section class="sec" id="sec-coag">
+<div class="sec-head">
+<div class="sec-num">3</div>
+<div><h2>血液凝固</h2><p class="sec-sub">凝血因子 · 钙桥与华法林 · 外源/内源/共同途径 · 体内启动 · APTT与PT</p></div>
+</div>
+<div class="mod">
+<h3>凝血因子要点<span class="tag exam">除Ⅳ外均为蛋白质</span></h3>
+<ul>
+<li><b>定义与数目</b>：直接参与血液凝固的物质；共 <span class="kn">13 个</span>（罗马数字Ⅰ~ⅩⅢ，无Ⅵ——Ⅵ即活化的Ⅴ）；另有前激肽释放酶与高分子量激肽原参与。</li>
+<li><b>分布与性质</b>：除 <b>Ⅲ（组织因子，位于血管外）</b>外均存在于血液——抽血标本不会因Ⅲ自发凝固；除 <b>Ⅳ（Ca²⁺）</b>外均为蛋白质。</li>
+<li><b>必记四种</b>：Ⅰ 纤维蛋白原、Ⅱ 凝血酶原、Ⅲ 组织因子、Ⅳ Ca²⁺。</li>
+<li><b>辅因子</b>：Ⅲ、Ⅴ、Ⅷ＋高分子量激肽原——使凝血反应加快<b>几百到几千倍</b>。</li>
+<li><b>来源与活化</b>：凝血因子主要由<b>肝脏</b>合成——肝损伤时凝血与纤溶功能受损（TPO 分泌减少还会影响血小板生成）；活化型在罗马数字右下角加「a」。</li>
+<li><b>维生素K依赖因子：Ⅱ、Ⅶ、Ⅸ、Ⅹ</b>。维生素K吸收障碍（梗阻性黄疸）或肠道菌群紊乱（长期广谱抗生素）→ 合成不足 → 关注 PT 变化。抗凝蛋白蛋白质C同样依赖维生素K（见④）。</li>
+<li><b>组织因子（Ⅲ）</b>位于血管外膜：内皮完整时血液不接触Ⅲ；血管破损暴露即启动外源凝血。DIC 等病理状态可有大量组织因子表达。</li>
+</ul>
+</div>
+<div class="mod" id="m-calcium">
+<h3>钙桥与华法林</h3>
+<figure class="fig" data-visual-id="calcium-bridge-warfarin" data-visual-relation="γ-羧基谷氨酸经Ca²⁺钙桥连于负电磷脂；华法林抑制维生素K还原酶阻断此过程" data-visual-source="钙离子结合到带负电的磷脂，凝血因子二七九十的伽马羧基谷氨酸能够结合钙离子……华法林会抑制维生素K还原酶" data-visual-title="钙桥机制与华法林抗凝" data-visual-type="机制示意图">
+<div class="figwrap" style="overflow-x:auto">
+<svg aria-label="钙桥与华法林机制" role="img" style="min-width:620px" viewBox="0 0 720 396">
+<text class="hC" x="24" y="36">血小板活化后：带负电的磷脂（头部−）翻转到膜外</text>
+<g fill="none" opacity=".65" stroke="var(--amber)" stroke-width="2">
+<path d="M70,76 C65,66 73,58 68,46"></path><path d="M70,76 C75,66 67,58 72,46"></path>
+<path d="M125,76 C120,66 128,58 123,46"></path><path d="M125,76 C130,66 122,58 127,46"></path>
+<path d="M180,76 C175,66 183,58 178,46"></path><path d="M180,76 C185,66 177,58 182,46"></path>
+<path d="M235,76 C230,66 238,58 233,46"></path><path d="M235,76 C240,66 232,58 237,46"></path>
+<path d="M290,76 C285,66 293,58 288,46"></path><path d="M290,76 C295,66 287,58 292,46"></path>
+<path d="M345,76 C340,66 348,58 343,46"></path><path d="M345,76 C350,66 342,58 347,46"></path>
+<path d="M400,76 C395,66 403,58 398,46"></path><path d="M400,76 C405,66 397,58 402,46"></path>
+<path d="M455,76 C450,66 458,58 453,46"></path><path d="M455,76 C460,66 452,58 457,46"></path>
+<path d="M510,76 C505,66 513,58 508,46"></path><path d="M510,76 C515,66 507,58 512,46"></path>
+<path d="M565,76 C560,66 568,58 563,46"></path><path d="M565,76 C570,66 562,58 567,46"></path>
+<path d="M620,76 C615,66 623,58 618,46"></path><path d="M620,76 C625,66 617,58 622,46"></path>
+</g>
+<g fill="var(--red-soft)" stroke="var(--red)" stroke-width="1.5">
+<circle cx="70" cy="84" r="8"></circle><circle cx="125" cy="84" r="8"></circle><circle cx="180" cy="84" r="8"></circle>
+<circle cx="235" cy="84" r="8"></circle><circle cx="290" cy="84" r="8"></circle><circle cx="345" cy="84" r="8"></circle>
+<circle cx="400" cy="84" r="8"></circle><circle cx="455" cy="84" r="8"></circle><circle cx="510" cy="84" r="8"></circle>
+<circle cx="565" cy="84" r="8"></circle><circle cx="620" cy="84" r="8"></circle>
+</g>
+<g class="hC fR" text-anchor="middle">
+<text x="125" y="88">−</text><text x="345" y="88">−</text><text x="565" y="88">−</text>
+</g>
+<text class="hC" text-anchor="end" x="690" y="88">血小板膜</text>
+<g fill="var(--amber-soft)" stroke="var(--amber)" stroke-width="1.5">
+<circle cx="125" cy="106" r="10"></circle><circle cx="345" cy="106" r="10"></circle><circle cx="565" cy="106" r="10"></circle>
+</g>
+<g class="hC fY" text-anchor="middle">
+<text style="font-size:10.5px" x="125" y="110">Ca²⁺</text><text style="font-size:10.5px" x="345" y="110">Ca²⁺</text><text style="font-size:10.5px" x="565" y="110">Ca²⁺</text>
+</g>
+<text class="hD fY" text-anchor="end" x="108" y="109">钙桥</text>
+<rect fill="var(--purple-soft)" height="14" rx="4" stroke="var(--purple)" stroke-width="1.2" width="52" x="99" y="120"></rect>
+<rect fill="var(--purple-soft)" height="14" rx="4" stroke="var(--purple)" stroke-width="1.2" width="52" x="319" y="120"></rect>
+<rect fill="var(--purple-soft)" height="14" rx="4" stroke="var(--purple)" stroke-width="1.2" width="52" x="539" y="120"></rect>
+<rect fill="var(--red-soft)" height="36" rx="8" stroke="var(--red)" stroke-width="1.5" width="540" x="90" y="134"></rect>
+<text class="hE fR" text-anchor="middle" x="360" y="157">凝血因子 Ⅱ / Ⅶ / Ⅸ / Ⅹ</text>
+<text class="hC fP" text-anchor="middle" x="360" y="192">因子含 γ-羧基谷氨酸残基（Gla，经维生素K羧基化成熟）</text>
+<rect class="bx" height="52" rx="10" width="130" x="40" y="250"></rect>
+<text class="hA" text-anchor="middle" x="105" y="282">维生素K</text>
+<line class="lnY" marker-end="url(#mAm)" x1="170" x2="232" y1="276" y2="276"></line>
+<text class="hC" text-anchor="middle" x="201" y="262">维生素K还原酶</text>
+<rect fill="var(--red-soft)" height="26" rx="13" stroke="var(--red)" stroke-dasharray="4 3" stroke-width="1.3" width="140" x="150" y="214"></rect>
+<text class="hC fR" text-anchor="middle" x="220" y="231">华法林 ⊣ 此步</text>
+<path d="M216,240 C208,252 202,260 200,268" fill="none" marker-end="url(#mAr)" stroke="var(--red)" stroke-dasharray="3 3" stroke-width="1.4"></path>
+<rect class="bx" height="52" rx="10" width="150" x="232" y="250"></rect>
+<text class="hA" text-anchor="middle" x="307" y="272">羧基化酶</text>
+<text class="hC" text-anchor="middle" x="307" y="290">需维生素K参与</text>
+<line class="lnY" marker-end="url(#mAm)" x1="382" x2="442" y1="276" y2="276"></line>
+<text class="hC" text-anchor="middle" x="412" y="262">羧基化</text>
+<rect class="bx" height="52" rx="10" width="238" x="442" y="250"></rect>
+<text class="hA" text-anchor="middle" x="561" y="270">谷氨酸 → γ-羧基谷氨酸</text>
+<text class="hC" text-anchor="middle" x="561" y="290">Ⅱ/Ⅶ/Ⅸ/Ⅹ 成熟</text>
+<path d="M561,250 L561,176" fill="none" marker-end="url(#mAp)" stroke="var(--purple)" stroke-dasharray="5 4" stroke-width="1.6"></path>
+<text class="hC fP" x="568" y="214">挂上钙桥</text>
+<rect class="bx" height="44" rx="10" width="640" x="40" y="330"></rect>
+<text class="hA" text-anchor="middle" x="360" y="358">无 γ-羧基谷氨酸 → 挂不上钙桥 → 凝血受阻（华法林的抗凝原理）</text>
+</svg>
+</div>
+<figcaption>理解钙桥就理解了华法林：华法林抑制维生素K还原酶 → 羧基化受阻 → 因子无法经 Ca²⁺ 挂上磷脂 → 凝血链中断。华法林同时也减少蛋白质C的合成（见④）。</figcaption>
+</figure>
+</div>
+<div class="mod">
+<h3>途径全景：外源 · 内源 · 共同<span class="tag exam">启动因子常考</span></h3>
+<p>凝血三基本步骤：<b>①凝血酶原酶复合物形成 → ②凝血酶形成 → ③纤维蛋白形成（纤维蛋白多聚体）</b>。外源性途径由<span class="kb" style="color:var(--blue);font-weight:700">Ⅲ（组织因子）</span>启动；内源性途径由<span class="kb" style="color:var(--purple);font-weight:700">Ⅻ</span>启动。</p>
+<figure class="fig" data-visual-id="coagulation-cascade" data-visual-relation="外源（Ⅲ启动）与内源（Ⅻ启动）分别经酶复合物激活Ⅹ，汇入凝血酶原酶复合物→凝血酶→纤维蛋白多聚体；虚线为反馈" data-visual-source="外源性途径启动因子是凝血因子3……内源性启动因子是12因子……Ⅸ酶复合物激活第10因子……凝血酶原酶复合物……" data-visual-title="凝血途径级联全景" data-visual-type="途径关系图">
+<div class="figwrap" style="overflow-x:auto">
+<svg aria-label="凝血途径级联全景" role="img" style="min-width:780px" viewBox="0 0 880 700">
+<text class="hD fB" text-anchor="middle" x="150" y="26">外源性途径</text>
+<text class="hC" text-anchor="middle" x="150" y="44">需组织因子Ⅲ（因子在血管外）</text>
+<text class="hD fP" text-anchor="middle" x="700" y="26">内源性途径</text>
+<text class="hC" text-anchor="middle" x="700" y="44">所需因子全部在血液中</text>
+<rect class="bx" height="44" rx="10" width="240" x="320" y="18"></rect>
+<text class="hA" text-anchor="middle" x="440" y="46">血管破损（共同起点）</text>
+<path class="lnM" d="M336,64 C260,80 190,84 162,92" marker-end="url(#mAg)"></path>
+<path class="lnM" d="M544,64 C620,80 668,84 694,92" marker-end="url(#mAg)"></path>
+<rect class="bxB" height="56" rx="10" width="232" x="34" y="94"></rect>
+<text class="hA fB" text-anchor="middle" x="150" y="116">Ⅲ 组织因子（外源启动）</text>
+<text class="hC" text-anchor="middle" x="150" y="136">位于血管外膜，破损后暴露于血液</text>
+<path class="lnB" d="M150,150 L150,176" marker-end="url(#mAb)"></path>
+<rect class="bxB" height="54" rx="10" width="232" x="34" y="178"></rect>
+<text class="hA fB" text-anchor="middle" x="150" y="200">Ⅶ → Ⅶa</text>
+<text class="hC" text-anchor="middle" x="150" y="220">Ⅶ可被凝血酶等反馈激活</text>
+<path class="lnB" d="M150,232 L150,260" marker-end="url(#mAb)"></path>
+<rect class="bxB" height="80" rx="10" width="256" x="22" y="262"></rect>
+<text class="hA fB" text-anchor="middle" x="150" y="288">Ⅶa-Ⅲ-Ca²⁺ 复合物</text>
+<text class="hC" text-anchor="middle" x="150" y="308">Ⅲ为辅因子（加速反应）</text>
+<text class="hC" text-anchor="middle" x="150" y="326">激活Ⅹ，同时也能激活Ⅸ</text>
+<rect fill="var(--accent-soft)" height="42" rx="21" stroke="var(--accent)" stroke-dasharray="5 4" stroke-width="1.4" width="220" x="40" y="394"></rect>
+<text class="hC fA" text-anchor="middle" x="150" y="420">TFPI：灭活Ⅹa-Ⅲ复合物（负反馈）</text>
+<line stroke="var(--accent)" stroke-dasharray="5 4" stroke-width="1.8" x1="150" x2="150" y1="394" y2="352"></line>
+<line stroke="var(--accent)" stroke-width="2" x1="141" x2="159" y1="352" y2="352"></line>
+<rect class="bxP" height="64" rx="10" width="232" x="584" y="94"></rect>
+<text class="hA fP" text-anchor="middle" x="700" y="115">Ⅻ —— 内源启动因子</text>
+<text class="hC" text-anchor="middle" x="700" y="133">接触激活（血管胶原/试管内表面）</text>
+<text class="hC" text-anchor="middle" x="700" y="150">正反馈：Ⅻa→激肽释放酶→Ⅻ（慢）</text>
+<path class="lnP" d="M700,158 L700,194" marker-end="url(#mAp)"></path>
+<rect class="bxP" height="46" rx="10" width="232" x="584" y="196"></rect>
+<text class="hA fP" text-anchor="middle" x="700" y="225">Ⅺ</text>
+<path class="lnP" d="M700,242 L700,266" marker-end="url(#mAp)"></path>
+<rect class="bxP" height="46" rx="10" width="232" x="584" y="268"></rect>
+<text class="hA fP" text-anchor="middle" x="700" y="297">Ⅸ</text>
+<path class="lnP" d="M700,314 L700,342" marker-end="url(#mAp)"></path>
+<rect class="bxP" height="94" rx="10" width="280" x="560" y="344"></rect>
+<text class="hA fP" text-anchor="middle" x="700" y="368">Ⅸ酶复合物</text>
+<text class="hC" text-anchor="middle" x="700" y="388">Ⅸa＋Ⅷ＋Ca²⁺＋磷脂</text>
+<text class="hC" text-anchor="middle" x="700" y="406">Ⅷ为辅因子→提速数千倍</text>
+<text class="hC fR" text-anchor="middle" x="700" y="426">血友病A：缺Ⅷ ｜ 血友病B：缺Ⅸ</text>
+<path class="lnB" d="M278,300 C360,310 380,340 388,386" marker-end="url(#mAb)"></path>
+<path class="lnP" d="M560,392 L532,406" marker-end="url(#mAp)"></path>
+<path d="M278,306 C400,290 480,288 582,290" fill="none" marker-end="url(#mAb)" stroke="var(--blue)" stroke-dasharray="5 4" stroke-width="1.6"></path>
+<text class="hC fB" text-anchor="middle" x="430" y="280">同时激活Ⅸ（联动两条途径）</text>
+<text class="hD fY" text-anchor="middle" x="430" y="382">共同途径</text>
+<rect class="bxY" height="50" rx="10" width="200" x="330" y="390"></rect>
+<text class="hE fY" text-anchor="middle" x="430" y="421">Ⅹ → Ⅹa</text>
+<path class="lnY" d="M430,440 L430,468" marker-end="url(#mAm)"></path>
+<rect class="bxY" height="66" rx="10" width="260" x="300" y="470"></rect>
+<text class="hA fY" text-anchor="middle" x="430" y="494">凝血酶原酶复合物（Ⅹ酶复合物）</text>
+<text class="hC" text-anchor="middle" x="430" y="516">Ⅹa＋Ⅴ＋Ca²⁺＋磷脂（Ⅴ为辅因子）</text>
+<path class="lnR" d="M430,536 L430,558" marker-end="url(#mAr)"></path>
+<rect class="bxR" height="48" rx="10" width="200" x="330" y="560"></rect>
+<text class="hE fR" text-anchor="middle" x="430" y="590">凝血酶（Ⅱa）</text>
+<path class="lnR" d="M430,608 L430,632" marker-end="url(#mAr)"></path>
+<rect class="bxR" height="56" rx="10" width="360" x="250" y="634"></rect>
+<text class="hA fR" text-anchor="middle" x="430" y="657">Ⅰ 纤维蛋白原 → 纤维蛋白单体（可溶）</text>
+<text class="hC" text-anchor="middle" x="430" y="677">ⅩⅢa（由凝血酶激活）交联 → 不溶性纤维蛋白多聚体</text>
+<path d="M412,560 L412,540" fill="none" marker-end="url(#mAg)" stroke="var(--muted)" stroke-dasharray="4 4" stroke-width="1.6"></path>
+<text class="hC" x="420" y="554">激活Ⅴ</text>
+<path d="M502,566 C600,545 640,470 656,440" fill="none" marker-end="url(#mAg)" stroke="var(--muted)" stroke-dasharray="4 4" stroke-width="1.6"></path>
+<text class="hC" x="612" y="505">激活Ⅷ</text>
+<path d="M528,580 C700,565 836,470 836,300 C836,250 830,235 818,224" fill="none" marker-end="url(#mAg)" stroke="var(--muted)" stroke-dasharray="4 4" stroke-width="1.6"></path>
+<text class="hC" text-anchor="middle" transform="rotate(90 852 420)" x="852" y="420">凝血酶激活Ⅺ</text>
+</svg>
+</div>
+<figcaption>蓝＝外源 · 紫＝内源 · 琥珀＝共同 · 灰虚线＝凝血酶反馈激活 · TFPI 对Ⅹa-Ⅲ复合物负反馈（青）。血管破损同时暴露Ⅲ并激活Ⅻ——两条途径的共同起点。</figcaption>
+</figure>
+<p><b>血友病的本质＝内源途径关键因子缺失</b>：</p>
+<ul>
+<li><b>血友病A</b>：缺乏辅因子Ⅷ（最常见）——Ⅷ可使Ⅸa激活Ⅹ的速度提高数千倍，缺乏时凝血十分缓慢；</li>
+<li><b>血友病B</b>：缺乏Ⅸ（Christmas 病， Christmas病即圣诞病）；缺Ⅺ也有出血倾向但较轻；</li>
+<li><b>血管性血友病</b>：vWF 异常 → Ⅷ失去 vWF 的保护、被蛋白质C灭活 → Ⅷ减少而出血。</li>
+</ul>
+</div>
+<div class="mod">
+<h3>体内启动：启动 → 扩增 → 蔓延</h3>
+<figure class="fig" data-visual-id="coagulation-launch" data-visual-relation="血管破损为共同起点；启动（外源＋TFPI负反馈）→扩增（凝血酶激活Ⅺ/Ⅴ/Ⅷ）→蔓延（Ⅸa扩散）" data-visual-source="第一步启动……外源性凝血启动……第二步扩增……第三步蔓延就是活化第九因子扩散到附近激活的血小板" data-visual-title="体内凝血启动三步" data-visual-type="流程示意图">
+<div class="flow">
+<div class="fstep">
+<h4><span class="st">起点</span>血管破损 —— 共同起点</h4>
+<p>Ⅲ（组织因子）暴露于血液启动外源途径；<b>同时</b>Ⅻ被接触激活——两条途径在同一起点被打开。</p>
+</div>
+<div class="farrow"><svg style="width:22px!important;max-width:22px!important;height:auto!important;flex:0 1 22px!important;min-width:0!important;" viewBox="0 0 22 16"><path d="M11 1v10M5 7l6 7 6-7" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2.4"></path></svg></div>
+<div class="fstep">
+<h4><span class="st">第①步</span>启动</h4>
+<p>外源途径先行动：Ⅶa-Ⅲ复合物激活Ⅹ，生成<b>少量凝血酶</b>；过多的Ⅹa-Ⅲ复合物被 TFPI 结合灭活（负反馈）。</p>
+</div>
+<div class="farrow"><svg style="width:22px!important;max-width:22px!important;height:auto!important;flex:0 1 22px!important;min-width:0!important;" viewBox="0 0 22 16"><path d="M11 1v10M5 7l6 7 6-7" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2.4"></path></svg></div>
+<div class="fstep">
+<h4><span class="st">第②步</span>扩增（极短的内源途径）</h4>
+<p>少量凝血酶激活Ⅺ（进而激活Ⅸ），并激活辅因子Ⅴ与Ⅷ。</p>
+</div>
+<div class="farrow"><svg style="width:22px!important;max-width:22px!important;height:auto!important;flex:0 1 22px!important;min-width:0!important;" viewBox="0 0 22 16"><path d="M11 1v10M5 7l6 7 6-7" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2.4"></path></svg></div>
+<div class="fstep">
+<h4><span class="st">第③步</span>蔓延</h4>
+<p>活化的Ⅸa扩散到邻近已活化的血小板，继续激活Ⅹ、生成更多凝血酶。</p>
+</div>
+</div>
+<p style="margin-top:12px"><b>凝血酶的多种作用</b>：①致聚剂、激活血小板；②提供凝血所需的膜磷脂表面；③激活辅因子Ⅴ、Ⅷ与Ⅺ；④催化纤维蛋白形成（关键酶）。</p>
+<div class="insight"><b>考点</b>：体内生理性凝血由<b>外源性途径启动</b>；单纯缺乏Ⅻ、Ⅺ对体内凝血影响不明显——存在替代激活方式。</div>
+</figure>
+</div>
+<div class="mod" id="m-aptp">
+<h3>APTT 与 PT<span class="tag exam">监测逻辑必记</span></h3>
+<p><b>APTT</b>＝从激活Ⅻ（内源性途径起点）到血液凝固的时间；<b>PT</b>＝加入组织因子（Ⅲ）到血液凝固的时间。</p>
+<figure class="fig" data-visual-id="aptt-pt-compare" data-visual-relation="APTT覆盖内源＋共同（监测肝素、筛查血友病）；PT覆盖外源＋共同（监测华法林）" data-visual-source="APTT反映内源性凝血途径加上共同途径……PT指外源性途径加上共同途径……监测肝素／华法林" data-visual-title="APTT与PT临床应用对照" data-visual-type="对照表">
+<div class="tblwrap"><table class="cmp">
+<tbody><tr><th style="width:92px"></th><th>APTT</th><th>PT</th></tr>
+<tr><th>全称</th><td>活化部分凝血活酶时间<br><span style="color:var(--muted)">activated partial thromboplastin time</span></td><td>凝血酶原时间<br><span style="color:var(--muted)">prothrombin time</span></td></tr>
+<tr><th>覆盖途径</th><td><b>内源性途径＋共同途径</b></td><td><b>外源性途径＋共同途径</b></td></tr>
+<tr><th>临床用途</th><td>监测<b>普通肝素</b>抗凝；筛查<b>血友病</b></td><td>监测口服抗凝药<b>华法林</b>的疗效</td></tr>
+<tr><th>记忆锚点</th><td>普通肝素影响 <b>Ⅱ、Ⅸ、Ⅹ、Ⅺ、Ⅻ</b>（内源＋共同）</td><td>华法林阻Ⅱ、Ⅶ、Ⅸ、Ⅹ成熟；<b>Ⅶ半衰期最短</b>→用药初期 PT 最先延长</td></tr>
+</tbody></table></div>
+</figure>
+<div class="insight"><b>提示</b>：记住两点即可推出全部监测逻辑——<b>Ⅶ半衰期最短</b>；<b>普通肝素影响Ⅱ、Ⅸ、Ⅹ、Ⅺ、Ⅻ</b>。</div>
+<p style="margin-top:14px"><b>化验单分析</b>（点击切换）：</p>
+<figure class="fig" data-visual-id="aptpt-case-analysis" data-visual-relation="APTT↑而PT正常→肝素或血友病；单纯PT↑→Ⅶ缺乏或华法林初期" data-visual-source="APTT的延长和PT正常……要考虑有没有肝素抗凝……没有用肝素可考虑血友病……单纯PT延长考虑第7因子缺乏" data-visual-title="APTT与PT结果分析" data-visual-type="交互分析卡">
+<div class="seg" id="case-seg">
+<button class="active" data-case="0">APTT ↑，PT 正常</button>
+<button data-case="1">仅 PT ↑</button>
+</div>
+<div class="casepanel" id="case0">
+<ol>
+<li>先问用药：是否在用<b>普通肝素</b>——肝素影响Ⅱ、Ⅸ、Ⅹ、Ⅺ、Ⅻ（内源＋共同），APTT 延长；</li>
+<li>未用肝素 → 考虑<b>血友病</b>：A型缺辅因子Ⅷ（最常见）、B型缺Ⅸ、血管性血友病＝vWF 异常致Ⅷ被蛋白质C灭活。</li>
+</ol>
+</div>
+<div class="casepanel hidden" id="case1">
+<ol>
+<li>外源途径问题：考虑<b>Ⅶ因子缺乏</b>；</li>
+<li>华法林用药初期：Ⅶ半衰期最短 → <b>PT 最先延长</b>。</li>
+</ol>
+</div>
+</figure>
+</div>
+</section>
+<!-- ================= ④ 抗凝系统 ================= -->
+<section class="sec" id="sec-anticoag">
+<div class="sec-head">
+<div class="sec-num">4</div>
+<div><h2>生理性抗凝系统</h2><p class="sec-sub">动态平衡 · 三大抗凝物质 · 肝素的临床分型</p></div>
+</div>
+<div class="mod">
+<h3>三大生理性抗凝物质<span class="tag exam">高频考点</span></h3>
+<p>正常血管内血液不凝固，靠生理性抗凝物质与凝血系统的<b>动态平衡</b>：抗凝过多或凝血因子不足 → 倾向出血；抗凝过少或凝血功能亢进 → 倾向血栓。部分遗传性反复静脉血栓即源于抗凝物质缺乏。</p>
+<figure class="fig" data-visual-id="anticoagulant-map" data-visual-relation="AT封闭活性中心、蛋白质C灭活辅因子并促纤溶、TFPI负反馈限制外源启动" data-visual-source="抗凝血酶的主要机制是封闭活性中心……蛋白质C系统主要是灭活辅因子……TFPI限制外源性凝血途径" data-visual-title="三大生理性抗凝物质机制" data-visual-type="机制示意图">
+<div class="grid3">
+<div class="mcard">
+<h4 style="color:var(--accent)">抗凝血酶（AT）</h4>
+<span class="lbl">来源</span>
+<p>肝细胞＋血管内皮细胞（曾用名抗凝血酶Ⅲ）</p>
+<span class="lbl">机制：封闭活性中心</span>
+<p>封闭活化因子 <b>Ⅱa、Ⅸa、Ⅹa、Ⅺa、Ⅻa（不含Ⅶ）</b> 的活性中心，使其不能发挥作用。</p>
+<span class="lbl">与肝素的关系</span>
+<p>AT 单独作用较慢；<b>肝素使其加速数千倍</b>——肝素抗凝机制的基础。AT 缺乏是<b>肝素抵抗</b>的原因之一：没有 AT，肝素也无效。</p>
+</div>
+<div class="mcard">
+<h4 style="color:var(--purple)">蛋白质C系统</h4>
+<span class="lbl">来源</span>
+<p>肝脏，合成需<b>维生素K</b>（华法林也会减少其合成）</p>
+<span class="lbl">激活</span>
+<p>凝血酶扩散到正常血管 → 与内皮细胞膜上的<b>凝血酶调节蛋白（TM）</b>结合 → 激活蛋白质C为 <b>APC</b>。</p>
+<span class="lbl">机制：灭活辅因子＋促纤溶</span>
+<p>APC 灭活辅因子 <b>Ⅴa、Ⅷa</b>；并抑制 <b>PAI-1</b> → 促进纤溶。抗凝与促纤溶<b>双重作用</b>。</p>
+</div>
+<div class="mcard">
+<h4 style="color:var(--blue)">TFPI 组织因子途径抑制物</h4>
+<span class="lbl">来源</span>
+<p>血管内皮细胞</p>
+<span class="lbl">机制：负反馈限制外源启动</span>
+<p><b>不影响外源途径的启动本身</b>；当Ⅹa-组织因子复合物生成过多时，与其形成复合物而灭活。</p>
+<span class="lbl">备注</span>
+<p>凝血系统兼有正反馈（Ⅻ、凝血酶的自身放大）与负反馈（TFPI）。</p>
+</div>
+</div>
+</figure>
+</div>
+<div class="mod">
+<h3>肝素：普通与低分子<span class="tag exam">间接抗凝是考点</span></h3>
+<p>肝素来自<b>肥大细胞与嗜碱性粒细胞</b>；生理状态下血浆浓度接近 0——<b>不算生理性抗凝物质</b>，但临床非常重要。机制（考点）：与抗凝血酶结合，<b>间接</b>增强其封闭活性中心——不是直接抗凝。</p>
+<figure class="fig" data-visual-id="heparin-compare" data-visual-relation="普通肝素灭活Ⅹa与Ⅱa需监测APTT；低分子肝素主灭活Ⅹa、皮下注射、风险较低" data-visual-source="低分子肝素主要是灭活Ⅹa因子……半衰期更长可皮下注射……普通肝素……需要静脉给药并且监测APTT" data-visual-title="普通肝素与低分子肝素对照" data-visual-type="对照表">
+<div class="tblwrap"><table class="cmp">
+<tbody><tr><th style="width:92px"></th><th>普通肝素</th><th>低分子肝素</th></tr>
+<tr><th>抗凝对象</th><td>灭活 <b>Ⅹa＋Ⅱa</b>（凝血酶即Ⅱa）</td><td>主要灭活 <b>Ⅹa</b>，对凝血酶影响小</td></tr>
+<tr><th>给药与监测</th><td>静脉给药；<b>监测 APTT</b></td><td>皮下注射；一般<b>不需正规监测</b></td></tr>
+<tr><th>特点</th><td>起效快、可逆；影响Ⅱ、Ⅸ、Ⅹ、Ⅺ、Ⅻ（内源＋共同）</td><td>半衰期更长，出血风险相对低</td></tr>
+<tr><th>临床场景</th><td>需快速/可逆抗凝——如心脏手术体外循环</td><td>静脉血栓栓塞的预防与治疗</td></tr>
+</tbody></table></div>
+<figcaption>普通肝素另有辅助作用：使内皮细胞表面结合的 TFPI 释放进血浆（少考）。</figcaption>
+</figure>
+</div>
+</section>
+<!-- ================= ⑤ 纤溶系统 ================= -->
+<section class="sec" id="sec-fib">
+<div class="sec-head">
+<div class="sec-num">5</div>
+<div><h2>纤维蛋白溶解</h2><p class="sec-sub">纤溶两步 · 激活物与抑制物 · 临床应用</p></div>
+</div>
+<div class="mod">
+<h3>纤溶过程与调控<span class="tag exam">微克/毫克级常考</span></h3>
+<p><b>纤维蛋白溶解</b>＝纤维蛋白被分解液化的过程。两个基本步骤：<b>①纤溶酶原 → 纤溶酶；②纤溶酶降解纤维蛋白（原）→ FDP</b>（纤维蛋白/原降解产物）。</p>
+<figure class="fig" data-visual-id="fibrinolysis-steps" data-visual-relation="纤溶酶原经激活物变为纤溶酶，降解纤维蛋白（原）；三类抑制物在不同环节设卡" data-visual-source="纤维蛋白溶解的两个基本步骤……纤溶酶原激活成纤溶酶……第二步则是纤维蛋白（原）的降解……纤溶的抑制物" data-visual-title="纤溶的两个基本步骤与调控" data-visual-type="流程调控图">
+<div class="figwrap" style="overflow-x:auto">
+<svg aria-label="纤溶过程与调控" role="img" style="min-width:650px" viewBox="0 0 760 392">
+<rect fill="var(--accent-soft)" height="98" rx="10" stroke="var(--accent)" stroke-width="1.4" width="470" x="24" y="24"></rect>
+<text class="hD fA" x="40" y="48">纤溶酶原激活物（三类）</text>
+<text class="hC" x="40" y="70">① tPA：内皮细胞合成；在纤维蛋白表面激活效率最高（生理主力）</text>
+<text class="hC" x="40" y="92">② uPA：肾小管上皮细胞合成（尿中尿激酶丰富）　③ 活化Ⅻ、激肽释放酶</text>
+<path d="M200,122 C210,140 225,158 233,166" fill="none" marker-end="url(#mAt)" stroke="var(--accent)" stroke-width="1.8"></path>
+<rect class="bxA" height="60" rx="10" width="170" x="40" y="140"></rect>
+<text class="hE fA" text-anchor="middle" x="125" y="176">纤溶酶原</text>
+<line class="lnA" marker-end="url(#mAt)" x1="210" x2="258" y1="170" y2="170"></line>
+<text class="hC" text-anchor="middle" x="234" y="158">激活</text>
+<rect class="bxA" height="60" rx="10" width="150" x="260" y="140"></rect>
+<text class="hE fA" text-anchor="middle" x="335" y="176">纤溶酶</text>
+<line class="lnA" marker-end="url(#mAt)" x1="410" x2="458" y1="170" y2="170"></line>
+<text class="hC" text-anchor="middle" x="434" y="158">降解</text>
+<rect class="bx" height="60" rx="10" width="270" x="460" y="140"></rect>
+<text class="hA" text-anchor="middle" x="595" y="168">纤维蛋白（原）→ FDP</text>
+<text class="hC" text-anchor="middle" x="595" y="188">FDP＝纤维蛋白（原）降解产物</text>
+<rect class="bx" height="112" rx="10" stroke-dasharray="5 4" width="600" x="140" y="250"></rect>
+<text class="hD fM" x="160" y="276">纤溶抑制物（作用于三个环节）</text>
+<text class="hC" x="160" y="300">PAI-1（纤溶酶原激活物抑制物-1）灭活激活物｜α₂-抗纤溶酶 1:1 灭活纤溶酶</text>
+<text class="hC" x="160" y="322">TAFI（凝血酶激活的纤溶抑制物）减少纤溶酶生成</text>
+<text class="hC" x="160" y="344">数量级：激活物仅微克级 vs 抑制物达毫克级 → 正常血浆纤溶活性很低</text>
+<path d="M300,250 C280,220 255,192 240,172" fill="none" marker-end="url(#mAg)" stroke="var(--muted)" stroke-dasharray="4 4" stroke-width="1.5"></path>
+<path d="M430,250 C400,230 370,215 345,204" fill="none" marker-end="url(#mAg)" stroke="var(--muted)" stroke-dasharray="4 4" stroke-width="1.5"></path>
+</svg>
+</div>
+<figcaption>三类抑制物分别在<b>激活、生成、降解</b>环节起作用。</figcaption>
+</figure>
+<div class="insight"><b>提示</b>：活化Ⅻ与激肽释放酶把凝血与纤溶<b>系在一起</b>——内源性凝血启动的同时纤溶随之启动；生理止血<b>早期以凝血为主、后期以纤溶为主</b>，二者是对立统一的系统。</div>
+<p><b>生理意义</b>：纤溶系统清除血管内微小的纤维蛋白，防止血栓在破损处过度堆积；纤溶活性低下（如 PAI-1 升高）→ 血栓风险增加。<b>凝血、抗凝、纤溶</b>共同维持血液的流动状态——三道机制。</p>
+</div>
+<div class="mod">
+<h3>纤溶的临床应用与生理现象</h3>
+<div class="grid3" style="grid-template-columns:repeat(auto-fit,minmax(260px,1fr))">
+<div class="mcard">
+<h4>溶栓治疗</h4>
+<ul>
+<li>药物：<b>尿激酶</b>（uPA类）、<b>阿替普酶</b>（重组人 tPA）；</li>
+<li>时机：血栓形成后<b>数小时内</b>，越早越好——血栓越新鲜越易溶；</li>
+<li><span class="kr">主要风险＝出血（含颅内出血）</span>——必须评估禁忌症；溶栓过度 → 广泛出血。</li>
+</ul>
+</div>
+<div class="mcard">
+<h4>月经血为何不凝固</h4>
+<p><b>tPA 在子宫组织中非常丰富</b>——纤溶活跃，因此月经血一般不凝固。</p>
+<span class="lbl">对应机制</span>
+<p>组织型纤溶酶原激活物 tPA（内皮细胞合成，见上图①）。</p>
+</div>
+</div>
+</div>
+</section>
+</main>
+<script>
+(function(){
+  var links=Array.prototype.slice.call(document.querySelectorAll('.topnav a'));
+  var secs=links.map(function(a){return document.querySelector(a.getAttribute('href'));}).filter(Boolean);
+  function setActive(id){links.forEach(function(l){l.classList.toggle('active',l.getAttribute('href')==='#'+id);});}
+  if('IntersectionObserver' in window){
+    var io=new IntersectionObserver(function(es){
+      es.forEach(function(e){if(e.isIntersecting){setActive(e.target.id);}});
+    },{rootMargin:'-25% 0px -65% 0px',threshold:0});
+    secs.forEach(function(s){io.observe(s);});
+  }
+  links.forEach(function(l){l.addEventListener('click',function(){setActive(l.getAttribute('href').slice(1));});});
+
+  var agg={
+    low:{d:"M64,302 L110,302 C150,298 170,250 205,205 C235,166 262,142 292,152 C322,162 352,225 400,272 C450,305 520,302 612,300",desc:"低浓度ADP/凝血酶：引起第一时相——可逆聚集，随后解聚；体内多来自受损组织释放的ADP。"},
+    mid:{d:"M64,302 L110,302 C150,298 168,252 200,208 C228,170 254,140 284,148 C304,154 314,164 330,166 C354,168 368,150 396,118 C424,90 456,84 495,84 L612,84",desc:"中等浓度：第一时相后，活化血小板释放内源性ADP（及TXA₂）→ 自动进入第二时相。"},
+    high:{d:"M64,302 L110,302 C155,298 175,272 212,206 C248,140 292,90 345,84 L612,84",desc:"高浓度ADP/凝血酶：直接引发不可逆的第二时相。"},
+    col:{d:"M64,302 L110,302 C160,300 190,272 228,198 C266,124 315,86 372,84 L612,84",desc:"胶原：直接引起第二时相（不可逆），机制同高浓度ADP/凝血酶。"}
+  };
+  var anns={low:'ann-low',mid:'ann-mid',high:'ann-high',col:'ann-col'};
+  var path=document.getElementById('agg-path');
+  var desc=document.getElementById('agg-desc');
+  var seg=document.getElementById('agg-seg');
+  function setMode(k){
+    if(!path||!agg[k]){return;}
+    path.setAttribute('d',agg[k].d);
+    if(desc){desc.textContent=agg[k].desc;}
+    Object.keys(anns).forEach(function(key){
+      var el=document.getElementById(anns[key]);
+      if(el){el.style.display=(key===k)?'':'none';}
+    });
+    if(seg){
+      Array.prototype.forEach.call(seg.querySelectorAll('button'),function(b){
+        b.classList.toggle('active',b.getAttribute('data-mode')===k);
+      });
+    }
+  }
+  if(seg){
+    seg.addEventListener('click',function(e){
+      var b=e.target.closest('button');if(b){setMode(b.getAttribute('data-mode'));}
+    });
+    setMode('mid');
+  }
+
+  var cseg=document.getElementById('case-seg');
+  function setCase(i){
+    var c0=document.getElementById('case0'),c1=document.getElementById('case1');
+    if(c0){c0.classList.toggle('hidden',i!=='0');}
+    if(c1){c1.classList.toggle('hidden',i!=='1');}
+    Array.prototype.forEach.call(cseg.querySelectorAll('button'),function(b){
+      b.classList.toggle('active',b.getAttribute('data-case')===i);
+    });
+  }
+  if(cseg){
+    cseg.addEventListener('click',function(e){
+      var b=e.target.closest('button');if(b){setCase(b.getAttribute('data-case'));}
+    });
+  }
+})();
+</script>
+<template id="share-cover"><svg height="512" viewBox="0 0 512 512" width="512" xmlns="http://www.w3.org/2000/svg">
+<rect fill="#f2f6f7" height="512" width="512"></rect>
+<line stroke="#0e7490" stroke-linecap="round" stroke-width="18" x1="48" x2="464" y1="186" y2="186"></line>
+<line stroke="#0e7490" stroke-linecap="round" stroke-width="18" x1="48" x2="464" y1="326" y2="326"></line>
+<g fill="#b42318">
+<circle cx="216" cy="242" r="30"></circle><circle cx="272" cy="230" r="34"></circle><circle cx="322" cy="258" r="28"></circle>
+<circle cx="238" cy="292" r="28"></circle><circle cx="296" cy="300" r="24"></circle><circle cx="262" cy="262" r="34"></circle>
+</g>
+<g fill="none" opacity=".85" stroke="#7f1d1d" stroke-linecap="round" stroke-width="5">
+<path d="M150,186 C210,230 300,300 380,326"></path>
+<path d="M362,186 C300,230 210,300 130,326"></path>
+<path d="M120,236 C220,252 330,252 420,244"></path>
+<path d="M130,290 C230,268 320,268 408,286"></path>
+<path d="M256,186 L256,326"></path>
+</g>
+</svg></template>
+
+</body></html>

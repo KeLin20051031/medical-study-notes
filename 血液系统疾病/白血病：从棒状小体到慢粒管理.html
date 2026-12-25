@@ -1,0 +1,1105 @@
+<!DOCTYPE html><html lang="zh-CN" data-recap-state="ok"><head><script>(function (measureRoot) {
+  var RESIZE = 'voice-recorder:resize';
+  var MEASURE = 'voice-recorder:measure';
+  var SCROLL = 'voice-recorder:scroll';
+  var STATE_ATTRIBUTE = 'data-recap-state';
+  var DEFAULT_STATE = 'ok';
+  var MEASURE_FALLBACK_DELAY = 120;
+  var pending = false;
+  var pendingTimer = null;
+  var lastHeight = 0;
+  var lastBackgroundColor;
+  var lastViewportHeight = window.innerHeight;
+  var expanding = 0;
+  var raf = window.requestAnimationFrame
+    || window.webkitRequestAnimationFrame
+    || function (callback) { return setTimeout(callback, 16); };
+
+  function readState() {
+    try {
+      return document.documentElement.getAttribute(STATE_ATTRIBUTE) || DEFAULT_STATE;
+    } catch (error) {
+      return DEFAULT_STATE;
+    }
+  }
+
+  function isBlankColor(color) {
+    return !color || color === 'transparent' || /^rgba\([^)]*,\s*0\s*\)$/.test(color);
+  }
+
+  function readBackgroundColor() {
+    try {
+      var elements = [document.body, document.documentElement];
+      for (var i = 0; i < elements.length; i += 1) {
+        if (!elements[i]) continue;
+        var color = getComputedStyle(elements[i]).backgroundColor;
+        if (isBlankColor(color)) continue;
+        // 半透明色无法直接作为外层底色，交给现有主题默认色兜底。
+        if (/^rgba\(/.test(color) && !/,\s*1\s*\)$/.test(color)) return '';
+        return color;
+      }
+    } catch (error) {
+      // 取色失败不影响高度同步。
+    }
+    return '';
+  }
+
+  function measure() {
+    pending = false;
+    if (pendingTimer) {
+      clearTimeout(pendingTimer);
+      pendingTimer = null;
+    }
+    var body = document.body;
+    if (!body) return;
+    var style = getComputedStyle(body);
+    var height = Math.ceil(Math.max(body.scrollHeight, body.offsetHeight)
+      + (parseFloat(style.marginTop) || 0) + (parseFloat(style.marginBottom) || 0));
+    // 纪要只量 body。html 的百分比高度会跟随 iframe，叠加内边距后会反复撑高。
+    if (measureRoot) {
+      // 图文网页还要包含折叠到 body 外的首尾边距和小数像素。
+      var root = document.documentElement;
+      var rootHeight = root.getBoundingClientRect ? root.getBoundingClientRect().height : root.offsetHeight;
+      height = Math.max(height, Math.ceil(rootHeight || 0));
+      // 例如 100vh 封面后还有正文，iframe 每次扩高都会让封面再变高。
+      var resizedByParent = window.innerHeight !== lastViewportHeight && window.innerHeight === lastHeight;
+      lastViewportHeight = window.innerHeight;
+      expanding = resizedByParent && height > lastHeight ? expanding + 1 : 0;
+    }
+    var backgroundColor = readBackgroundColor();
+    if (height <= 0 || (height === lastHeight && backgroundColor === lastBackgroundColor)) return;
+    lastHeight = height;
+    lastBackgroundColor = backgroundColor;
+    var layout = {
+      type: RESIZE,
+      height: height,
+      backgroundColor: backgroundColor,
+      state: readState(),
+    };
+    if (expanding >= 2) layout.useViewportHeight = true;
+    window.parent.postMessage(layout, '*');
+  }
+
+  function reportHeight() {
+    if (pending) return;
+    pending = true;
+    // rAF 在后台标签或被节流时可能长期不触发，用定时器兜底解锁，避免闩锁永久卡住。
+    pendingTimer = setTimeout(measure, MEASURE_FALLBACK_DELAY);
+    raf(measure);
+  }
+
+  window.addEventListener('message', function (event) {
+    if (event.source !== window.parent || !event.data || event.data.type !== MEASURE) return;
+    lastHeight = 0;
+    reportHeight();
+  });
+
+  function scrollToAnchor(hash) {
+    if (window.parent === window || !hash || hash.charAt(0) !== '#') return;
+    // 保留原生导航，直接读取浏览器选中的目标；ID 编码、旧式 name 和 :target 语义均由浏览器处理。
+    var target = document.querySelector(':target');
+    if (!target) {
+      var name = hash.slice(1);
+      try { name = decodeURIComponent(name); } catch (error) { /* 保留非标准编码的 ID。 */ }
+      if (name && name.toLowerCase() !== 'top') return;
+    }
+    if (target && !target.getClientRects().length) return;
+    // :target 或正文 hashchange 处理可能展开内容，先同步高度，避免父页按旧高度截断坐标。
+    measure();
+    // 使用正文文档坐标：原生导航可能先滚动旧尺寸的 iframe，全文扩高后内部滚动会归零。
+    var top = target ? target.getBoundingClientRect().top + (window.pageYOffset || 0) : 0;
+    if (target) top -= parseFloat(getComputedStyle(target).scrollMarginTop) || 0;
+    if (!isFinite(top)) return;
+    window.parent.postMessage({ type: SCROLL, top: Math.max(0, top) }, '*');
+  }
+
+  if (document.addEventListener) {
+    document.addEventListener('click', function (event) {
+      if (event.defaultPrevented || event.button !== 0
+        || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+      var link = event.target;
+      while (link && (!link.tagName || link.tagName.toLowerCase() !== 'a')) link = link.parentNode;
+      if (!link || window.parent === window) return;
+      var previousURL = window.location.href;
+      // 捕获阶段只观察。等正文的 document/window 委托及默认动作完成后再检查是否被取消。
+      setTimeout(function () {
+        if (event.defaultPrevented || window.location.href !== previousURL || link.hasAttribute('download')) return;
+        var base = document.querySelector('base[target]');
+        var target = link.getAttribute('target') || (base && base.getAttribute('target'));
+        if (target && target.toLowerCase() !== '_self') return;
+        var href = link.href;
+        if (typeof href !== 'string' || href !== previousURL) return;
+        var separator = href.indexOf('#');
+        // 只补同一 URL 的重复点击；新的 fragment 由原生导航和 hashchange 处理。
+        if (separator >= 0) scrollToAnchor(href.slice(separator));
+      }, 0);
+    }, true);
+  }
+  window.addEventListener('hashchange', function () {
+    var href = window.location.href;
+    setTimeout(function () {
+      if (window.location.href !== href) return;
+      var separator = href.indexOf('#');
+      // location.hash 无法区分没有 fragment 和空 #；前者保留浏览器的历史位置恢复。
+      if (separator >= 0) scrollToAnchor(href.slice(separator));
+    }, 0);
+  });
+
+  function watchImages() {
+    var images = document.images || [];
+    for (var i = 0; i < images.length; i += 1) {
+      if (images[i].complete || !images[i].addEventListener) continue;
+      images[i].addEventListener('load', reportHeight);
+      images[i].addEventListener('error', reportHeight);
+    }
+  }
+
+  function observe() {
+    if (window.ResizeObserver) {
+      var sizeObserver = new ResizeObserver(reportHeight);
+      sizeObserver.observe(document.documentElement);
+      if (document.body) sizeObserver.observe(document.body);
+    }
+    if (window.MutationObserver) {
+      // 子树变化也要观察：未标注宽高的图片和异步样式都会改变正文高度。
+      new MutationObserver(reportHeight).observe(document.documentElement, {
+        attributes: true,
+        attributeFilter: ['class', 'style', 'data-theme'],
+        childList: true,
+        subtree: true,
+      });
+    }
+    if (window.matchMedia) {
+      var theme = window.matchMedia('(prefers-color-scheme: dark)');
+      if (theme.addEventListener) theme.addEventListener('change', reportHeight);
+      else if (theme.addListener) theme.addListener(reportHeight);
+    }
+    watchImages();
+    reportHeight();
+    if (document.fonts && document.fonts.ready && document.fonts.ready.then) {
+      document.fonts.ready.then(reportHeight);
+    }
+  }
+
+  if (document.readyState === 'loading' && document.addEventListener) {
+    document.addEventListener('DOMContentLoaded', observe);
+  } else {
+    observe();
+  }
+  window.addEventListener('load', reportHeight);
+  window.addEventListener('resize', reportHeight);
+})(false);</script>
+<meta charset="utf-8">
+<meta content="width=device-width, initial-scale=1" name="viewport">
+<meta content="substantive" name="content-status">
+<meta content="doc" name="artifact-kind">
+<title>白血病：从棒状小体 到慢粒管理</title>
+<style>
+*{margin:0;padding:0;box-sizing:border-box}
+:root{
+color-scheme:light dark;
+--page-bg:#faf6f5;--surface:#ffffff;--surface-2:#f6efec;
+--text:#24262a;--muted:#63686f;--accent:#b02a38;
+--accent-soft:rgba(176,42,56,.07);
+--border:#e8dfdd;--border-2:#d8cbc5;
+--m-red:#b02a38;--m-red-soft:rgba(176,42,56,.08);
+--m-blue:#3b6ea5;--m-blue-soft:rgba(59,110,165,.10);
+--num-ink:#ffffff;
+--font:"PingFang SC","Hiragino Sans GB","Microsoft YaHei","Noto Sans SC",system-ui,sans-serif;
+}
+@media (prefers-color-scheme:dark){:root{
+--page-bg:#15171b;--surface:#1d2026;--surface-2:#24282f;
+--text:#e9e7e5;--muted:#a4a9b0;--accent:#e46573;
+--accent-soft:rgba(228,101,115,.10);
+--border:#33373f;--border-2:#454b56;
+--m-red:#e46573;--m-red-soft:rgba(228,101,115,.12);
+--m-blue:#7aa7d8;--m-blue-soft:rgba(122,167,216,.13);
+--num-ink:#15171b;
+}}
+html,body{background-color:var(--page-bg)}
+body{color:var(--text);font-family:var(--font);font-size:15.5px;line-height:1.78;-webkit-font-smoothing:antialiased}
+.page{max-width:880px;margin:0 auto;padding:26px 18px 72px}
+b{font-weight:650}
+.em{color:var(--accent);font-weight:650}
+.hero{padding:34px 0 26px;border-bottom:1px solid var(--border);background:radial-gradient(circle at 92% -4%,var(--accent-soft),transparent 46%)}
+.eyebrow{font-size:12px;font-weight:700;letter-spacing:.22em;color:var(--muted)}
+.hero h1{font-size:clamp(27px,6.4vw,40px);line-height:1.28;margin:10px 0 0;font-weight:800;letter-spacing:.01em}
+.lede{margin-top:14px;font-size:16px;max-width:660px}
+.lede2{font-size:13.5px;color:var(--muted);max-width:660px}
+.chain{display:flex;flex-wrap:wrap;gap:6px 7px;align-items:center;margin-top:18px}
+.chain span{font-size:12.5px;padding:4px 11px;border:1px solid var(--border-2);border-radius:999px;background:var(--surface);white-space:nowrap}
+.chain i{color:var(--accent);font-style:normal;font-size:12px}
+.part-head{margin:46px 0 6px;display:flex;flex-direction:column;gap:3px}
+.part-no{font-size:11.5px;letter-spacing:.2em;color:var(--accent);font-weight:800}
+.part-head h2{font-size:24px;font-weight:750;line-height:1.3}
+.part-head p{font-size:13.5px;color:var(--muted)}
+.module{background:var(--surface);border:1px solid var(--border);border-radius:16px;padding:20px 20px 18px;margin:16px 0}
+.m-kick{display:inline-block;font-size:11px;font-weight:800;letter-spacing:.16em;color:var(--accent);margin-bottom:5px}
+.module h3{font-size:19px;font-weight:750;line-height:1.4;margin-bottom:4px}
+.msub{font-size:13.5px;color:var(--muted);margin-bottom:2px}
+.module p{margin:8px 0}
+.ul{list-style:none;margin:8px 0}
+.ul li{position:relative;padding-left:15px;margin:6px 0;font-size:14.5px}
+.ul li::before{content:"";position:absolute;left:1px;top:.78em;width:5px;height:5px;border-radius:50%;background:var(--accent);opacity:.5}
+.ul.tight li{font-size:13.5px;margin:4px 0;color:var(--muted)}
+.ul.tight li b{color:var(--text)}
+.olist{list-style:none;counter-reset:ol;margin:10px 0}
+.olist li{counter-increment:ol;position:relative;padding-left:31px;margin:10px 0;font-size:14.5px}
+.olist li::before{content:counter(ol);position:absolute;left:0;top:3px;width:21px;height:21px;border-radius:50%;background:var(--surface-2);border:1px solid var(--border-2);color:var(--accent);font-size:11.5px;font-weight:800;display:flex;align-items:center;justify-content:center}
+.insight{background:var(--surface-2);border-radius:10px;padding:10px 14px;font-size:13.5px;line-height:1.7;color:var(--muted);margin-top:14px}
+.insight b{color:var(--text)}
+.insight .tg{color:var(--accent);font-weight:800;margin-right:6px}
+.risk{border:1px solid var(--m-red);background:var(--m-red-soft);border-radius:12px;padding:11px 14px;font-size:14px;margin-top:12px}
+.verdict{border:1px solid var(--border-2);border-left:3px solid var(--accent);border-radius:10px;padding:10px 14px;font-size:14px;margin-top:12px}
+.verdict p{margin:3px 0}
+.fig{margin:14px 0 6px;background:var(--surface-2);border:1px solid var(--border);border-radius:14px;padding:16px}
+.fig-cap{font-size:12px;color:var(--muted);margin-top:12px;line-height:1.6}
+.fig-note{font-size:12.5px;color:var(--muted);margin-top:10px;line-height:1.65}
+table{width:100%;border-collapse:collapse;font-size:14px}
+th,td{text-align:left;padding:8px 10px;border-bottom:1px solid var(--border);vertical-align:top}
+th{font-size:12px;color:var(--muted);font-weight:700;letter-spacing:.06em}
+tr:last-child td{border-bottom:0}
+.hi td{background:var(--accent-soft)}
+.duo table{font-size:13px}
+.duo th,.duo td{padding:7px 9px}
+.tree{max-width:660px;margin:0 auto}
+.tcenter{display:flex;justify-content:center}
+.tdown{width:2px;height:16px;background:var(--border-2);margin:0 auto}
+.tnode{display:block;width:100%;text-align:center;background:var(--page-bg);border:1px solid var(--border-2);border-radius:12px;padding:7px 8px;font-size:13.5px;cursor:pointer;font-family:inherit;color:var(--text);transition:border-color .15s,background .15s;line-height:1.45}
+.tnode span{display:block;font-size:11.5px;color:var(--muted);margin-top:1px}
+.tnode.on{border-color:var(--accent);background:var(--accent-soft)}
+.tnode.on span{color:var(--accent)}
+.tnode.root{max-width:290px;margin:0 auto;padding:9px 12px}
+.tnode.root b{font-size:15px}
+.tsplit{display:grid;grid-template-columns:1fr 1fr;gap:10px;position:relative;padding-top:12px}
+.tsplit::before{content:"";position:absolute;top:0;left:25%;right:25%;height:2px;background:var(--border-2)}
+.tsplit .tnode{position:relative}
+.tsplit .tnode::before{content:"";position:absolute;top:-12px;left:50%;width:2px;height:12px;background:var(--border-2)}
+.tcols{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:2px}
+.tcol{display:flex;flex-direction:column;gap:6px}
+.tnode.my-h{border-color:var(--m-red);color:var(--m-red);font-weight:700}
+.tnode.ly-h{border-color:var(--m-blue);color:var(--m-blue);font-weight:700}
+.tnode.my-h span,.tnode.ly-h span{color:inherit;opacity:.75}
+.tree-info{margin-top:14px;background:var(--page-bg);border:1px solid var(--border);border-radius:10px;padding:10px 14px;font-size:13.5px;min-height:68px}
+.duo{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:10px}
+.duo-box{border:1px solid var(--border);border-radius:12px;padding:12px 14px;background:var(--page-bg)}
+.duo-box>b{display:block;margin-bottom:3px;font-size:14.5px}
+@media(max-width:560px){.duo{grid-template-columns:1fr}}
+.cc-src{background:var(--m-red-soft);border:1.5px solid var(--m-red);border-radius:12px;padding:9px 14px;text-align:center;font-weight:650;font-size:14.5px}
+.th-base{background:var(--surface);border:1px solid var(--border-2);border-radius:10px;padding:8px 14px;text-align:center;font-size:14px}
+.th-arrow{text-align:center;color:var(--muted);font-size:12.5px;padding:2px 4px}
+.th-steps{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.th-step{border:1px solid var(--border-2);border-radius:12px;padding:9px 12px;font-size:13.5px;text-align:center;background:var(--page-bg)}
+.th-step b{display:block;font-size:11px;color:var(--accent);letter-spacing:.14em;margin-bottom:2px}
+.th-out{background:var(--m-red-soft);border:1.5px solid var(--m-red);border-radius:10px;padding:9px 14px;text-align:center;font-weight:650;font-size:14.5px}
+.auer-row{display:flex;align-items:stretch;gap:8px}
+.auer-step{flex:1;display:flex;flex-direction:column;align-items:center;gap:5px;background:var(--page-bg);border:1px solid var(--border);border-radius:12px;padding:12px 8px;text-align:center}
+.auer-step svg{width:72px;height:72px}
+.auer-step b{font-size:13px}
+.auer-step span{font-size:11.5px;color:var(--muted);line-height:1.5}
+.auer-arrow{align-self:center;color:var(--muted);font-size:16px;flex:none}
+@media(max-width:560px){.auer-row{flex-direction:column}.auer-arrow{transform:rotate(90deg)}}
+.cell-c{fill:var(--m-red-soft);stroke:var(--m-red);stroke-width:2}
+.gr-c{fill:var(--m-red)}
+.rod-c{fill:var(--m-red)}
+.rod-c2{fill:var(--m-red);opacity:.72}
+.ngrid{display:grid;grid-template-columns:58px 1fr 1fr;gap:8px}
+.ngrid>div{padding:9px 6px;border-radius:10px;text-align:center;font-size:13.5px}
+.ng-h{font-size:12px;color:var(--muted);font-weight:700;display:flex;align-items:center;justify-content:center}
+.ng-row{background:var(--surface);border:1px solid var(--border-2);font-weight:700;display:flex;align-items:center;justify-content:center;color:var(--muted)}
+.ng-cell{background:var(--page-bg);border:1px solid var(--border)}
+.ng-cell b{display:block;font-size:15.5px}
+.ng-cell span{font-size:11.5px;color:var(--muted)}
+.micm{display:flex;flex-direction:column;gap:8px}
+.mx{display:flex;gap:12px;align-items:flex-start;border:1px solid var(--border);border-radius:12px;padding:10px 14px;background:var(--page-bg)}
+.mx-k{flex:none;width:30px;height:30px;border-radius:9px;background:var(--accent);color:var(--num-ink);display:flex;align-items:center;justify-content:center;font-weight:800;font-size:15px}
+.mx b{font-size:14.5px}
+.mx p{font-size:12.5px;color:var(--muted);margin:1px 0 0;line-height:1.6}
+.phd-top{background:var(--surface);border:1px solid var(--border-2);border-radius:12px;padding:9px 14px;text-align:center;font-size:14.5px;font-weight:650}
+.phd-note{margin-top:12px;font-size:13.5px;background:var(--page-bg);border:1px dashed var(--border-2);border-radius:10px;padding:10px 14px;line-height:1.7}
+.phd-note i{display:block;color:var(--accent);font-style:normal;font-weight:650;margin-top:4px;font-size:12.5px}
+.dic-flow{display:flex;flex-wrap:wrap;align-items:center;gap:8px;font-size:13.5px}
+.dic-cell{background:var(--page-bg);border:1.5px solid var(--m-red);border-radius:12px;padding:7px 12px;text-align:center;line-height:1.5}
+.dic-cell span{display:block;font-size:11.5px;color:var(--muted)}
+.dic-a{color:var(--muted);font-size:13px}
+.dic-bang{background:var(--accent);color:var(--num-ink);border-radius:12px;padding:7px 12px;font-weight:700}
+.dic-out{border:2px solid var(--m-red);color:var(--m-red);font-weight:800;border-radius:12px;padding:6px 14px;font-size:15px}
+.dic-facts{display:flex;flex-wrap:wrap;gap:8px;margin-top:12px}
+.dic-facts span{font-size:12.5px;background:var(--page-bg);border:1px solid var(--border);border-radius:8px;padding:5px 10px;color:var(--muted);line-height:1.6}
+.dic-facts b{color:var(--accent)}
+.steps{margin-top:4px;counter-reset:st}
+.step{position:relative;padding:0 0 16px 38px;border-left:2px solid var(--border-2);margin-left:13px}
+.step:last-child{border-left-color:transparent;padding-bottom:2px}
+.step::before{counter-increment:st;content:counter(st);position:absolute;left:-13px;top:0;width:26px;height:26px;border-radius:50%;background:var(--accent);color:var(--num-ink);font-size:13px;display:flex;align-items:center;justify-content:center;font-weight:800}
+.step b{font-size:14.5px}
+.step p{font-size:13.5px;color:var(--muted);margin:2px 0 0;line-height:1.65}
+.loop-tabs{display:grid;grid-template-columns:repeat(4,1fr);gap:8px}
+.ltab{padding:9px 4px;border:1px solid var(--border-2);border-radius:10px;background:var(--page-bg);font-size:12.5px;cursor:pointer;color:var(--text);font-family:inherit;line-height:1.4}
+.ltab.on{border-color:var(--accent);background:var(--accent-soft);color:var(--accent);font-weight:750}
+.loop-info{margin-top:10px;background:var(--page-bg);border:1px solid var(--border);border-radius:10px;padding:10px 14px;font-size:13.5px;min-height:68px}
+.loop-out{margin-top:12px;border:1.5px dashed var(--accent);border-radius:10px;padding:9px 14px;font-size:14px;text-align:center;background:var(--accent-soft)}
+@media(max-width:520px){.loop-tabs{grid-template-columns:1fr 1fr}}
+.cr-list{list-style:none;counter-reset:cr;margin:8px 0}
+.cr-list li{counter-increment:cr;position:relative;padding:8px 0 8px 38px;border-bottom:1px dashed var(--border);font-size:14.5px}
+.cr-list li:last-child{border-bottom:0}
+.cr-list li::before{content:counter(cr);position:absolute;left:0;top:10px;width:24px;height:24px;border-radius:50%;border:1.5px solid var(--accent);color:var(--accent);display:flex;align-items:center;justify-content:center;font-size:12.5px;font-weight:800}
+.cr-note{font-size:13px;color:var(--muted);background:var(--page-bg);border-radius:10px;padding:8px 14px;margin-top:10px}
+.mrd-stage{display:flex;justify-content:center;padding:10px 0 4px}
+.mrd-big{position:relative;width:min(430px,100%);height:168px;border:1.5px solid var(--m-red);border-radius:12px;background:var(--m-red-soft)}
+.mrd-bl{position:absolute;top:9px;left:12px;font-size:12.5px;color:var(--muted)}
+.mrd-small{position:absolute;right:14px;bottom:18px;width:13px;height:7px;background:var(--accent);border-radius:2px}
+.mrd-sl{position:absolute;right:36px;bottom:10px;font-size:11.5px;color:var(--accent);text-align:right;line-height:1.55;max-width:62%}
+.tls-src{background:var(--page-bg);border:1px solid var(--border-2);border-radius:10px;padding:8px 14px;text-align:center;font-size:14px}
+.tls-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin-top:10px}
+.tls-item{border:1px solid var(--border);border-radius:12px;padding:10px 12px;font-size:12.5px;color:var(--muted);background:var(--page-bg);line-height:1.65}
+.tls-item b{color:var(--m-red);font-size:13.5px}
+.tls-item.warn{border-color:var(--m-red)}
+@media(max-width:560px){.tls-grid{grid-template-columns:1fr}}
+.tls-act{margin-top:10px;font-size:13.5px;background:var(--surface);border:1px solid var(--border-2);border-radius:10px;padding:10px 14px;line-height:1.7}
+.rulers{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:8px}
+.ruler{border:1px solid var(--border);border-radius:12px;padding:12px 14px;background:var(--page-bg)}
+.ruler>b{color:var(--accent);font-size:13.5px;display:block}
+.ruler p{font-size:13px;margin:4px 0 0;color:var(--muted);line-height:1.65}
+.ruler p b{color:var(--text)}
+@media(max-width:560px){.rulers{grid-template-columns:1fr}}
+.cmlp{display:flex;gap:10px;align-items:stretch}
+.cmlp-s{flex:1;border:1px solid var(--border);border-radius:12px;padding:12px 14px;background:var(--page-bg)}
+.cmlp-s>b{display:block;font-size:15px;margin-bottom:4px}
+.cmlp-s .ul li{font-size:12.5px;margin:3px 0;padding-left:13px;color:var(--muted)}
+.cmlp-arrow{align-self:center;color:var(--accent);font-weight:800;font-size:17px;flex:none}
+@media(max-width:640px){.cmlp{flex-direction:column}.cmlp-arrow{transform:rotate(90deg)}}
+details.case{border:1px solid var(--border);border-radius:12px;padding:12px 16px;margin:10px 0;background:var(--page-bg)}
+details.case summary{cursor:pointer;font-weight:650;font-size:14.5px;list-style:none;display:flex;justify-content:space-between;align-items:center;gap:10px}
+details.case summary::-webkit-details-marker{display:none}
+details.case summary::after{content:"+";color:var(--accent);font-weight:800;font-size:19px;flex:none}
+details.case[open] summary::after{content:"−"}
+.case-q{font-size:13.5px;color:var(--muted);margin:10px 0 8px;border-left:2px solid var(--border-2);padding-left:10px;line-height:1.7}
+.case-a{font-size:14px;background:var(--accent-soft);border-radius:10px;padding:10px 14px;line-height:1.7}
+.case-a b{color:var(--accent)}
+</style>
+<style id="recording-agent-mobile-safety">
+/* Component-name-agnostic mobile safety net.
+   Structural guarantees are expressed against CSS Grid/Flex behaviour and
+   generic attribute hooks rather than a fixed class vocabulary, so generating
+   models may invent component names freely for any recording type. */
+*, *::before, *::after { box-sizing: border-box; }
+html { width: 100%; min-width: 0; -webkit-text-size-adjust: 100%; text-size-adjust: 100%; }
+body { width: 100%; min-width: 0; margin: 0; overflow-wrap: break-word; }
+main, header, footer, nav, section, article, aside, figure, div, ul, ol, li, dl, dd, details { min-width: 0; }
+img, picture, video, canvas, svg { display: block; max-width: 100%; height: auto; }
+pre, code, kbd, samp { max-width: 100%; overflow-wrap: anywhere; word-break: break-word; }
+h1, h2, h3, h4, h5, h6, p, li, td, th, dt, dd, blockquote, figcaption { overflow-wrap: anywhere; }
+input, textarea, select, button { max-width: 100%; font: inherit; }
+/* Any table gets a scroll container by intent or by generic hook. */
+.table-scroll, .table-wrap, .matrix-wrap, [data-table-scroll], [data-scroll-x] {
+  max-width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch;
+}
+.table-scroll > table, .table-wrap > table, .matrix-wrap > table,
+[data-table-scroll] > table, [data-scroll-x] > table { margin: 0; }
+/* Numbered step rows: keep body copy out of the counter track. */
+.step-item, [data-step-item] { grid-template-columns: 32px minmax(0, 1fr) !important; }
+.step-item::before, [data-step-item]::before { grid-column: 1 !important; grid-row: 1 !important; }
+.step-item > :empty, [data-step-item] > :empty { display: none !important; }
+.step-item > *, [data-step-item] > * { grid-column: 2 !important; min-width: 0 !important; }
+.data-value, .metric-value, [data-value] { max-width: 100%; font-variant-numeric: tabular-nums; }
+/* A single surviving child of ANY grid spans the full row. Applied to every
+   element that declares a grid, so unknown component names are covered too. */
+[class*="grid"] > :only-child,
+[class*="board"] > :only-child,
+[class*="cluster"] > :only-child,
+[class*="row"] > :only-child,
+[class*="split"] > :only-child,
+[class*="cols"] > :only-child,
+[class*="columns"] > :only-child,
+[class*="layout"] > :only-child,
+[class*="panel"] > :only-child,
+[data-grid] > :only-child,
+[data-cols] > :only-child {
+  grid-column: 1 / -1 !important;
+  width: 100% !important;
+}
+@media (max-width: 600px) {
+  body { font-size: 14.5px !important; line-height: 1.62 !important; }
+  :where(body > main, body > .report-shell, body > .report, body > .container, body > [data-shell]) {
+    width: calc(100% - 40px) !important;
+    max-width: 100% !important;
+    margin-inline: auto !important;
+  }
+  h1 { font-size: 29px !important; line-height: 1.22 !important; letter-spacing: 0 !important; }
+  h2 { font-size: 22px !important; line-height: 1.3 !important; letter-spacing: 0 !important; }
+  h3 { font-size: 16px !important; line-height: 1.42 !important; letter-spacing: 0 !important; }
+  /* Generic collapse: every multi-column grid becomes single column unless it
+     explicitly opts into staying paired (data-keep-columns) or is a table. */
+  [class*="grid"]:not([data-keep-columns]),
+  [class*="board"]:not([data-keep-columns]),
+  [class*="split"]:not([data-keep-columns]),
+  [class*="cols"]:not([data-keep-columns]),
+  [class*="columns"]:not([data-keep-columns]),
+  [class*="layout"]:not([data-keep-columns]),
+  [data-grid]:not([data-keep-columns]) {
+    grid-template-columns: minmax(0, 1fr) !important;
+  }
+  /* Compact numeric clusters may stay two-up, but a trailing odd card must
+     span both columns so no empty half-row is left on narrow screens. */
+  [data-keep-columns] { grid-template-columns: repeat(2, minmax(0, 1fr)) !important; }
+  [data-keep-columns] > :last-child:nth-child(odd) { grid-column: 1 / -1 !important; }
+  [data-span-all], [data-value-kind="formula"], [data-value-kind="range"] { grid-column: 1 / -1 !important; }
+  /* Horizontal flows become vertical. */
+  [class*="flow"], [class*="chain"], [class*="timeline"] { flex-direction: column !important; }
+  [class*="arrow"] { transform: rotate(90deg); min-height: 16px !important; }
+  table { font-size: 12.5px; }
+  th, td { padding: 9px 8px !important; }
+  nav { max-width: 100%; }
+  nav[data-scrollable] { overflow-x: auto; overscroll-behavior-inline: contain; scrollbar-width: thin; }
+  button, summary, [role="button"] { min-width: 44px; min-height: 44px; }
+  nav a { display: inline-flex; min-width: 44px; min-height: 44px; padding: 6px 10px !important; align-items: center; justify-content: center; font-size: 12.5px !important; }
+}
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { scroll-behavior: auto !important; animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important; }
+}
+</style>
+<style id="recording-agent-first-viewport-safety">
+body > :first-child { margin-top: 0 !important; }
+:where(body, body > main, [class*="shell"], [class*="container"]) > :where(
+  [class*="hero"], [class*="cover"], [data-hero]
+):first-child {
+  min-height: auto !important;
+  max-height: none !important;
+  margin-top: 0 !important;
+  padding-top: min(40px, 8vw) !important;
+}
+@media (max-width: 600px) {
+  :where(body, body > main, [class*="shell"], [class*="container"]) > :where(
+    [class*="hero"], [class*="cover"], [data-hero]
+  ):first-child { padding-top: 20px !important; }
+}
+</style>
+<style id="repair-arrow-label-orientation-v1">repair-arrow-glyph{display:contents}@media(max-width:600px){[data-repair-arrow-label="al-0"]{transform:none!important;min-width:0!important;max-width:100%!important;box-sizing:border-box!important}}
+@media(max-width:600px){[data-repair-arrow-label="al-1"]{transform:none!important;min-width:0!important;max-width:100%!important;box-sizing:border-box!important}}</style><style>header.hero{padding-left:18px!important;padding-right:18px!important}</style></head>
+<body>
+<div class="page">
+<header class="hero">
+<div class="eyebrow">血液系统疾病 · 课堂完整笔记</div>
+<h1>白血病：从棒状小体<br>到慢粒管理</h1>
+<p class="lede"><b>白血病是恶性的克隆性造血系统肿瘤</b>，俗称“血癌”——名字叫“病”，实为恶性肿瘤；血管瘤恰好相反，叫“瘤”却多为良性。它起源于<span class="em">造血干细胞或祖细胞阶段</span>：增殖、分化失控，停滞在某一发育阶段，大量异常细胞取代正常造血并浸润全身。</p>
+<p class="lede2">MDS（骨髓增生异常综合征，又称骨髓增生异常肿瘤）在本课中主要作为可继发白血病的疾病、以及三系减少时的鉴别对象出现。</p>
+<div class="chain">
+<span>血象异常</span><i>→</i><span>幼稚细胞</span><i>→</i><span>棒状小体</span><i>→</i><span>骨髓穿刺</span><i>→</i><span>MICM 分型</span><i>→</i><span>分层治疗</span>
+</div>
+</header>
+<main>
+<div class="part">
+<div class="part-head"><span class="part-no">PART 01</span><h2>认识白血病</h2><p>定义、发病逻辑、恶变起点与病因</p></div>
+<section class="module">
+<span class="m-kick">定义与发病逻辑</span>
+<h3>什么是白血病</h3>
+<p>血常规里看到的<b>幼稚细胞</b>，就是病变导致幼稚细胞大量增殖的产物。增殖一旦失控，<span class="em">正常造血被抑制</span>；同时肿瘤细胞（白血病细胞）还会侵犯其他器官、组织与脏器。</p>
+<figure class="fig" data-visual-id="clone-consequences" data-visual-relation="恶性克隆增殖失控，一方面抑制正常造血导致贫血、感染、出血，另一方面浸润全身器官产生髓外表现" data-visual-source="一旦不断增殖，正常的造血就会被抑制……临床上就表现出了贫血、出血、感染、髓外浸润" data-visual-title="恶性克隆增殖的后果链" data-visual-type="因果流程">
+<div class="cc-src">恶性克隆：增殖失控 · 分化受阻 · 凋亡受抑</div>
+<div class="duo" data-grid="">
+<div class="duo-box"><b>① 正常造血受抑制</b>
+<ul class="ul tight">
+<li>红系↓ → <b>贫血</b>，进行性加重</li>
+<li>粒系↓或无效 → <b>感染</b>反复</li>
+<li>巨核系↓ → <b>出血</b></li>
+</ul>
+</div>
+<div class="duo-box"><b>② 髓外浸润</b>
+<ul class="ul tight">
+<li>肝、脾、淋巴结、皮肤</li>
+<li>中枢、睾丸等庇护所</li>
+<li>胸骨压痛、牙龈增生、绿色瘤</li>
+</ul>
+</div>
+</div>
+<div class="fig-cap">一条主线推出全部临床表现：大量增殖 + 正常造血受抑制。</div>
+</figure>
+<p>随着病情进展，<b>不只是血红蛋白低，还会进行性加重</b>；随后血小板减少引起出血，加上感染表现，部分类型还会侵犯中枢、皮肤、淋巴结、脾脏等部位。</p>
+<div class="insight"><span class="tg">提示</span>判断白血病，别只盯白细胞总数——升高的大多是<b>无法执行免疫功能的幼稚细胞</b>，因此反而反复感染；真正要找的是<b>异常细胞群</b>。</div>
+</section>
+<section class="module">
+<span class="m-kick">形态学线索</span>
+<h3>棒状小体：第一形态线索</h3>
+<p>棒状小体（奥氏小体，Auer body）是髓系幼稚细胞中<b>嗜天青颗粒聚集</b>形成的杆状包涵体，<span class="em">瑞氏染色</span>即可看到；多根捆在一起，即<b>柴捆细胞</b>。</p>
+<figure class="fig" data-visual-id="auer-rod-formation" data-visual-relation="嗜天青颗粒聚集成杆状包涵体即棒状小体，多根捆集成柴捆细胞；棒状小体提示急性髓系白血病，柴捆状高度提示 M3" data-visual-source="嗜天青颗粒的聚集，形成了一个杆状的包涵体……好几根捆在一起就成柴捆状" data-visual-title="棒状小体的形成与提示意义" data-visual-type="形态示意">
+<div class="auer-row">
+<div class="auer-step">
+<svg aria-hidden="true" viewBox="0 0 100 100"><circle class="cell-c" cx="50" cy="50" r="42"></circle><circle class="gr-c" cx="38" cy="34" r="5"></circle><circle class="gr-c" cx="60" cy="28" r="4"></circle><circle class="gr-c" cx="70" cy="48" r="5"></circle><circle class="gr-c" cx="42" cy="60" r="4.5"></circle><circle class="gr-c" cx="58" cy="70" r="5"></circle><circle class="gr-c" cx="30" cy="50" r="3.5"></circle></svg>
+<b>嗜天青颗粒</b><span>散在于髓系原始细胞胞浆中</span>
+</div>
+<div class="auer-arrow">→</div>
+<div class="auer-step">
+<svg aria-hidden="true" viewBox="0 0 100 100"><circle class="cell-c" cx="50" cy="50" r="42"></circle><rect class="rod-c" height="15" rx="7.5" transform="rotate(-18 50 50)" width="56" x="22" y="42"></rect><circle class="gr-c" cx="38" cy="30" r="4"></circle><circle class="gr-c" cx="66" cy="66" r="4"></circle></svg>
+<b>棒状小体</b><span>颗粒聚集成一根杆状包涵体</span>
+</div>
+<div class="auer-arrow">→</div>
+<div class="auer-step">
+<svg aria-hidden="true" viewBox="0 0 100 100"><circle class="cell-c" cx="50" cy="50" r="42"></circle><rect class="rod-c" height="12" rx="6" transform="rotate(-18 50 50)" width="64" x="18" y="28"></rect><rect class="rod-c2" height="12" rx="6" transform="rotate(-18 50 50)" width="64" x="18" y="44"></rect><rect class="rod-c" height="12" rx="6" transform="rotate(-18 50 50)" width="64" x="18" y="60"></rect></svg>
+<b>柴捆细胞</b><span>多根小体捆集成柴捆样</span>
+</div>
+</div>
+<div class="verdict">
+<p>血象见<b>白细胞升高 + 多为幼稚细胞 + 棒状小体</b>（±轻度贫血）→ 考虑急性髓系白血病，<b>尽快骨髓穿刺</b>。</p>
+<p>棒状小体<b>成捆呈柴捆样</b> → 高度提示 <span class="em">M3（急性早幼粒细胞白血病）</span>。</p>
+</div>
+</figure>
+</section>
+<section class="module">
+<span class="m-kick">生理基础</span>
+<h3>造血源头：干细胞的分裂与分化</h3>
+<p>干细胞有自我更新与多向分化的能力，特点是<b>不对称分裂</b>：一个子细胞自我更新维持稳态，另一个在干细胞因子（SCF）作用下向下分化。白血病正是恶变于这一<b>干/祖细胞较早期阶段</b>——向下分化与凋亡失控后，体内增殖出来的全是异常细胞，既不发挥正常功能，又浸润其他部位。</p>
+<figure class="fig" data-visual-id="hematopoiesis-tree" data-visual-relation="干细胞不对称分裂：一半自我更新维持稳态，一半经 SCF 分化为髓系/淋系祖细胞再分出各系成熟细胞；恶变起点在干/祖细胞阶段" data-visual-source="其中一个 self renew 叫自我更新维持在原态……在干细胞因子的刺激下向下分化……恶性克隆在干祖阶段恶变" data-visual-title="造血干细胞分化树与白血病起源" data-visual-type="交互分化树">
+<div class="tree">
+<div class="tcenter"><button class="tnode root on" data-node="hsc"><b>造血干细胞</b><span>自我更新 + 多向分化 · 恶变起点</span></button></div>
+<div class="tdown"></div>
+<div class="tsplit" data-grid="">
+<button class="tnode" data-node="selfrenew">自我更新<span>一半子细胞维持原态</span></button>
+<button class="tnode" data-node="scf">向下分化<span>干细胞因子 SCF 驱动</span></button>
+</div>
+<div class="tdown"></div>
+<div class="tcols" data-grid="">
+<div class="tcol">
+<button class="tnode my-h" data-node="mye">髓系祖细胞<span>EPO · 白介素 · GM-CSF</span></button>
+<button class="tnode" data-node="ery">红系<span>→ 红细胞 · 运氧</span></button>
+<button class="tnode" data-node="mega">巨核系<span>→ 血小板 · 止血</span></button>
+<button class="tnode" data-node="gran">粒系<span>中性 · 嗜酸 · 嗜碱粒细胞</span></button>
+<button class="tnode" data-node="mono">单核系<span>CD14</span></button>
+</div>
+<div class="tcol">
+<button class="tnode ly-h" data-node="lym">淋系祖细胞<span>胸腺 · 白介素等因子</span></button>
+<button class="tnode" data-node="t">T 细胞<span>CD3 · CD5 · CD7</span></button>
+<button class="tnode" data-node="b">B 细胞<span>CD19 · CD22</span></button>
+<button class="tnode" data-node="nk">NK 细胞<span>自然杀伤</span></button>
+</div>
+</div>
+<div aria-live="polite" class="tree-info" id="treeInfo">不对称分裂：一个子细胞自我更新、维持干细胞库稳定，另一个在干细胞因子（SCF）作用下向下分化。白血病正是起源于干/祖细胞这一较早阶段的恶性克隆。</div>
+</div>
+<div class="fig-cap">点击任意节点查看说明。健康人外周血：无核红细胞 + 血小板 + 五类白细胞，数目与比例正常、无幼稚细胞。</div>
+</figure>
+</section>
+<section class="module">
+<span class="m-kick">病因与机制</span>
+<h3>五类病因与两次打击</h3>
+<p>多数肿瘤病因并不清楚——<b>能搞清机制的反而好治</b>。白血病难以指认单一因素，但多年研究已锁定五类相关因素。</p>
+<ol class="olist">
+<li><b>生物因素</b>：病毒感染，典型如 EB 病毒（EBV）——可致白血病、淋巴瘤、噬血细胞综合征；另有免疫异常。</li>
+<li><b>物理因素</b>：电离辐射——导致 DNA 突变、断裂、重组，形成肿瘤细胞。</li>
+<li><b>化学因素</b>：苯（既往印刷、制鞋行业接触多，对造血细胞有剧毒）、劣质染发剂等化学物质。</li>
+<li><b>遗传因素</b>：遗传易感——本身携带易感基因、基因组不稳定，在理化因素诱导下远比常人容易突变。</li>
+<li><b>其他血液病继发</b>：MDS 可转变为白血病；骨髓增殖性肿瘤（MPN）也可转化；实体瘤放化疗后血象改变，可查出继发性白血病。</li>
+</ol>
+<figure class="fig" data-visual-id="two-hit-clone" data-visual-relation="遗传易感叠加生物/理化/继发等因素，第一次打击获得增殖优势，第二次打击分化凋亡受阻，形成恶性克隆并抑制正常造血" data-visual-source="总是在遗传易感的基础上再加上这些不良因素……在进行第二次打击之后，向下分化凋亡受阻，就形成了白血病" data-visual-title="两次打击与恶性克隆形成" data-visual-type="机制流程">
+<div class="th">
+<div class="th-base">遗传易感背景（基因组不稳定，易突变）</div>
+<div class="th-arrow" data-repair-arrow-label="al-0">↓ 叠加不良因素：病毒 / 免疫异常 · 电离辐射 · 苯与劣质染发剂 · 血液病继发</div>
+<div class="th-steps" data-grid="">
+<div class="th-step"><b>第一次打击</b>基因突变 → 获得增殖优势</div>
+<div class="th-step"><b>第二次打击</b>向下分化、凋亡受阻</div>
+</div>
+<div class="th-out">恶性克隆形成 → 正常造血被抑制 → 异常细胞进入全身各处</div>
+</div>
+</figure>
+</section>
+</div>
+<div class="part">
+<div class="part-head"><span class="part-no">PART 02</span><h2>分类与分型</h2><p>急慢之别、命名规则、FAB 与 WHO（MICM）体系</p></div>
+<section class="module">
+<span class="m-kick">急性 vs 慢性</span>
+<h3>急与慢：看分化阶段，不只看病程</h3>
+<p>按自然病程分急性与慢性，但分类的<b>重点是白血病细胞分化阻滞在哪个阶段</b>——病程只是表现，“并非绝对”。</p>
+<figure class="fig" data-visual-id="acute-chronic-matrix" data-visual-relation="急性分化阻滞在较早阶段、见大量原始幼稚细胞；慢性阻滞较晚、细胞偏成熟但功能异常" data-visual-source="急性白血病分化阻滞在比较早的阶段……慢性白血病分化阻滞在比较晚的阶段……看上去细胞偏成熟，但功能也是异常" data-visual-title="急性与慢性白血病对照" data-visual-type="对照矩阵">
+<div class="table-wrap"><table>
+<tbody><tr><th></th><th>急性白血病</th><th>慢性白血病</th></tr>
+<tr><td><b>分化阻滞</b></td><td>较早阶段</td><td>较晚阶段</td></tr>
+<tr><td><b>外周血</b></td><td>大量原始、幼稚细胞</td><td>大量中晚幼细胞——偏成熟，<b>但功能异常</b></td></tr>
+<tr><td><b>病程</b></td><td>起病急、进展快、自然病程短</td><td>起病隐匿、进展慢、自然病程长</td></tr>
+</tbody></table></div>
+</figure>
+</section>
+<section class="module">
+<span class="m-kick">命名规则</span>
+<h3>髓系、淋系与四个名字</h3>
+<p>按受累系列分髓系与淋系，再与急、慢组合成四个病名。</p>
+<figure class="fig" data-visual-id="naming-grid" data-visual-relation="AML、ALL、CML、CLL 由受累系列与急慢阶段共同命名" data-visual-source="累及髓系急性就叫做 AML……慢性就是 CLL……通常我们称之为慢粒" data-visual-title="髓系/淋系 × 急性/慢性 命名" data-visual-type="命名矩阵">
+<div class="ngrid" data-grid="">
+<div class="ng-h"></div><div class="ng-h">急性</div><div class="ng-h">慢性</div>
+<div class="ng-row">髓系</div>
+<div class="ng-cell"><b>AML</b><span>急性髓系白血病</span></div>
+<div class="ng-cell"><b>CML</b><span>慢性髓性白血病（慢粒）</span></div>
+<div class="ng-row">淋系</div>
+<div class="ng-cell"><b>ALL</b><span>急性淋巴细胞白血病（急淋）</span></div>
+<div class="ng-cell"><b>CLL</b><span>慢性淋巴细胞白血病（慢淋）</span></div>
+</div>
+</figure>
+</section>
+<section class="module">
+<span class="m-kick">FAB 分型</span>
+<h3>FAB 分型：形态学为基础</h3>
+<p>FAB 以形态学为主命名——<b>任何时候形态学都是分类的基础</b>。</p>
+<figure class="fig" data-visual-id="fab-aml-subtypes" data-visual-relation="AML 按分化程度分 M0–M7，ALL 按细胞形态分 L1–L3，M3 为唯一不经移植可治愈的特殊亚型" data-visual-source="M0 称为微分化型 M1 分为未分化型 M2 称为部分分化型……M3 急性早幼粒细胞白血病……L3 大小不一胞浆内有大空泡" data-visual-title="FAB 分型：M0–M7 与 L1–L3" data-visual-type="分型对照表">
+<div class="table-wrap"><table>
+<tbody><tr><th>型</th><th>名称与要点</th></tr>
+<tr><td>M0</td><td>急性髓系白血病 · 微分化型</td></tr>
+<tr><td>M1</td><td>未分化型</td></tr>
+<tr><td>M2</td><td>部分分化型：原粒细胞占骨髓非红系 <b>30%–89%</b>，单核细胞 &lt;20%；t(8;21) / AML1-ETO 多见</td></tr>
+<tr class="hi"><td>M3</td><td><b>急性早幼粒细胞白血病（APL）</b>——唯一不经移植可治愈的类型；M3a 粗颗粒型、M3b 细颗粒型（棒状小体多，柴捆细胞多见）</td></tr>
+<tr><td>M4</td><td>急性粒单核细胞白血病：原始细胞 ≥30%，粒系与单核系均 &gt;20%</td></tr>
+<tr><td>M5</td><td>急性单核细胞白血病</td></tr>
+<tr><td>M6</td><td>急性红白血病</td></tr>
+<tr><td>M7</td><td>急性巨核细胞白血病</td></tr>
+</tbody></table></div>
+<div class="fig-note">ALL（急性淋巴细胞白血病）分 L1–L3：L1 以小细胞为主，染色质细致规整；L2 以大细胞为主，染色质疏松、可见核仁；L3 大小不一，胞浆内大量空泡。M6、M7 作了解即可。</div>
+<div class="fig-note">M3 早期死亡率非常高，但<b>一旦撑过早期即可治愈</b>——是各分型里最有临床价值的一类。</div>
+</figure>
+</section>
+<section class="module">
+<span class="m-kick">WHO / MICM 分型</span>
+<h3>WHO 分型：MICM 四层证据</h3>
+<p>WHO 分型即 MICM 分型，比 FAB 更有价值：<b>诊断更精准、指导治疗更精准</b>，还可分层预后、追踪 MRD（微小残留病灶）。</p>
+<figure class="fig" data-visual-id="micm-layers" data-visual-relation="形态学定基础，组化与免疫学分系列，细胞遗传学定核型与融合基因，分子生物学支持靶向治疗与 MRD 追踪" data-visual-source="MICM 分别是 morphology 形态学、immunology 免疫学、cytogenetics 细胞遗传学、molecular biology 分子生物学" data-visual-title="MICM 四层分型体系" data-visual-type="分层结构图">
+<div class="micm">
+<div class="mx"><span class="mx-k">M</span><div><b>形态学 Morphology</b><p>细胞形态、比例、颗粒、核仁、核浆比——诊断的基础，但主观性强。</p></div></div>
+<div class="mx"><span class="mx-k">I</span><div><b>免疫学 Immunology</b><p>流式细胞术测表面分化抗原，确定系列；细胞化学染色（组化）辅助。</p></div></div>
+<div class="mx"><span class="mx-k">C</span><div><b>细胞遗传学 Cytogenetics</b><p>核型分析：正常为 46,XX / 46,XY；特异易位与特定类型密切相关。</p></div></div>
+<div class="mx"><span class="mx-k">M</span><div><b>分子生物学 Molecular</b><p>融合基因与基因突变测序（一代/二代）：找靶点、判预后、追踪 MRD。</p></div></div>
+</div>
+</figure>
+<div class="duo" data-grid="">
+<div class="duo-box"><b>免疫表型：流式分化抗原</b>
+<div class="table-wrap"><table>
+<tbody><tr><th>系列</th><th>标记</th></tr>
+<tr><td>髓系</td><td>CD13、CD33</td></tr>
+<tr><td>单核系</td><td>CD14</td></tr>
+<tr><td>T 淋系</td><td>CD3、CD5、CD7</td></tr>
+<tr><td>B 淋系</td><td>CD19、CD22</td></tr>
+</tbody></table></div>
+</div>
+<div class="duo-box"><b>细胞化学染色：组化辅助</b>
+<div class="table-wrap"><table>
+<tbody><tr><th>染色</th><th>判读</th></tr>
+<tr><td>POX 过氧化物酶</td><td>髓系阳性——弱阳性也有指示价值</td></tr>
+<tr><td>PAS 糖原染色</td><td>淋系呈<b>块状、粗颗粒强阳性</b>；髓系细颗粒、弥散阳性</td></tr>
+<tr><td>NSE 非特异性酯酶</td><td>单核系阳性，且<b>可被氟化钠抑制</b></td></tr>
+</tbody></table></div>
+</div>
+</div>
+<figure class="fig" data-visual-id="fusion-gene-map" data-visual-relation="特定染色体易位对应特定类型与融合基因，并直接决定靶向药物选择" data-visual-source="第8号和第21号染色体片段交换……15和17号染色体片段交换是M3的特征……9号和22号染色体片段交换形成费城染色体" data-visual-title="特征易位与融合基因对应" data-visual-type="对应表">
+<div class="table-wrap"><table>
+<tbody><tr><th>易位</th><th>融合基因</th><th>常见疾病</th><th>意义</th></tr>
+<tr><td>t(8;21)</td><td>AML1-ETO</td><td>AML-M2（部分分化型）</td><td>特征性标志</td></tr>
+<tr class="hi"><td>t(15;17)</td><td>PML-RARA</td><td>APL（M3）</td><td>RARA 为维甲酸受体 → <b>ATRA 诱导分化</b></td></tr>
+<tr><td>t(9;22)</td><td>BCR-ABL（Ph 染色体）</td><td>CML（95% 以上）、部分 ALL、个别 AML</td><td><b>TKI（替尼类）</b>靶点</td></tr>
+</tbody></table></div>
+<div class="fig-note">易位记作 t（translocation），缺失记作 del。</div>
+</figure>
+<div class="insight"><span class="tg">提示</span>形态学是基础，但主观性强——细胞之间的差异粗看相似、细看不同，需要<b>免疫、遗传、分子三层验证</b>才能定系列与亚型。</div>
+</section>
+<section class="module">
+<span class="m-kick">关键标志</span>
+<h3>费城染色体的双重含义</h3>
+<p>t(9;22) 是最容易被误读的标志——检测到 BCR-ABL，不能直接说就是慢粒。</p>
+<figure class="fig" data-visual-id="ph-dual-meaning" data-visual-relation="CML 诊断必备 Ph 染色体，但 Ph 阳性也可见于 ALL 与 AML，且在不同疾病中预后含义相反" data-visual-source="费城染色体阳性并不等于慢性粒性白血病……成人的急性淋系细胞白血病有 1/4 的患者 PH 染色体是阳性的" data-visual-title="费城染色体的双重含义" data-visual-type="对照图">
+<div class="phd-top">Ph 染色体（费城染色体）= t(9;22) → BCR-ABL 融合基因</div>
+<div class="duo" data-grid="">
+<div class="duo-box"><b>CML（慢粒）</b><p style="font-size:13.5px;margin:4px 0 0">95% 以上阳性——<b>没有 Ph / BCR-ABL 不能诊断慢粒</b>。</p></div>
+<div class="duo-box"><b>Ph(+) ≠ CML</b><p style="font-size:13.5px;margin:4px 0 0">成人急淋约 <b>1/4</b> 阳性，儿童急淋约 <b>5%</b>，个别 AML 约 <b>1%</b>。</p></div>
+</div>
+<div class="phd-note">预后含义相反：髓系一旦表达 Ph → 提示<b>预后很差</b>；淋系 Ph(+) → TKI 联合移植、CAR-T 等，很多人可长期生存。<i>“同一个标志，在不同的疾病里有完全不同的含义。”</i></div>
+</figure>
+</section>
+<section class="module">
+<span class="m-kick">发病情况</span>
+<h3>发病情况速览</h3>
+<div class="stat-row" style="display:flex;flex-wrap:wrap;gap:10px;margin:8px 0">
+<div style="flex:1 1 150px;background:var(--page-bg);border:1px solid var(--border);border-radius:12px;padding:10px 14px;text-align:center"><b style="display:block;font-size:19px;color:var(--accent);line-height:1.5">1.8 : 1</b><span style="font-size:12px;color:var(--muted)">男女发病比</span></div>
+<div style="flex:1 1 150px;background:var(--page-bg);border:1px solid var(--border);border-radius:12px;padding:10px 14px;text-align:center"><b style="display:block;font-size:19px;color:var(--accent);line-height:1.5">第 6 · 第 7</b><span style="font-size:12px;color:var(--muted)">恶性肿瘤发病排序（男 / 女）</span></div>
+<div style="flex:1 1 150px;background:var(--page-bg);border:1px solid var(--border);border-radius:12px;padding:10px 14px;text-align:center"><b style="display:block;font-size:19px;color:var(--accent);line-height:1.5">第 1 位</b><span style="font-size:12px;color:var(--muted)">儿童及 35 岁以下人群死因</span></div>
+</div>
+<p>发病率“逐年增高”的主因是<b>诊断与诊疗水平提升、健康意识增强</b>，并非真实发病增多。<b>年龄越小越偏淋系，成人以髓系为主</b>。</p>
+</section>
+</div>
+<div class="part">
+<div class="part-head"><span class="part-no">PART 03</span><h2>识别、诊断与鉴别</h2><p>临床表现、出血与 DIC、诊断路径、先良性后恶性</p></div>
+<section class="module">
+<span class="m-kick">临床表现</span>
+<h3>临床表现：两条主线</h3>
+<figure class="fig" data-visual-id="clinical-symptom-map" data-visual-relation="临床表现分两条线：正常造血受抑制（贫血、感染、出血）与白血病细胞浸润全身组织" data-visual-source="第一块，正常的造血受抑制……第二大块，白血病浸润其他脏器后出现浸润表现" data-visual-title="临床表现两大主线" data-visual-type="结构图">
+<div class="duo" data-grid="">
+<div class="duo-box"><b>① 正常造血受抑制</b><span style="font-size:12px;color:var(--muted)">与再障同理</span>
+<ul class="ul tight">
+<li><b>贫血</b>——首发，无特异症状</li>
+<li><b>发热 / 感染</b>——最常见</li>
+<li><b>出血</b>——皮肤黏膜 → 内脏、颅内</li>
+</ul>
+</div>
+<div class="duo-box"><b>② 白血病细胞浸润</b>
+<ul class="ul tight">
+<li><b>胸骨压痛</b>——特异性高、敏感性不高</li>
+<li><b>中枢 / 睾丸</b>——急淋最多见，属庇护所</li>
+<li><b>绿色瘤 · 牙龈增生 · 扁桃体</b>——髓系 / M4 M5 / 淋巴结特征</li>
+<li>肝、脾、淋巴结肿大</li>
+</ul>
+</div>
+</div>
+</figure>
+<ul class="ul">
+<li><b>贫血</b>：头昏眼花、注意力不集中、皮肤黏膜苍白——有人来诊时已很重。不能靠“像不像贫血”联想白血病，<b>要靠血象</b>。</li>
+<li><b>发热不一定是感染</b>：除感染性发热（抵抗力差、各部位均可感染）外，还有药物热、免疫相关热与<b>肿瘤热</b>。来诊时先排查感染灶、寻找病原、合理使用抗生素；病原谱特殊——细菌之外，真菌、病毒甚至少见感染都可能出现，有时致命。</li>
+<li><b>胸骨压痛</b>：出现则高度提示白血病，<span class="em">不出现不能排除</span>；查体常问胸骨下端。</li>
+<li><b>中枢浸润</b>以急淋最多见，急淋患者腰穿的次数与密度远高于髓系。</li>
+<li><b>绿色瘤（粒细胞肉瘤）</b>：髓系浸润眼眶多见；切片后细胞内化学颗粒呈绿色荧光样，本质是一堆恶性髓细胞。</li>
+<li><b>牙龈增生</b>多见于 M4、M5——不是普通牙龈增生，而是白血病细胞浸润。<b>扁桃体肿大</b>看似感染、抗感染无效，实为浸润（淋巴结特征）。</li>
+</ul>
+<div class="insight"><span class="tg">提示</span>支持治疗能维持生存，但恶性克隆不解决，<b>感染关、出血关迟早过不去</b>——所以白血病必须抗白血病治疗，而非仅对症。</div>
+</section>
+<section class="module">
+<span class="m-kick">出血与 DIC</span>
+<h3>出血：不止是血小板少</h3>
+<figure class="fig" data-visual-id="m3-dic-mechanism" data-visual-relation="M3 异常早幼粒细胞是促凝物质储存库，细胞破裂后凝血与纤溶同时引爆，是所有白血病中最易发生 DIC 的亚型" data-visual-source="M3 的异常早幼粒细胞本身就是一种促凝物质的储存库，一旦细胞破裂，凝血与纤溶同时被引爆" data-visual-title="M3 与 DIC" data-visual-type="机制流程">
+<div class="dic-flow">
+<div class="dic-cell">异常早幼粒细胞<span>促凝物质储存库</span></div>
+<span class="dic-a">→ 细胞破裂 →</span>
+<div class="dic-bang">凝血 + 纤溶 同时引爆</div>
+<span class="dic-a">→</span>
+<div class="dic-out">DIC</div>
+</div>
+<div class="dic-facts">
+<span>初诊与化疗早期 DIC 率 <b>70%–90%</b></span>
+<span><b>APL 早期死亡的首要因素</b></span>
+<span>关注<b>脑部出血</b></span>
+</div>
+</figure>
+<ul class="ul">
+<li>出血表现：皮肤黏膜出血点（下肢常见、可遍及全身）、月经增多、拔牙出血不止、鼻出血；少数以<b>颅内出血</b>起病。</li>
+<li><b>记住一句话：出血不一定是因为血小板少</b>——凝血因子异常、肿瘤细胞浸润血管壁、感染都参与。临床上血小板 3–5 万可能不怎么出血，个位数也不一定出血。</li>
+<li>遇到 <span class="em">M3</span> 要高度警惕早期出血表现：其促凝物是<b>结构性高表达</b>，不待细胞崩解、初诊时 DIC 即可发生。</li>
+</ul>
+</section>
+<section class="module">
+<span class="m-kick">诊断路径</span>
+<h3>诊断路径：血象 → 骨穿 → MICM</h3>
+<p>血液科非常依赖实验室检查——很多基层医院看不了血液病，正因为实验室支持跟不上。流程：</p>
+<figure class="fig" data-visual-id="diagnostic-pathway" data-visual-relation="血象初筛只能高度怀疑，骨穿标本完成 MICM 分型并做预后分层，M3 需尽快治疗" data-visual-source="光看血象只能高度怀疑。做了骨穿我们才能拿标本来做 MICM，去明确它的类型，并且判断预后和危险度分层" data-visual-title="白血病诊断路径" data-visual-type="流程图">
+<div class="steps">
+<div class="step"><b>血象初筛</b><p>白细胞可高可低；涂片找原始、幼稚细胞（blast）——低增殖者外周血可无幼稚细胞；贫血可为正细胞性或大细胞性，随进展加重；血小板进行性减少。</p></div>
+<div class="step"><b>骨髓穿刺（必须）</b><p>光看血象只能高度怀疑；FAB 门槛为骨髓原始细胞 ≥30%，WHO（现行标准）<span class="em">≥20%</span> 即可诊断——看的是<b>骨髓</b>，不是外周血。</p></div>
+<div class="step"><b>MICM 分型</b><p>拿骨穿标本完成四层检查：明确是哪一系（组化 / 免疫表型）、哪个亚型，验证诊断并为治疗提供精准线索。</p></div>
+<div class="step"><b>补充与分层</b><p>高增殖者乳酸脱氢酶、尿酸增高；做脑脊液检查、防治 DIC 的系列检查（M3 必查）；完成预后与危险度分层。</p></div>
+<div class="step"><b>治疗决策</b><p>回答四问：是不是白血病 → 哪一系 → 哪个亚型 → 有无髓外浸润、能否耐受治疗。<span class="em">M3 要尽快治疗——早期出血风险极高。</span></p></div>
+</div>
+</figure>
+<p>若三系减少且外周血无原始细胞，要注意与<b>再生障碍性贫血</b>、<span class="em">MDS</span> 鉴别（见下）。</p>
+</section>
+<section class="module">
+<span class="m-kick">分型示例</span>
+<h3>示例：M3 的四层证据闭环</h3>
+<p>诊断的终点就是治疗的起点——四层证据锁定 M3 后，直接指向诱导分化治疗。</p>
+<figure class="fig" data-visual-id="m3-micm-loop" data-visual-relation="形态、免疫、遗传、分子四层证据共同锁定 M3，并直接指向维甲酸/亚砷酸诱导分化治疗" data-visual-source="我们确定了之后才可以用这个维甲酸去阻断它" data-visual-title="M3 的 MICM 诊断闭环" data-visual-type="交互闭环示例">
+<div class="loop-tabs" data-grid="">
+<button class="ltab on" data-m3="m">M 形态学</button>
+<button class="ltab" data-m3="i">I 免疫学</button>
+<button class="ltab" data-m3="c">C 遗传学</button>
+<button class="ltab" data-m3="mol">M 分子</button>
+</div>
+<div aria-live="polite" class="loop-info" id="m3Info">形态学：骨髓中大量增生的异常早幼粒细胞，颗粒丰富；可见柴捆样细胞（成捆的棒状小体）。</div>
+<div class="loop-out">确诊后 → <b>全反式维甲酸（ATRA）± 亚砷酸</b> 诱导分化，靶向致病机制</div>
+</figure>
+</section>
+<section class="module">
+<span class="m-kick">鉴别诊断</span>
+<h3>鉴别诊断：先良性，后恶性</h3>
+<p>原则：始终<b>优先考虑良性多发病，再考虑恶性少见病</b>——大多数人不会生恶性病。三系减少时依次排查：营养相关、药物相关（如抗甲亢药过量未监测）、感染相关、免疫相关（再障；ITP 合并其他疾病）、乙肝相关，以及 <span class="em">MDS</span>。白细胞很高伴幼稚细胞、高度怀疑急性白血病者，骨穿 + MICM 分型可明确。</p>
+<figure class="fig" data-visual-id="leukemoid-vs-leukemia" data-visual-relation="类白血病反应为良性、有原发病灶、以成熟粒细胞为主、NAP 升高；白血病为恶性克隆、有异常幼稚细胞群" data-visual-source="类白血病是良性的，可以有明确感染、炎症、溶血应激等原发病灶……nap 中性粒细胞碱性磷酸酶积分升高" data-visual-title="类白血病反应与白血病鉴别" data-visual-type="对照矩阵">
+<div class="table-wrap"><table>
+<tbody><tr><th></th><th>类白血病反应</th><th>白血病</th></tr>
+<tr><td><b>性质</b></td><td>良性；有原发病灶（感染、炎症、溶血、应激）</td><td>恶性克隆</td></tr>
+<tr><td><b>外周血</b></td><td>白细胞很高但以<b>成熟粒细胞为主</b>，可见中毒颗粒与核左移</td><td>大量原始、幼稚细胞</td></tr>
+<tr><td><b>NAP 积分</b></td><td>升高</td><td>慢粒时积分低</td></tr>
+</tbody></table></div>
+<div class="fig-note">类白血病反应多见于感染，也可见于药物；原发病处理好后血象即恢复。NAP（中性粒细胞碱性磷酸酶）积分是鉴别感染与慢粒的经典指标。</div>
+</figure>
+</section>
+</div>
+<div class="part">
+<div class="part-head"><span class="part-no">PART 04</span><h2>治疗</h2><p>先支持、再诱导、后分层</p></div>
+<section class="module">
+<span class="m-kick">治疗全景</span>
+<h3>治疗全景：两块结构</h3>
+<figure class="fig" data-visual-id="treatment-structure" data-visual-relation="一般处理并发症与支持，抗白血病治疗按诱导缓解、缓解后治疗与危险度分层推进" data-visual-source="抗白血病治疗分诱导治疗和缓解后治疗……缓解后必须继续治疗" data-visual-title="白血病治疗结构" data-visual-type="结构图">
+<div class="duo" data-grid="">
+<div class="duo-box"><b>一般治疗</b>
+<ul class="ul tight">
+<li>并发症防治：感染、出血防控</li>
+<li>营养支持、成分输血</li>
+<li>高尿酸防治</li>
+<li>高白细胞血症急症处理</li>
+</ul>
+</div>
+<div class="duo-box"><b>抗白血病治疗</b>
+<ul class="ul tight">
+<li>诱导治疗 → 目标 CR</li>
+<li>缓解后治疗：巩固 / 移植 / 维持</li>
+<li>中枢、睾丸等庇护所防治</li>
+<li>MICM 基础上的危险度分层</li>
+</ul>
+</div>
+</div>
+</figure>
+<p>关键观念：白血病<b>不像早期胃癌切掉就完</b>——诱导缓解后体内仍有大量白血病细胞，只是形态学上达标了，这是复发的根源，<span class="em">缓解后必须继续治疗</span>。</p>
+</section>
+<section class="module">
+<span class="m-kick">一般治疗</span>
+<h3>一般治疗：防护先于治疗</h3>
+<ul class="ul">
+<li><b>感染的全方位防护</b>：患者没有正常白细胞抗感染——洁净空间、手部消毒、戴口罩、肛周护理、多漱口、住单间甚至层流罩、每日宣教。</li>
+<li><b>成分输血与营养支持</b>：贫血、血小板低下按指征输注。</li>
+<li><b>高尿酸防治</b>：大量细胞破坏使尿酸升高——水化、碱化、降尿酸。</li>
+<li><b>高白细胞血症急症</b>（白细胞 &gt;10 万，即 100×10⁹/L）：
+        <ul class="ul tight" style="margin-top:4px">
+<li><b>为什么急</b>：血液粘稠度上升 → 白细胞淤滞于肺、脑；也是后期复发的高危因素。</li>
+<li><b>药物降细胞</b>：髓系常用羟基脲；小剂量阿糖胞苷、维奈克拉等新药也可用。</li>
+<li><b>白细胞单采</b>：血细胞分离机分离白细胞，其余成分回输——只物理性降低循环肿瘤负荷，<b>不杀伤细胞、不改变疾病本身</b>。</li>
+<li><span class="em">M3 慎用单采</span>：极易出血、并发 DIC，不耐受这类创伤。</li>
+</ul>
+</li>
+</ul>
+</section>
+<section class="module">
+<span class="m-kick">代谢急症</span>
+<h3>肿瘤溶解综合征：高细胞的代价</h3>
+<p>高增殖或高白细胞者在细胞大量崩解后，出现“<b>三高一低</b>”。</p>
+<figure class="fig" data-visual-id="tls-mechanism" data-visual-relation="大量细胞崩解释放钾、磷、嘌呤，导致高钾、高磷低钙、高尿酸，尿酸结晶沉积损伤肾脏" data-visual-source="细胞裂解之后产生一些磷酸……嘌呤在释放出来之后……最后转变成尿酸……需要碱化尿液" data-visual-title="肿瘤溶解综合征（TLS）机制" data-visual-type="机制流程">
+<div class="tls-src">大量白血病细胞崩解（高白细胞 / 化疗后）</div>
+<div class="tls-grid" data-grid="">
+<div class="tls-item">细胞内 K⁺ 大量释放 → <b>高钾</b></div>
+<div class="tls-item">细胞膜磷脂释放 → <b>高磷</b>；磷酸结合血钙 → <b>低钙</b></div>
+<div class="tls-item warn">DNA 嘌呤 → 次黄嘌呤 → 黄嘌呤 → <b>高尿酸</b> → 结晶沉积 → <b>急性肾损伤</b></div>
+</div>
+<div class="tls-act"><b>处理</b>：水化 · 碱化尿液 · 降白细胞（必要时单采，同高白细胞急症）· <b>别嘌醇</b>抑制黄嘌呤氧化酶（减少尿酸生成）· <b>拉布立酶</b>把已有尿酸降解为易溶的尿囊素 · 密切监测电解质与肾功能。</div>
+</figure>
+</section>
+<section class="module">
+<span class="m-kick">诱导缓解</span>
+<h3>诱导缓解：CR 的五条标准</h3>
+<p>抗白血病治疗先诱导，目标是 <span class="em">CR（完全缓解，complete remission）</span>——五条<b>同时</b>满足才算：</p>
+<figure class="fig" data-visual-id="cr-criteria" data-visual-relation="CR 需同时满足症状消失、血象恢复、外周血无原始细胞、骨髓原始细胞小于5%、无髓外白血病" data-visual-source="首先你的症状体征要消失……骨髓造血恢复正常，原始的细胞小于5%……不存在髓外的白血病" data-visual-title="完全缓解（CR）的五条标准" data-visual-type="判断标准表">
+<ol class="cr-list">
+<li>症状体征消失——贫血、出血、感染、浸润等表现全部缓解</li>
+<li>血象恢复——中性粒细胞、血小板恢复正常</li>
+<li>外周血看不到原始、幼稚细胞</li>
+<li>骨髓造血恢复，原始细胞 &lt;5%</li>
+<li>无髓外白血病——无粒细胞肉瘤、中枢浸润等</li>
+</ol>
+<div class="cr-note"><b>NR</b>：不缓解，未达标 · <b>PR</b>：部分缓解，介于 NR 与 CR 之间，达到一定疗效但未完全达标。</div>
+</figure>
+</section>
+<section class="module">
+<span class="m-kick">缓解后治疗</span>
+<h3>MRD 与缓解后治疗</h3>
+<figure class="fig" data-visual-id="mrd-burden" data-visual-relation="诱导使细胞量从约10^12降至10^8–9，形态学测不到的残留病灶是复发根源" data-visual-source="机体本来有 10 的 12 次方个细胞，诱导治疗后可以降低到 10 的 8 次到 10 的 9 个" data-visual-title="MRD：缓解后体内仍有大量残留" data-visual-type="量级示意">
+<div class="mrd-stage">
+<div class="mrd-big">
+<span class="mrd-bl">诊断时 ≈ 10¹² 个白血病细胞</span>
+<span class="mrd-sl">↖ CR 后仍残留 ≈ 10⁸–10⁹<br>常规形态学已测不到</span>
+<div class="mrd-small"></div>
+</div>
+</div>
+<div class="fig-note">面积按数量级示意、非真实比例（残留与初诊相差千倍以上）。MRD（微小残留病灶）需用融合基因、流式等手段定量追踪——融合基因突变可作为定量追踪的标记。</div>
+</figure>
+<p>CR 后造血恢复、人看着挺好，但<b>不继续治疗就会复发</b>，根源正是 MRD。</p>
+<p><b>庇护所：中枢与睾丸</b>。血脑屏障等使很多药物难以到达，残留细胞成为髓外白血病的根源——急淋、M5、高白细胞白血病尤其容易中枢累积：</p>
+<ul class="ul tight">
+<li>预防：急性白血病缓解后常规<b>预防性鞘内注射</b>。</li>
+<li>发生中枢神经系统白血病：<b>每周鞘注 2 次</b>至转阴，再巩固 2 次——急淋防治尤其重要。</li>
+<li>睾丸受累：全身化疗基础上<b>局部照光</b>，必要时手术。</li>
+</ul>
+<p style="margin-top:12px"><b>危险度分层</b>：以 MICM 为基础做个体化治疗——某基因突变可单独为中危，合并另一突变即升为高危；复杂核型预后不良。缓解后路径：</p>
+<ul class="ul tight">
+<li><b>儿童急淋</b>：化疗巩固 / 维持为主，大多不需移植（残留很高者除外）。</li>
+<li><b>成人急淋</b>：可结合免疫化疗；高危者需移植。</li>
+<li><b>AML</b>：中危以上主张诱导缓解后巩固 1–2 个疗程。</li>
+<li><b>复发后</b>：临床试验新药、靶向药、CAR-T、二次移植。</li>
+<li>全程时刻警惕中枢与睾丸的防治。</li>
+</ul>
+<div class="insight"><span class="tg">提示</span>CR 不等于治愈——形态学门槛只是“常规手段测不到”，不是“没有”。缓解后的巩固、移植、维持，都是围绕清除残留展开。</div>
+</section>
+<section class="module">
+<span class="m-kick">化疗方案</span>
+<h3>基础化疗方案</h3>
+<p>联合化疗原则：<b>不同作用机制、不同细胞周期</b>的药物联合——作用协同，<span class="em">副作用不叠加</span>。</p>
+<figure class="fig" data-visual-id="regimen-basics" data-visual-relation="ALL 以 VP 方案为基础，AML 以 3+7 方案为基础，两者不要混淆" data-visual-source="急性淋巴细胞白血病，基本的基础化疗是VP方案……急性髓性粒细胞脊髓一般是3+7方案" data-visual-title="急淋与急髓的基础化疗方案" data-visual-type="对照表">
+<div class="table-wrap"><table>
+<tbody><tr><th>类型</th><th>基础方案</th><th>补充</th></tr>
+<tr><td><b>ALL 急淋</b></td><td><b>VP</b>：长春新碱 + 泼尼松</td><td>在此基础上加蒽环类或门冬酰胺酶</td></tr>
+<tr><td><b>AML 急髓</b></td><td><b>3+7</b>：柔红霉素或去甲氧柔红霉素 ×3 天 + 阿糖胞苷 ×7 天</td><td>老年体弱或高危患者可加靶向药</td></tr>
+<tr class="hi"><td><b>APL（M3）</b></td><td>ATRA ± 亚砷酸 诱导分化</td><td>大部分可治愈（见下）</td></tr>
+</tbody></table></div>
+<div class="fig-note">考试常考“最基本方案”：急淋选 VP、急髓选 3+7——别选混。</div>
+</figure>
+</section>
+<section class="module">
+<span class="m-kick">M3 特殊路径</span>
+<h3>M3：机制最清楚的可治愈类型</h3>
+<p>M3 的病根是 t(15;17) 产生的 <b>PML-RARA 融合蛋白</b>——一个转录抑制复合物，把早幼粒细胞“卡死”在该阶段。机制彻底阐明后，ATRA 从根源解锁——这正是“能搞清机制的反而好治”的典范。</p>
+<figure class="fig" data-visual-id="m3-atra-mechanism" data-visual-relation="PML-RARA 是转录抑制复合物使早幼粒卡在未分化阶段，ATRA 使其构象改变并降解，恢复下游分化基因转录" data-visual-source="PMLR 基因驱动产生融合蛋白，本质是一个转录抑制复合物……维甲酸把这个闸门给打开" data-visual-title="ATRA 解锁 M3 的分化闸门" data-visual-type="机制对照图">
+<div class="th">
+<div class="th-base">致病：t(15;17) → PML-RARA 融合蛋白（转录抑制复合物）→ 招募共抑制因子 → 染色质变紧密 → 分化基因沉默 → <b>早幼粒卡死在早幼粒阶段</b></div>
+<div class="th-arrow" data-repair-arrow-label="al-1">↓ ATRA（全反式维甲酸）打开闸门</div>
+<ol class="olist">
+<li><b>构象改变</b>：共抑制复合物脱落、共激活复合物被招募——基因从沉默转为可转录。</li>
+<li><b>降解融合蛋白</b>：经泛素-蛋白酶体途径，根本移除致病驱动。</li>
+<li><b>恢复表达</b>：CEBPA 等分化相关转录因子重新表达，异常早幼粒被“催熟”。</li>
+</ol>
+</div>
+</figure>
+<div class="risk"><b>分化综合征（differentiation syndrome）——诱导期必考风险</b><br>
+    识别：诱导分化中（尤其细胞数由低回升时）出现<b>发热、头痛、呼吸困难、体重增加、新发吸氧需求、多浆膜腔 / 胸腔心包积液、低血压、肾功能异常</b>。机制：大量细胞分化释放细胞因子 → 毛细血管渗漏。<br>
+    处理：<span class="em">早识别、地塞米松</span>；严重时减量甚至停用 ATRA / 亚砷酸，直至控制。</div>
+<p style="margin-top:12px"><b>早期 DIC 同步管理</b>：M3 诱导是把“双刃剑”——早期 DIC 与出血风险高，需同步输注血小板、冷沉淀、纤维蛋白原，重点防脑出血。其他类型高白细胞崩解也可释放组织因子诱发 DIC，但量级显著低于 M3——M3 不待崩解，初诊时 DIC 已达 70%–90%。</p>
+<p>只要避开早期出血风险、及时防控分化综合征，<b>大部分 M3 患者可治愈、长期生存</b>。</p>
+</section>
+<section class="module">
+<span class="m-kick">靶向与免疫</span>
+<h3>靶向与免疫治疗</h3>
+<figure class="fig" data-visual-id="target-therapy-map" data-visual-relation="按分子靶点与系列抗原选择靶向药或免疫治疗，实现精准打击" data-visual-source="BCR ABL对应的酪氨酸激酶抑制剂TKI，伊马替尼和氟马替尼……FLT3突变……IDH2突变……CD3、CD19类的双特异性抗体" data-visual-title="靶向与免疫治疗对应" data-visual-type="对照表">
+<div class="table-wrap"><table>
+<tbody><tr><th>靶点 / 标志</th><th>治疗</th></tr>
+<tr><td>BCR-ABL（t(9;22)，慢粒为主）</td><td>TKI 替尼类：<b>伊马替尼、氟马替尼</b>等</td></tr>
+<tr><td>FLT3 突变</td><td>索拉非尼、米哚妥林</td></tr>
+<tr><td>IDH2 突变</td><td>对应的 IDH 靶向抑制剂</td></tr>
+<tr><td>B 系抗原 CD19 / CD22</td><td><b>CD3×CD19 双特异性抗体</b>（桥接 T 细胞与 B 系抗原）、<b>CAR-T</b></td></tr>
+</tbody></table></div>
+</figure>
+<p>整体思路：确诊急性白血病 → <b>联合化疗诱导缓解</b> → 按危险度分层决定巩固化疗还是移植。</p>
+</section>
+</div>
+<div class="part">
+<div class="part-head"><span class="part-no">PART 05</span><h2>预后、慢粒与思维训练</h2><p>四把尺子、慢粒分期管理与两道病例</p></div>
+<section class="module">
+<span class="m-kick">预后判断</span>
+<h3>预后：四把尺子</h3>
+<figure class="fig" data-visual-id="prognosis-rulers" data-visual-relation="从自然病程、年龄体能、生物学特征、治疗反应四个维度判断急性白血病预后" data-visual-source="第一看这个自然病程……第二是看年龄和体能……第三就是看生物学特征……第四则是看治疗反应" data-visual-title="判断预后的四把尺子" data-visual-type="结构图">
+<div class="rulers" data-grid="">
+<div class="ruler"><b>① 自然病程</b><p>不治疗生存期只以<b>月</b>计；高危者当天可现急重症。</p></div>
+<div class="ruler"><b>② 年龄与体能</b><p>越年轻、体能越好，越能耐受强化疗与移植。</p></div>
+<div class="ruler"><b>③ 生物学特征</b><p><b>APL 已可治愈</b>；继发性白血病、不良遗传学（如 P53 突变、FLT3 突变、复杂核型）预后差。</p></div>
+<div class="ruler"><b>④ 治疗反应</b><p>能否一次达 CR、<b>MRD 是否转阴</b>——直接决定后续走巩固还是移植。</p></div>
+</div>
+<div class="fig-note">TP53 编码的 p53 是人体最重要的抑癌基因（一种转录因子）；FLT3 是受体型酪氨酸激酶（FMS 样酪氨酸激酶 3），AML 中最常见的突变基因——属原癌基因，功能获得性突变后持续自我激活、推动白血病发生。</div>
+</figure>
+<ul class="ul tight">
+<li><b>急淋</b>：年龄越小预后越好，儿童最好；CAR-T 与 CD3×CD19 双抗可明显改善成人生存。</li>
+<li><b>预后差</b>：老年人、不良遗传学、继发性（既往肿瘤病史或治疗相关）、合并髓外病变。</li>
+</ul>
+</section>
+<section class="module">
+<span class="m-kick">慢性髓性白血病</span>
+<h3>慢粒 CML：可居家管理的慢性期</h3>
+<p>标志即 Ph 染色体 / BCR-ABL（95% 以上阳性，诊断必备，见 PART 02）。突出特点：<b>白细胞显著升高</b>——数万至二十余万 ×10⁹/L，原始细胞不高，以中晚幼粒细胞为主，伴嗜酸、嗜碱粒细胞增多；<b>NAP 积分低</b>（感染时才升高——鉴别点）；骨髓增生活跃但原始细胞 <b>&lt;10%</b>，以此与急性区分。</p>
+<figure class="fig" data-visual-id="cml-phases" data-visual-relation="慢性期可居家管理，加速期药物失效且出现新异常，急变期原始细胞大于20%按急性白血病处理" data-visual-source="慢性期治疗得当完全可以像高血压一样在家管理……原始细胞超过20%则诊断为急变" data-visual-title="慢粒三期进展" data-visual-type="分期进展图">
+<div class="cmlp">
+<div class="cmlp-s"><b>慢性期</b>
+<ul class="ul">
+<li>治疗得当可<b>像高血压一样居家管理</b></li>
+<li>脾大甚至巨脾、骨骼疼痛（胸骨压痛）</li>
+<li>高代谢：盗汗、乏力、体重减轻</li>
+</ul>
+</div>
+<div class="cmlp-arrow">→</div>
+<div class="cmlp-s"><b>加速期</b>
+<ul class="ul">
+<li>慢性期药物失效 + 症状变化</li>
+<li>体重下降、脾大加快、进行性贫血、血小板骤升或骤降</li>
+<li>骨髓原始细胞 <b>&gt;10%</b>，嗜碱粒增多；出现<b>新的染色体异常</b></li>
+</ul>
+</div>
+<div class="cmlp-arrow">→</div>
+<div class="cmlp-s"><b>急变期</b>
+<ul class="ul">
+<li>原始细胞 <b>&gt;20%</b> 即急变</li>
+<li>按急性白血病处理</li>
+<li>多为急髓变；也有急淋变，少数急单变 / 巨核变</li>
+</ul>
+</div>
+</div>
+</figure>
+<p><b>治疗</b>：酪氨酸激酶抑制剂（TKI，替尼类）靶向 BCR-ABL，分一 / 二 / 三代——常规用一或二代；伴高危因素者用二或三代。</p>
+</section>
+<section class="module">
+<span class="m-kick">临床思维训练</span>
+<h3>两道病例：把线索串起来</h3>
+<figure class="fig" data-visual-id="clinical-cases" data-visual-relation="按原始细胞比例定急性、按组化与形态定系列亚型，分别锁定 M5 与 M3" data-visual-source="POX阳性说明它是一个髓系……非特异性酯酶强阳性说明它是一个单核系" data-visual-title="临床思维训练：两道病例" data-visual-type="交互练习">
+<details class="case">
+<summary>病例一 · 30 岁男性：发热、出血、牙龈增生</summary>
+<div class="case-q">发热，皮肤出血点，贫血；牙龈增生；全血细胞减少。骨髓原始细胞 25%，POX 阳性，非特异性酯酶（NSE）强阳性。</div>
+<div class="case-a"><b>初步判断：急性单核细胞白血病（M5）。</b><br>解析：原始细胞 25%（&gt;20%）→ 急性；POX 阳性 → 髓系；NSE 强阳性 → 单核系；牙龈增生是 M4 / M5 的典型浸润表现。</div>
+</details>
+<details class="case">
+<summary>病例二 · 26 岁男性：出血明显、白细胞极高</summary>
+<div class="case-q">出血明显，白细胞显著升高；血红蛋白 55 g/L、血小板 11.6万——两系减少。骨髓原始细胞 80%，以异常早幼粒为主，胞浆颗粒大小不等，见成对棒状小体、呈柴捆样。</div>
+<div class="case-a"><b>初步判断：急性早幼粒细胞白血病（APL，M3）。</b><br>解析：原始细胞 80% → 急性；异常早幼粒 + 柴捆样棒状小体 → 锁定 APL；M3 最易并发 DIC；治疗首选<b>全反式维甲酸或亚砷酸</b>诱导分化。</div>
+</details>
+</figure>
+</section>
+</div>
+</main>
+</div>
+<template id="share-cover"><svg height="512" viewBox="0 0 512 512" width="512" xmlns="http://www.w3.org/2000/svg">
+<rect fill="#faf6f5" height="512" width="512"></rect>
+<circle cx="256" cy="256" fill="#f4e2e0" r="166"></circle>
+<circle cx="256" cy="256" fill="none" opacity="0.5" r="166" stroke="#b02a38" stroke-width="6"></circle>
+<g transform="rotate(-24 256 256)">
+<rect fill="#b02a38" height="32" rx="16" width="212" x="150" y="196"></rect>
+<rect fill="#c94b56" height="32" rx="16" width="212" x="150" y="240"></rect>
+<rect fill="#8f2330" height="32" rx="16" width="212" x="150" y="284"></rect>
+</g>
+<circle cx="168" cy="152" fill="#d98a90" r="11"></circle>
+<circle cx="352" cy="366" fill="#d98a90" r="9"></circle>
+<circle cx="148" cy="330" fill="#d98a90" r="7"></circle>
+<circle cx="372" cy="150" fill="#d98a90" r="7"></circle>
+<circle cx="424" cy="108" fill="#f4e2e0" r="24" stroke="#c94b56" stroke-width="5"></circle>
+<circle cx="88" cy="404" fill="#f4e2e0" r="16" stroke="#c94b56" stroke-width="5"></circle>
+</svg></template>
+<script>
+(function(){
+  var TREE={
+    hsc:"不对称分裂：一个子细胞自我更新、维持干细胞库稳定，另一个在干细胞因子（SCF）作用下向下分化。白血病正是起源于干/祖细胞这一较早阶段的恶性克隆。",
+    selfrenew:"自我更新（self-renew）：分裂产生的其中一个子细胞维持原态，从而保持干细胞库的稳定。",
+    scf:"向下分化：在干细胞因子（SCF）刺激下，先分为髓系祖细胞与淋系祖细胞。",
+    mye:"髓系祖细胞：在促红素（EPO）、白介素、GM-CSF 等细胞因子作用下，进一步分化为红系、巨核系、粒系与单核系。",
+    lym:"淋系祖细胞：在胸腺、白介素等因子作用下，分化为 T 细胞、B 细胞与 NK 细胞。",
+    ery:"红系 → 红细胞，负责运氧。白血病时红系受抑，出现进行性加重的贫血。",
+    mega:"巨核系 → 血小板，负责止血。受抑时血小板进行性减少，出现出血。",
+    gran:"粒系分化为中性、嗜酸、嗜碱粒细胞，承担免疫与吞噬功能。",
+    mono:"单核系以 CD14 标记——M4（粒单核）、M5（单核）白血病即累及此系。",
+    t:"T 细胞的分化抗原：CD3、CD5、CD7。",
+    b:"B 细胞的分化抗原：CD19、CD22。",
+    nk:"NK 细胞：自然杀伤细胞，属淋系的第三类。"
+  };
+  var tInfo=document.getElementById("treeInfo");
+  var tNodes=document.querySelectorAll(".tnode");
+  function pickT(n){
+    tNodes.forEach(function(x){x.classList.toggle("on",x===n);});
+    tInfo.textContent=TREE[n.getAttribute("data-node")]||"";
+  }
+  tNodes.forEach(function(n){
+    n.addEventListener("click",function(){pickT(n);});
+    n.addEventListener("keydown",function(e){if(e.key==="Enter"||e.key===" "){e.preventDefault();pickT(n);}});
+  });
+  var M3={
+    m:"形态学：骨髓中大量增生的异常早幼粒细胞，颗粒丰富；可见柴捆样细胞（成捆的棒状小体）。",
+    i:"免疫学（流式）：表达髓系标记 CD13、CD33，CD34 阴性，伴 CD15、CD11b 等粒系标记。",
+    c:"细胞遗传学：检出 t(15;17) 染色体易位。",
+    mol:"分子生物学：检出 PML-RARA 融合基因——RARA 是维甲酸受体，直接指向诱导分化治疗。"
+  };
+  var mInfo=document.getElementById("m3Info");
+  var mLtabs=document.querySelectorAll(".ltab");
+  mLtabs.forEach(function(b){
+    b.addEventListener("click",function(){
+      mLtabs.forEach(function(x){x.classList.toggle("on",x===b);});
+      mInfo.textContent=M3[b.getAttribute("data-m3")]||"";
+    });
+  });
+})();
+</script>
+</body></html>

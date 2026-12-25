@@ -1,0 +1,1361 @@
+<!DOCTYPE html><html lang="zh-CN" data-recap-state="ok"><head><script>(function (measureRoot) {
+  var RESIZE = 'voice-recorder:resize';
+  var MEASURE = 'voice-recorder:measure';
+  var SCROLL = 'voice-recorder:scroll';
+  var STATE_ATTRIBUTE = 'data-recap-state';
+  var DEFAULT_STATE = 'ok';
+  var MEASURE_FALLBACK_DELAY = 120;
+  var pending = false;
+  var pendingTimer = null;
+  var lastHeight = 0;
+  var lastBackgroundColor;
+  var lastViewportHeight = window.innerHeight;
+  var expanding = 0;
+  var raf = window.requestAnimationFrame
+    || window.webkitRequestAnimationFrame
+    || function (callback) { return setTimeout(callback, 16); };
+
+  function readState() {
+    try {
+      return document.documentElement.getAttribute(STATE_ATTRIBUTE) || DEFAULT_STATE;
+    } catch (error) {
+      return DEFAULT_STATE;
+    }
+  }
+
+  function isBlankColor(color) {
+    return !color || color === 'transparent' || /^rgba\([^)]*,\s*0\s*\)$/.test(color);
+  }
+
+  function readBackgroundColor() {
+    try {
+      var elements = [document.body, document.documentElement];
+      for (var i = 0; i < elements.length; i += 1) {
+        if (!elements[i]) continue;
+        var color = getComputedStyle(elements[i]).backgroundColor;
+        if (isBlankColor(color)) continue;
+        // 半透明色无法直接作为外层底色，交给现有主题默认色兜底。
+        if (/^rgba\(/.test(color) && !/,\s*1\s*\)$/.test(color)) return '';
+        return color;
+      }
+    } catch (error) {
+      // 取色失败不影响高度同步。
+    }
+    return '';
+  }
+
+  function measure() {
+    pending = false;
+    if (pendingTimer) {
+      clearTimeout(pendingTimer);
+      pendingTimer = null;
+    }
+    var body = document.body;
+    if (!body) return;
+    var style = getComputedStyle(body);
+    var height = Math.ceil(Math.max(body.scrollHeight, body.offsetHeight)
+      + (parseFloat(style.marginTop) || 0) + (parseFloat(style.marginBottom) || 0));
+    // 纪要只量 body。html 的百分比高度会跟随 iframe，叠加内边距后会反复撑高。
+    if (measureRoot) {
+      // 图文网页还要包含折叠到 body 外的首尾边距和小数像素。
+      var root = document.documentElement;
+      var rootHeight = root.getBoundingClientRect ? root.getBoundingClientRect().height : root.offsetHeight;
+      height = Math.max(height, Math.ceil(rootHeight || 0));
+      // 例如 100vh 封面后还有正文，iframe 每次扩高都会让封面再变高。
+      var resizedByParent = window.innerHeight !== lastViewportHeight && window.innerHeight === lastHeight;
+      lastViewportHeight = window.innerHeight;
+      expanding = resizedByParent && height > lastHeight ? expanding + 1 : 0;
+    }
+    var backgroundColor = readBackgroundColor();
+    if (height <= 0 || (height === lastHeight && backgroundColor === lastBackgroundColor)) return;
+    lastHeight = height;
+    lastBackgroundColor = backgroundColor;
+    var layout = {
+      type: RESIZE,
+      height: height,
+      backgroundColor: backgroundColor,
+      state: readState(),
+    };
+    if (expanding >= 2) layout.useViewportHeight = true;
+    window.parent.postMessage(layout, '*');
+  }
+
+  function reportHeight() {
+    if (pending) return;
+    pending = true;
+    // rAF 在后台标签或被节流时可能长期不触发，用定时器兜底解锁，避免闩锁永久卡住。
+    pendingTimer = setTimeout(measure, MEASURE_FALLBACK_DELAY);
+    raf(measure);
+  }
+
+  window.addEventListener('message', function (event) {
+    if (event.source !== window.parent || !event.data || event.data.type !== MEASURE) return;
+    lastHeight = 0;
+    reportHeight();
+  });
+
+  function scrollToAnchor(hash) {
+    if (window.parent === window || !hash || hash.charAt(0) !== '#') return;
+    // 保留原生导航，直接读取浏览器选中的目标；ID 编码、旧式 name 和 :target 语义均由浏览器处理。
+    var target = document.querySelector(':target');
+    if (!target) {
+      var name = hash.slice(1);
+      try { name = decodeURIComponent(name); } catch (error) { /* 保留非标准编码的 ID。 */ }
+      if (name && name.toLowerCase() !== 'top') return;
+    }
+    if (target && !target.getClientRects().length) return;
+    // :target 或正文 hashchange 处理可能展开内容，先同步高度，避免父页按旧高度截断坐标。
+    measure();
+    // 使用正文文档坐标：原生导航可能先滚动旧尺寸的 iframe，全文扩高后内部滚动会归零。
+    var top = target ? target.getBoundingClientRect().top + (window.pageYOffset || 0) : 0;
+    if (target) top -= parseFloat(getComputedStyle(target).scrollMarginTop) || 0;
+    if (!isFinite(top)) return;
+    window.parent.postMessage({ type: SCROLL, top: Math.max(0, top) }, '*');
+  }
+
+  if (document.addEventListener) {
+    document.addEventListener('click', function (event) {
+      if (event.defaultPrevented || event.button !== 0
+        || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+      var link = event.target;
+      while (link && (!link.tagName || link.tagName.toLowerCase() !== 'a')) link = link.parentNode;
+      if (!link || window.parent === window) return;
+      var previousURL = window.location.href;
+      // 捕获阶段只观察。等正文的 document/window 委托及默认动作完成后再检查是否被取消。
+      setTimeout(function () {
+        if (event.defaultPrevented || window.location.href !== previousURL || link.hasAttribute('download')) return;
+        var base = document.querySelector('base[target]');
+        var target = link.getAttribute('target') || (base && base.getAttribute('target'));
+        if (target && target.toLowerCase() !== '_self') return;
+        var href = link.href;
+        if (typeof href !== 'string' || href !== previousURL) return;
+        var separator = href.indexOf('#');
+        // 只补同一 URL 的重复点击；新的 fragment 由原生导航和 hashchange 处理。
+        if (separator >= 0) scrollToAnchor(href.slice(separator));
+      }, 0);
+    }, true);
+  }
+  window.addEventListener('hashchange', function () {
+    var href = window.location.href;
+    setTimeout(function () {
+      if (window.location.href !== href) return;
+      var separator = href.indexOf('#');
+      // location.hash 无法区分没有 fragment 和空 #；前者保留浏览器的历史位置恢复。
+      if (separator >= 0) scrollToAnchor(href.slice(separator));
+    }, 0);
+  });
+
+  function watchImages() {
+    var images = document.images || [];
+    for (var i = 0; i < images.length; i += 1) {
+      if (images[i].complete || !images[i].addEventListener) continue;
+      images[i].addEventListener('load', reportHeight);
+      images[i].addEventListener('error', reportHeight);
+    }
+  }
+
+  function observe() {
+    if (window.ResizeObserver) {
+      var sizeObserver = new ResizeObserver(reportHeight);
+      sizeObserver.observe(document.documentElement);
+      if (document.body) sizeObserver.observe(document.body);
+    }
+    if (window.MutationObserver) {
+      // 子树变化也要观察：未标注宽高的图片和异步样式都会改变正文高度。
+      new MutationObserver(reportHeight).observe(document.documentElement, {
+        attributes: true,
+        attributeFilter: ['class', 'style', 'data-theme'],
+        childList: true,
+        subtree: true,
+      });
+    }
+    if (window.matchMedia) {
+      var theme = window.matchMedia('(prefers-color-scheme: dark)');
+      if (theme.addEventListener) theme.addEventListener('change', reportHeight);
+      else if (theme.addListener) theme.addListener(reportHeight);
+    }
+    watchImages();
+    reportHeight();
+    if (document.fonts && document.fonts.ready && document.fonts.ready.then) {
+      document.fonts.ready.then(reportHeight);
+    }
+  }
+
+  if (document.readyState === 'loading' && document.addEventListener) {
+    document.addEventListener('DOMContentLoaded', observe);
+  } else {
+    observe();
+  }
+  window.addEventListener('load', reportHeight);
+  window.addEventListener('resize', reportHeight);
+})(false);</script>
+<meta charset="utf-8">
+<meta content="width=device-width, initial-scale=1" name="viewport">
+<meta content="substantive" name="content-status">
+<title>骨髓细胞形态学检验</title>
+<meta content="doc" name="artifact-kind">
+<style>
+*{box-sizing:border-box}
+html{color-scheme:light dark}
+:root{
+  --page-bg:#f7f4f1;--surface:#ffffff;--surface-2:#f1ebe6;
+  --text:#2b2321;--muted:#8b7c75;
+  --accent:#9c2f3f;--accent-soft:rgba(156,47,63,.08);
+  --secondary:#2f6b6b;--secondary-soft:rgba(47,107,107,.10);
+  --border:#e6ddd6;--border-strong:#d9ccc4;
+  --slide-bg:#f6ece7;--slide-line:#d8c3ba;
+  --radius:16px;--radius-s:10px;
+  --font:-apple-system,BlinkMacSystemFont,"PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif;
+}
+@media (prefers-color-scheme: dark){
+  :root{
+    --page-bg:#181415;--surface:#211c1d;--surface-2:#2a2425;
+    --text:#f0e8e6;--muted:#a2938f;
+    --accent:#e0607a;--accent-soft:rgba(224,96,122,.14);
+    --secondary:#74b8b2;--secondary-soft:rgba(116,184,178,.13);
+    --border:#3a3233;--border-strong:#4a4042;
+    --slide-bg:#262024;--slide-line:#4a3e44;
+  }
+}
+html,body{margin:0;padding:0;background-color:var(--page-bg);color:var(--text);font-family:var(--font)}
+body{font-size:15px;line-height:1.75;-webkit-font-smoothing:antialiased}
+.wrap{max-width:920px;margin:0 auto;padding:28px 16px 72px}
+.hero{padding:14px 4px 6px;position:relative}
+.kicker{font-size:12px;letter-spacing:.18em;color:var(--secondary);font-weight:700;margin:0 0 10px}
+h1{font-size:clamp(26px,5.4vw,36px);line-height:1.25;margin:0 0 10px;font-weight:800}
+.lede{color:var(--muted);margin:0;font-size:15px;max-width:640px}
+.hint{font-size:12.5px;color:var(--muted);margin:10px 0 0;opacity:.92}
+.hero-art{position:absolute;right:8px;top:10px;opacity:.92}
+@media(max-width:719px){.hero-art{display:none}}
+.part{margin-top:46px}
+.part-head{display:flex;align-items:baseline;gap:14px;margin-bottom:16px;padding-bottom:12px;border-bottom:1px solid var(--border)}
+.part-no{font-size:13px;font-weight:800;color:var(--accent);letter-spacing:.08em;white-space:nowrap}
+.part-title{font-size:19px;font-weight:800;margin:0}
+.part-sub{font-size:13px;color:var(--muted);margin:0 0 0 auto;text-align:right}
+@media(max-width:680px){.part-sub{display:none}}
+.mod{background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);padding:22px;margin:0 0 18px}
+.mod h2{font-size:17.5px;font-weight:800;margin:0 0 4px;display:flex;align-items:center;gap:9px;flex-wrap:wrap;line-height:1.4}
+.mod .sub{font-size:13px;color:var(--muted);margin:0 0 14px}
+.dot{width:8px;height:8px;border-radius:50%;background:var(--accent);display:inline-block;flex:none}
+.badge{font-size:11px;font-weight:700;color:#fff;background:var(--accent);border-radius:999px;padding:2px 10px;letter-spacing:.05em}
+.badge.alt{background:var(--secondary)}
+h3.inmod{font-size:14.5px;margin:20px 0 8px;font-weight:800}
+figure{margin:0}
+.figure{margin:12px 0 4px}
+.figure svg{display:block;width:100%;height:auto}
+.cap{font-size:12.5px;color:var(--muted);margin:8px 0 0;line-height:1.7}
+.scrollx{overflow-x:auto;scrollbar-width:thin}
+button:focus-visible,.qcard:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.steps{list-style:none;display:grid;grid-template-columns:repeat(4,1fr);gap:12px;padding:0;margin:14px 0 4px}
+.steps.s3{grid-template-columns:repeat(3,1fr)}
+.steps li{background:var(--surface-2);border-radius:var(--radius-s);padding:13px 12px;border:1px solid transparent}
+.step-no{display:inline-flex;width:22px;height:22px;border-radius:50%;background:var(--accent);color:#fff;font-size:12px;font-weight:800;align-items:center;justify-content:center;margin-bottom:7px}
+.steps b{display:block;font-size:14px;margin-bottom:3px}
+.steps p{font-size:12.8px;color:var(--muted);margin:0;line-height:1.65}
+@media(max-width:680px){.steps,.steps.s3{grid-template-columns:1fr 1fr}}
+table.cmp{width:100%;border-collapse:collapse;font-size:13.5px;margin:10px 0 2px}
+.cmp th,.cmp td{text-align:left;padding:9px 10px;border-bottom:1px solid var(--border);vertical-align:top;line-height:1.6}
+.cmp th{font-size:12px;color:var(--muted);font-weight:700;letter-spacing:.04em}
+.cmp td:first-child{color:var(--muted);font-size:12.5px;white-space:nowrap}
+.grid2{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+@media(max-width:680px){.grid2{grid-template-columns:1fr}}
+.mcard{background:var(--surface-2);border-radius:var(--radius-s);padding:14px 15px;border:1px solid var(--border)}
+.mcard b.t{display:block;font-size:14.5px;margin-bottom:4px}
+.mcard p{margin:0;font-size:13.2px;line-height:1.7}
+.chips{display:flex;flex-wrap:wrap;gap:8px;margin-top:12px;align-items:center}
+.chip{font-size:12px;background:var(--surface);border:1px solid var(--border-strong);border-radius:999px;padding:3px 12px;color:var(--text);font-weight:600}
+.chip.risk{background:var(--accent-soft);border-color:var(--accent);color:var(--accent)}
+.warn{border-left:3px solid var(--accent);background:var(--accent-soft);border-radius:var(--radius-s);padding:13px 15px;margin-top:10px}
+.warn b{display:block;margin-bottom:2px;font-size:14.5px}
+.warn p{margin:0;font-size:13.4px}
+.rung{border:1px solid var(--border);border-radius:var(--radius-s);padding:12px 15px;margin-bottom:10px;display:flex;gap:13px;align-items:center}
+.rung:last-child{margin-bottom:0}
+.rung .lv{flex:none;width:70px;height:56px;border-radius:12px;display:flex;flex-direction:column;align-items:center;justify-content:center;font-weight:800;font-size:13px;line-height:1.3}
+.rung .lv small{font-size:10.5px;font-weight:700;opacity:.85}
+.r1 .lv{background:var(--accent);color:#fff}
+.r2 .lv{background:var(--accent-soft);color:var(--accent)}
+.r3 .lv{background:var(--secondary-soft);color:var(--secondary)}
+.r4 .lv{background:var(--surface-2);color:var(--muted);border:1px dashed var(--border-strong)}
+.rung .tx b{display:block;font-size:14.5px}
+.rung .tx p{margin:2px 0 0;font-size:13px;color:var(--muted);line-height:1.65}
+.namerow{display:flex;flex-wrap:wrap;align-items:center;gap:7px;margin:9px 0}
+.nlab{flex:none;font-size:12px;font-weight:800;color:var(--secondary);background:var(--secondary-soft);border-radius:7px;padding:3px 10px;min-width:78px;text-align:center}
+.nchip{font-size:13px;font-weight:600;background:var(--surface-2);border:1px solid var(--border-strong);border-radius:8px;padding:4px 12px}
+.narrow{color:var(--muted);font-weight:700}
+.nmuted{font-size:12px;color:var(--muted)}
+#hscTree .node rect{fill:var(--surface-2);stroke:var(--border-strong);stroke-width:1.2}
+#hscTree .node text{font-size:13px;font-weight:700;fill:var(--text);text-anchor:middle}
+#hscTree .node{cursor:pointer}
+#hscTree .node.hub rect{fill:var(--accent-soft);stroke:var(--accent)}
+#hscTree .node.lineage rect{fill:var(--secondary-soft);stroke:var(--secondary)}
+#hscTree .edge{opacity:.4;transition:opacity .2s}
+#hscTree .edge line{stroke:var(--muted);stroke-width:1.5;fill:none}
+#hscTree .edge.on{opacity:1}
+#hscTree .edge.on line{stroke:var(--accent);stroke-width:2.4}
+#hscTree .node{transition:opacity .2s}
+#hscTree .node.off{opacity:.2}
+#hscTree .node.on rect{stroke:var(--accent);stroke-width:2}
+.insight{margin-top:14px;background:var(--secondary-soft);border-radius:var(--radius-s);padding:11px 14px;font-size:13.2px;display:flex;gap:9px;line-height:1.7}
+.insight .tag2{flex:none;font-size:11px;font-weight:800;color:var(--secondary);letter-spacing:.08em;padding-top:3px}
+.btn2{border:1px solid var(--border-strong);background:var(--surface);border-radius:999px;padding:6px 18px;font-size:12.5px;cursor:pointer;color:var(--muted);font-family:inherit;font-weight:600;margin-top:10px}
+.mat-top{display:flex;flex-wrap:wrap;gap:12px;align-items:center;justify-content:space-between;margin-bottom:14px}
+.seg{display:inline-flex;border:1px solid var(--border-strong);border-radius:999px;overflow:hidden}
+.seg button{border:0;background:transparent;padding:6px 20px;font-size:13.5px;font-weight:700;cursor:pointer;color:var(--muted);font-family:inherit}
+.seg button.act{background:var(--secondary);color:#fff}
+.mat-flex{display:grid;grid-template-columns:270px 1fr;gap:18px;align-items:start}
+@media(max-width:680px){.mat-flex{grid-template-columns:1fr}}
+.slidebox{background:var(--slide-bg);border:1px solid var(--border);border-radius:var(--radius-s);padding:10px}
+.stepper{display:flex;flex-wrap:wrap;gap:8px;margin:2px 0 12px}
+.stbtn{border:1px solid var(--border-strong);background:var(--surface);border-radius:999px;padding:5px 13px;font-size:12.8px;cursor:pointer;color:var(--muted);font-family:inherit;font-weight:600}
+.stbtn.act{background:var(--accent);border-color:var(--accent);color:#fff}
+.mat-stage-name{font-weight:800;font-size:15.5px;color:var(--accent);margin:0 0 3px}
+.mat-cap{font-size:13px;margin:0 0 8px;opacity:.88;line-height:1.7}
+.rules{display:grid;grid-template-columns:1fr 1fr;gap:2px 22px;margin-top:16px}
+@media(max-width:680px){.rules{grid-template-columns:1fr}}
+.rule{display:flex;gap:9px;font-size:13px;line-height:1.65;border-bottom:1px dashed var(--border);padding:7px 0}
+.rule i{font-style:normal;flex:none;width:19px;height:19px;border-radius:50%;background:var(--secondary-soft);color:var(--secondary);font-size:11px;font-weight:800;display:flex;align-items:center;justify-content:center;margin-top:3px}
+.tabbar{display:flex;flex-wrap:wrap;gap:8px;margin:12px 0 16px}
+.tabbar button{border:1px solid var(--border-strong);background:var(--surface-2);color:var(--text);border-radius:999px;padding:6px 16px;font-size:13.5px;font-weight:600;cursor:pointer;font-family:inherit}
+.tabbar button.act{background:var(--accent);border-color:var(--accent);color:#fff}
+.tabpanel{display:none}
+.tabpanel.show{display:block;animation:fade .25s ease}
+@keyframes fade{from{opacity:0;transform:translateY(4px)}to{opacity:1;transform:none}}
+.exp-grid{display:grid;grid-template-columns:minmax(280px,390px) 1fr;gap:18px;align-items:start}
+@media(max-width:720px){.exp-grid{grid-template-columns:1fr}}
+.exp-pts{list-style:none;margin:0;padding:0}
+.exp-pts li{position:relative;padding-left:16px;font-size:13.5px;margin-bottom:8px;line-height:1.7}
+.exp-pts li::before{content:"";position:absolute;left:0;top:.6em;width:6px;height:6px;border-radius:50%;background:var(--secondary)}
+.nap-flex{display:grid;grid-template-columns:1fr 200px;gap:18px;align-items:start;margin-top:14px}
+@media(max-width:680px){.nap-flex{grid-template-columns:1fr}}
+.nap-grid{display:grid;grid-template-columns:repeat(10,1fr);gap:6px;max-width:430px}
+.napc{aspect-ratio:1;border-radius:50%;border:1px solid var(--border-strong);cursor:pointer;font-family:inherit;font-size:12px;font-weight:800;line-height:1;padding:0;display:flex;align-items:center;justify-content:center;color:var(--muted);background:var(--surface-2)}
+.napc.g1{background:var(--accent-soft);color:var(--accent);border-color:var(--accent)}
+.napc.g2{background:var(--accent);color:#fff;border-color:var(--accent);opacity:.72}
+.napc.g3{background:var(--accent);color:#fff;border-color:var(--accent)}
+.nap-stats{display:flex;flex-direction:column;gap:10px}
+.stat{background:var(--surface-2);border-radius:var(--radius-s);padding:10px 15px;border:1px solid var(--border)}
+.stat b{font-size:22px;color:var(--accent);display:block;line-height:1.25}
+.stat span{font-size:12px;color:var(--muted)}
+.stains{display:grid;grid-template-columns:1fr;gap:12px;margin-top:12px}
+.stain{border:1px solid var(--border);border-radius:var(--radius-s);padding:14px 16px;background:var(--surface-2)}
+.stain-head{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:6px}
+.stain-head b{font-size:15px}
+.subname{font-size:12px;color:var(--muted)}
+.stain-row{font-size:13px;margin:4px 0;display:flex;gap:9px;line-height:1.65}
+.stain-row .k{flex:none;width:40px;color:var(--muted);font-size:12px;padding-top:2px}
+.result-chips{display:flex;flex-wrap:wrap;gap:6px;margin-top:10px}
+.rchip{font-size:12px;border-radius:999px;padding:3px 11px;font-weight:600}
+.rchip.pos{background:var(--accent-soft);color:var(--accent);border:1px solid var(--accent)}
+.rchip.neg{background:var(--secondary-soft);color:var(--secondary);border:1px solid var(--secondary)}
+.dis-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:12px;margin-top:12px}
+.fab-grid{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin-top:12px}
+@media(max-width:680px){.fab-grid{grid-template-columns:repeat(2,1fr)}}
+.fab{border:1px solid var(--border);border-radius:var(--radius-s);padding:11px 12px;background:var(--surface-2)}
+.fab b{display:block;font-size:17px;color:var(--accent);line-height:1.3}
+.fab span{display:block;font-size:12px;line-height:1.55;margin-top:3px}
+.fab i{font-style:normal;font-size:11px;color:var(--accent);font-weight:700}
+.qgrid{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:14px}
+@media(max-width:680px){.qgrid{grid-template-columns:1fr}}
+.qcard{border:1px solid var(--border-strong);border-radius:var(--radius-s);background:var(--surface-2);padding:14px 15px;cursor:pointer}
+.qcard.open{border-color:var(--secondary)}
+.q-head{display:flex;gap:8px;align-items:center;margin-bottom:7px}
+.q-no{width:20px;height:20px;border-radius:50%;background:var(--accent);color:#fff;font-size:11px;font-weight:800;display:flex;align-items:center;justify-content:center;flex:none}
+.q-type{font-size:11px;font-weight:700;color:var(--secondary);border:1px solid var(--border-strong);border-radius:999px;padding:1px 9px}
+.q-text{margin:0;font-size:13.8px;font-weight:600;line-height:1.65}
+.q-opts{display:flex;flex-wrap:wrap;gap:6px;margin-top:9px}
+.opt{font-size:12px;border:1px solid var(--border-strong);border-radius:999px;padding:2px 11px;color:var(--muted);background:var(--surface)}
+.q-ans{display:none;margin-top:11px;border-top:1px dashed var(--border-strong);padding-top:9px;font-size:13px;line-height:1.7}
+.qcard.open .q-ans{display:block;animation:fade .25s ease}
+.qcard.open .opt.right{border-color:var(--secondary);color:var(--secondary);font-weight:700;background:var(--secondary-soft)}
+.appitem{display:grid;grid-template-columns:26px 1fr;gap:2px 11px;padding:11px 0;border-bottom:1px dashed var(--border)}
+.appitem:last-of-type{border-bottom:0}
+.appitem i{font-style:normal;font-weight:800;color:var(--accent);font-size:15px}
+.appitem b{font-size:14.3px;line-height:1.6}
+.appitem span{grid-column:2;font-size:13px;color:var(--muted);line-height:1.7}
+svg text{font-family:var(--font)}
+</style>
+<style id="recording-agent-mobile-safety">
+/* Component-name-agnostic mobile safety net.
+   Structural guarantees are expressed against CSS Grid/Flex behaviour and
+   generic attribute hooks rather than a fixed class vocabulary, so generating
+   models may invent component names freely for any recording type. */
+*, *::before, *::after { box-sizing: border-box; }
+html { width: 100%; min-width: 0; -webkit-text-size-adjust: 100%; text-size-adjust: 100%; }
+body { width: 100%; min-width: 0; margin: 0; overflow-wrap: break-word; }
+main, header, footer, nav, section, article, aside, figure, div, ul, ol, li, dl, dd, details { min-width: 0; }
+img, picture, video, canvas, svg { display: block; max-width: 100%; height: auto; }
+pre, code, kbd, samp { max-width: 100%; overflow-wrap: anywhere; word-break: break-word; }
+h1, h2, h3, h4, h5, h6, p, li, td, th, dt, dd, blockquote, figcaption { overflow-wrap: anywhere; }
+input, textarea, select, button { max-width: 100%; font: inherit; }
+/* Any table gets a scroll container by intent or by generic hook. */
+.table-scroll, .table-wrap, .matrix-wrap, [data-table-scroll], [data-scroll-x] {
+  max-width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch;
+}
+.table-scroll > table, .table-wrap > table, .matrix-wrap > table,
+[data-table-scroll] > table, [data-scroll-x] > table { margin: 0; }
+/* Numbered step rows: keep body copy out of the counter track. */
+.step-item, [data-step-item] { grid-template-columns: 32px minmax(0, 1fr) !important; }
+.step-item::before, [data-step-item]::before { grid-column: 1 !important; grid-row: 1 !important; }
+.step-item > :empty, [data-step-item] > :empty { display: none !important; }
+.step-item > *, [data-step-item] > * { grid-column: 2 !important; min-width: 0 !important; }
+.data-value, .metric-value, [data-value] { max-width: 100%; font-variant-numeric: tabular-nums; }
+/* A single surviving child of ANY grid spans the full row. Applied to every
+   element that declares a grid, so unknown component names are covered too. */
+[class*="grid"] > :only-child,
+[class*="board"] > :only-child,
+[class*="cluster"] > :only-child,
+[class*="row"] > :only-child,
+[class*="split"] > :only-child,
+[class*="cols"] > :only-child,
+[class*="columns"] > :only-child,
+[class*="layout"] > :only-child,
+[class*="panel"] > :only-child,
+[data-grid] > :only-child,
+[data-cols] > :only-child {
+  grid-column: 1 / -1 !important;
+  width: 100% !important;
+}
+@media (max-width: 600px) {
+  body { font-size: 14.5px !important; line-height: 1.62 !important; }
+  :where(body > main, body > .report-shell, body > .report, body > .container, body > [data-shell]) {
+    width: calc(100% - 40px) !important;
+    max-width: 100% !important;
+    margin-inline: auto !important;
+  }
+  h1 { font-size: 29px !important; line-height: 1.22 !important; letter-spacing: 0 !important; }
+  h2 { font-size: 22px !important; line-height: 1.3 !important; letter-spacing: 0 !important; }
+  h3 { font-size: 16px !important; line-height: 1.42 !important; letter-spacing: 0 !important; }
+  /* Generic collapse: every multi-column grid becomes single column unless it
+     explicitly opts into staying paired (data-keep-columns) or is a table. */
+  [class*="grid"]:not([data-keep-columns]),
+  [class*="board"]:not([data-keep-columns]),
+  [class*="split"]:not([data-keep-columns]),
+  [class*="cols"]:not([data-keep-columns]),
+  [class*="columns"]:not([data-keep-columns]),
+  [class*="layout"]:not([data-keep-columns]),
+  [data-grid]:not([data-keep-columns]) {
+    grid-template-columns: minmax(0, 1fr) !important;
+  }
+  /* Compact numeric clusters may stay two-up, but a trailing odd card must
+     span both columns so no empty half-row is left on narrow screens. */
+  [data-keep-columns] { grid-template-columns: repeat(2, minmax(0, 1fr)) !important; }
+  [data-keep-columns] > :last-child:nth-child(odd) { grid-column: 1 / -1 !important; }
+  [data-span-all], [data-value-kind="formula"], [data-value-kind="range"] { grid-column: 1 / -1 !important; }
+  /* Horizontal flows become vertical. */
+  [class*="flow"], [class*="chain"], [class*="timeline"] { flex-direction: column !important; }
+  [class*="arrow"] { transform: rotate(90deg); min-height: 16px !important; }
+  table { font-size: 12.5px; }
+  th, td { padding: 9px 8px !important; }
+  nav { max-width: 100%; }
+  nav[data-scrollable] { overflow-x: auto; overscroll-behavior-inline: contain; scrollbar-width: thin; }
+  button, summary, [role="button"] { min-width: 44px; min-height: 44px; }
+  nav a { display: inline-flex; min-width: 44px; min-height: 44px; padding: 6px 10px !important; align-items: center; justify-content: center; font-size: 12.5px !important; }
+}
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { scroll-behavior: auto !important; animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important; }
+}
+</style>
+<style id="recording-agent-first-viewport-safety">
+body > :first-child { margin-top: 0 !important; }
+:where(body, body > main, [class*="shell"], [class*="container"]) > :where(
+  [class*="hero"], [class*="cover"], [data-hero]
+):first-child {
+  min-height: auto !important;
+  max-height: none !important;
+  margin-top: 0 !important;
+  padding-top: min(40px, 8vw) !important;
+}
+@media (max-width: 600px) {
+  :where(body, body > main, [class*="shell"], [class*="container"]) > :where(
+    [class*="hero"], [class*="cover"], [data-hero]
+  ):first-child { padding-top: 20px !important; }
+}
+</style>
+</head>
+<body>
+<div class="wrap">
+<header class="hero">
+<p class="kicker">听课整理 · 血液学检验</p>
+<h1>骨髓细胞形态学检验</h1>
+<p class="lede">从实验室与形态学角度认识骨髓检查：它是什么、什么时候做、解决什么问题，以及如何从一张骨髓片判断是不是急性白血病。</p>
+<p class="hint">带★者为讲者强调的本节重点；交互图与自测卡均可点击，手机上部分宽图可左右滑动。</p>
+<svg aria-hidden="true" class="hero-art" height="84" viewBox="0 0 140 84" width="140">
+<circle cx="36" cy="46" fill="#e0857a" r="23"></circle><circle cx="36" cy="46" fill="#f2b9b1" r="9"></circle>
+<circle cx="88" cy="32" fill="#c9cede" r="20"></circle><circle cx="84" cy="30" fill="#6f4e97" r="12"></circle>
+<ellipse cx="118" cy="62" fill="#8a6ea0" rx="9" ry="6" transform="rotate(-18 118 62)"></ellipse>
+</svg>
+</header>
+<!-- ===================== Part 1 ===================== -->
+<section class="part">
+<div class="part-head">
+<span class="part-no">PART 01</span>
+<h2 class="part-title" style="margin:0;font-size:19px">检查怎么做：两条技术路线</h2>
+<p class="part-sub">从穿刺到镜下，涂片与活检各管一头</p>
+</div>
+<div class="mod">
+<h2><span class="dot"></span>广义骨髓检查：两条技术路线</h2>
+<p class="sub">只要取骨髓做检查——液体或组织——都属广义的骨髓检查</p>
+<figure class="figure" data-visual-id="marrow-classification" data-visual-relation="凡取骨髓做检查皆属广义骨髓检查；狭义专指细胞形态学检查，两条路线对象与送检部门不同" data-visual-source="只要把骨髓抽出来做检查……都称为骨髓检查，分为两大类" data-visual-title="广义骨髓检查分为两条技术路线" data-visual-type="分类结构图">
+<div class="scrollx">
+<svg style="min-width:600px" viewBox="0 0 720 250">
+<path d="M360 66 V96 M190 96 H530 M190 96 V128 M530 96 V128" fill="none" opacity=".55" stroke="var(--muted)" stroke-width="1.4"></path>
+<rect fill="var(--accent-soft)" height="46" rx="10" stroke="var(--accent)" stroke-width="1.4" width="220" x="250" y="20"></rect>
+<text fill="var(--text)" font-size="14.5" font-weight="800" text-anchor="middle" x="360" y="40">骨髓检查（广义）</text>
+<text fill="var(--muted)" font-size="11" text-anchor="middle" x="360" y="58">液体骨髓液 或 骨髓组织，都算</text>
+<rect fill="var(--surface-2)" height="58" rx="10" stroke="var(--border-strong)" width="240" x="70" y="128"></rect>
+<text fill="var(--text)" font-size="13.5" font-weight="700" text-anchor="middle" x="190" y="152">骨髓细胞形态学检查（狭义）</text>
+<text fill="var(--muted)" font-size="11" text-anchor="middle" x="190" y="171">看细胞形态</text>
+<rect fill="var(--surface-2)" height="58" rx="10" stroke="var(--border-strong)" width="240" x="410" y="128"></rect>
+<text fill="var(--text)" font-size="13.5" font-weight="700" text-anchor="middle" x="530" y="152">骨髓活检</text>
+<text fill="var(--muted)" font-size="11" text-anchor="middle" x="530" y="171">看组织结构</text>
+<line opacity=".5" stroke="var(--muted)" x1="190" x2="190" y1="186" y2="206"></line>
+<line opacity=".5" stroke="var(--muted)" x1="530" x2="530" y1="186" y2="206"></line>
+<rect fill="var(--secondary-soft)" height="28" rx="14" width="200" x="90" y="206"></rect>
+<text fill="var(--secondary)" font-size="11" font-weight="700" text-anchor="middle" x="190" y="225">送细胞室 / 检验科</text>
+<rect fill="var(--secondary-soft)" height="28" rx="14" width="200" x="430" y="206"></rect>
+<text fill="var(--secondary)" font-size="11" font-weight="700" text-anchor="middle" x="530" y="225">送病理科</text>
+</svg>
+</div>
+<figcaption class="cap">平时说的"骨髓检查"，狭义上专指骨髓细胞形态学检查；骨髓活体组织检查取的是一块组织。两者抽取方式、送检部门都不同。</figcaption>
+</figure>
+</div>
+<div class="mod">
+<h2><span class="dot"></span>骨髓穿刺涂片：四步流程</h2>
+<p class="sub">又称骨髓液涂片检查</p>
+<figure class="figure" data-visual-id="aspirate-steps" data-visual-relation="取材→推片→瑞氏染色→细胞化学染色，各步目的不同" data-visual-source="第一步取材……第四步进行特殊的检查及细胞的化学染色" data-visual-title="骨髓穿刺涂片四步流程" data-visual-type="流程图">
+<ol class="steps" data-grid="">
+<li><span class="step-no">1</span><b>取材</b><p>骨髓液比外周血黏稠、细胞更多，还含骨髓小粒等成分；抽出后制成涂片，送细胞室或检验科。</p></li>
+<li><span class="step-no">2</span><b>推片</b><p>有的医院穿刺、推片一人完成，有的由两人分工合作；推片质量直接决定涂片后续能否读好。</p></li>
+<li><span class="step-no">3</span><b>瑞氏染色</b><p>全称瑞特-吉姆萨染色。红细胞、淋巴细胞等各类细胞均可显色，是骨髓常规检查最基本的一步。</p></li>
+<li><span class="step-no">4</span><b>细胞化学染色</b><p>把细胞内的某些酶或物质染出来，看其有无与数量——用于判断细胞系列、辅助判断疾病种类。</p></li>
+</ol>
+</figure>
+<h3 class="inmod">推片质量决定能否读片</h3>
+<figure class="figure" data-visual-id="smear-quality-compare" data-visual-relation="好涂片细胞平铺可辨认，坏涂片细胞堆叠无法辨认" data-visual-source="推片质量直接决定血图片后续的能否看好……坏图片则细胞堆在一起无法辨认" data-visual-title="推片质量决定能否读片" data-visual-type="对比示意图">
+<div class="scrollx">
+<svg style="min-width:600px" viewBox="0 0 640 210">
+<text fill="var(--secondary)" font-size="12.5" font-weight="700" text-anchor="middle" x="158" y="20">好涂片 · 细胞平铺展开</text>
+<text fill="var(--accent)" font-size="12.5" font-weight="700" text-anchor="middle" x="482" y="20">坏涂片 · 细胞堆在一起</text>
+<rect fill="var(--slide-bg)" height="150" rx="12" stroke="var(--border)" width="300" x="8" y="30"></rect>
+<rect fill="var(--slide-bg)" height="150" rx="12" stroke="var(--border)" width="300" x="332" y="30"></rect>
+<g>
+<g fill="#eadfdf" stroke="var(--slide-line)">
+<circle cx="42" cy="60" r="11"></circle><circle cx="88" cy="50" r="11"></circle><circle cx="140" cy="62" r="11"></circle><circle cx="196" cy="50" r="11"></circle><circle cx="252" cy="62" r="11"></circle>
+<circle cx="60" cy="102" r="11"></circle><circle cx="116" cy="98" r="11"></circle><circle cx="172" cy="104" r="11"></circle><circle cx="228" cy="98" r="11"></circle><circle cx="268" cy="108" r="11"></circle>
+<circle cx="48" cy="148" r="11"></circle><circle cx="110" cy="150" r="11"></circle><circle cx="176" cy="148" r="11"></circle><circle cx="242" cy="150" r="11"></circle>
+</g>
+<g fill="#6f4e97">
+<circle cx="42" cy="60" r="5"></circle><circle cx="88" cy="50" r="5"></circle><circle cx="140" cy="62" r="5"></circle><circle cx="196" cy="50" r="5"></circle><circle cx="252" cy="62" r="5"></circle>
+<circle cx="60" cy="102" r="5"></circle><circle cx="116" cy="98" r="5"></circle><circle cx="172" cy="104" r="5"></circle><circle cx="228" cy="98" r="5"></circle><circle cx="268" cy="108" r="5"></circle>
+<circle cx="48" cy="148" r="5"></circle><circle cx="110" cy="150" r="5"></circle><circle cx="176" cy="148" r="5"></circle><circle cx="242" cy="150" r="5"></circle>
+</g>
+</g>
+<g fill="#e2d0cc" stroke="var(--slide-line)">
+<circle cx="400" cy="62" r="13"></circle><circle cx="424" cy="66" r="14"></circle><circle cx="410" cy="86" r="13"></circle><circle cx="430" cy="88" r="12"></circle><circle cx="398" cy="84" r="11"></circle>
+<circle cx="528" cy="66" r="13"></circle><circle cx="552" cy="70" r="13"></circle><circle cx="542" cy="94" r="12"></circle><circle cx="562" cy="90" r="10"></circle>
+<circle cx="462" cy="140" r="12"></circle><circle cx="486" cy="144" r="12"></circle><circle cx="474" cy="162" r="11"></circle><circle cx="494" cy="158" r="10"></circle>
+</g>
+<g fill="#6f4e97" opacity=".85">
+<circle cx="404" cy="66" r="5"></circle><circle cx="424" cy="72" r="5"></circle><circle cx="412" cy="82" r="5"></circle><circle cx="428" cy="86" r="4"></circle>
+<circle cx="532" cy="72" r="5"></circle><circle cx="548" cy="78" r="5"></circle><circle cx="540" cy="90" r="4.5"></circle>
+<circle cx="466" cy="144" r="4.5"></circle><circle cx="482" cy="148" r="4.5"></circle><circle cx="476" cy="158" r="4"></circle>
+</g>
+<text fill="var(--muted)" font-size="10.5" text-anchor="middle" x="158" y="199">细胞逐个可辨认</text>
+<text fill="var(--muted)" font-size="10.5" text-anchor="middle" x="482" y="199">无法辨认</text>
+</svg>
+</div>
+<figcaption class="cap">好涂片细胞平铺展开，坏涂片细胞堆在一起、无法辨认。</figcaption>
+</figure>
+</div>
+<div class="mod">
+<h2><span class="dot"></span>骨髓活检：从组织块到 HE 切片</h2>
+<figure class="figure" data-visual-id="biopsy-steps" data-visual-relation="取骨髓组织经福尔马林固定送病理科，脱钙包埋切片，HE 染色看大致结构" data-visual-source="取一块骨髓组织放入福尔马林固定液……脱钙组织脱水透明浸蜡包埋切片染色……HE 染色观察" data-visual-title="骨髓活检三步流程" data-visual-type="流程图">
+<ol class="steps s3" data-grid="">
+<li><span class="step-no">1</span><b>取材固定</b><p>取一块骨髓组织放入福尔马林固定液，送病理科。</p></li>
+<li><span class="step-no">2</span><b>处理制片</b><p>脱钙、脱水、透明、浸蜡、包埋、切片、染色。</p></li>
+<li><span class="step-no">3</span><b>HE 染色观察</b><p>苏木精-伊红（HE）染色后，高倍镜下看大致结构——单个细胞不清晰。</p></li>
+</ol>
+</figure>
+<h3 class="inmod">两条路线对照：互补缺陷</h3>
+<figure class="figure" data-visual-id="aspirate-biopsy-compare" data-visual-relation="取材对象、送检部门、镜下所见均不同；临床常两项同做，互相弥补缺陷" data-visual-source="医院常把骨髓穿刺及细胞形态学检查和骨髓活检一起做，可弥补互相的缺陷" data-visual-title="穿刺涂片与骨髓活检的对照" data-visual-type="对照矩阵">
+<div class="table-wrap"><table class="cmp">
+<tbody><tr><th></th><th>穿刺涂片（细胞形态学）</th><th>骨髓活检</th></tr>
+<tr><td>取材</td><td>液体骨髓液</td><td>骨髓组织块</td></tr>
+<tr><td>送检</td><td>细胞室 / 检验科</td><td>病理科</td></tr>
+<tr><td>镜下</td><td>单个细胞形态清晰</td><td>大致结构，细胞不清晰</td></tr>
+<tr><td>看什么</td><td>细胞形态</td><td>组织结构</td></tr>
+</tbody></table></div>
+<figcaption class="cap">医院常把穿刺涂片与活检一起做，互相弥补缺陷——涂片看"细胞"，活检看"结构"。具体操作见见习课。</figcaption>
+</figure>
+</div>
+<div class="mod">
+<h2><span class="dot"></span>恶性血液病必做的其他检查</h2>
+<p class="sub">在恶性血液病中，形态学之外这四类也要做</p>
+<figure class="figure" data-visual-id="malignancy-workup" data-visual-relation="恶性血液病在形态学外须做流式、染色体、分子（含MRD）与 CD34⁺ 干细胞取材" data-visual-source="在恶性血液病中，其他检查也是必须要做的……微量残留病……从外周血提取CD34干细胞进行检查" data-visual-title="恶性血液病必做的其他检查" data-visual-type="检查构成图">
+<div class="grid2" data-grid="">
+<div class="mcard"><b class="t">① 细胞免疫学检查</b><p>即流式细胞术——看细胞表面有哪些表型。</p></div>
+<div class="mcard"><b class="t">② 染色体检查</b><p>看细胞染色体有无异常。</p></div>
+<div class="mcard"><b class="t">③ 分子生物学检查</b><p>含微量残留病（MRD）检查——可从免疫学分型、染色体分型、细胞生物学检查三种方法辨别。</p></div>
+<div class="mcard"><b class="t">④ 造血干细胞取材</b><p>用于骨髓移植：以前从骨髓取材，现在可从外周血采集 CD34⁺ 干细胞；数量不够时，再做骨穿抽取骨髓液中的 CD34⁺ 细胞。</p></div>
+</div>
+</figure>
+<p class="cap" style="margin-top:10px">其余检查较少见，此处不展开。</p>
+</div>
+</section>
+<!-- ===================== Part 2 ===================== -->
+<section class="part">
+<div class="part-head">
+<span class="part-no">PART 02</span>
+<h2 class="part-title" style="margin:0;font-size:19px">什么时候做：临床应用</h2>
+<p class="part-sub">适应症、禁忌症与结论的"硬度"</p>
+</div>
+<div class="mod">
+<h2><span class="dot"></span>适应症：临床医生必掌握的三类</h2>
+<div class="appitem" data-grid=""><i>1</i><b>不明原因的血细胞计数和分类异常</b><span>关键在"不明原因"——有明确感染灶的白细胞升高，可以不做骨穿。</span></div>
+<div class="appitem" data-grid=""><i>2</i><b>不明原因的发热、肝脾肿大、淋巴结肿大、骨痛、骨质破坏、肾功能异常</b><span>还包括黄疸、蛋白尿、血沉增快、紫癜等——很多血液病会导致肝脾淋巴结肿大。</span></div>
+<div class="appitem" data-grid=""><i>3</i><b>血液病的定期复查与疗效观察</b><span>恶性血液病化疗后要定期复查、看是否缓解；此时骨髓检查与血常规互补，是比血常规更明确的检查。</span></div>
+<p style="font-size:13.5px;margin:12px 0 0">另有两类用途：<b>排除血液病</b>、<b>了解骨髓造血功能</b>。</p>
+<div class="chips">
+<span class="nlab" style="background:var(--accent-soft);color:var(--accent)">涉及科室</span>
+<span class="chip">血液内科</span><span class="chip">感染科</span><span class="chip">ICU</span><span class="chip">急诊</span><span class="chip">肾内科</span><span class="chip">风湿免疫科</span><span class="chip">呼吸科</span><span class="nmuted">……不止血液内科</span>
+</div>
+</div>
+<div class="mod">
+<h2><span class="dot"></span>禁忌症：少但重要</h2>
+<div class="warn"><b>严重血友病 —— 禁止穿刺</b><p>血友病缺乏凝血因子Ⅷ或Ⅸ，穿刺后比一般人更容易出血。病情严重者不允许做；程度较轻者可以做，但必须注意止血。</p></div>
+<div class="warn"><b>晚期妊娠 —— 谨慎使用</b><p>穿刺会对身体造成创伤，容易导致早产。仅当怀疑恶性血液病、必须做时进行，必要时终止妊娠。</p></div>
+</div>
+<div class="mod">
+<h2><span class="dot"></span>骨穿结论的四级阶梯</h2>
+<p class="sub">诊断性质不同，结论的确定性依次递减：肯定 → 提示 → 符合 → 描述</p>
+<figure class="figure" data-visual-id="diagnosis-ladder" data-visual-relation="肯定→提示→符合→描述，结论确定性依次递减，各级适用情形不同" data-visual-source="肯定性诊断……提示性诊断……符合性诊断……描述性诊断" data-visual-title="骨穿诊断性质的四个级别" data-visual-type="分级阶梯图">
+<div class="rung r1"><div class="lv">肯定<small>可确诊</small></div><div class="tx"><b>肯定性诊断</b><p>骨穿即可明确疾病类型：急性白血病、多发性骨髓瘤、骨髓转移癌；黑热病、疟疾可在骨髓中直接看到病原体，可确诊。</p></div></div>
+<div class="rung r2"><div class="lv">提示<small>指向性</small></div><div class="tx"><b>提示性诊断</b><p>对缺铁性贫血、巨幼细胞贫血、溶血性贫血、骨髓增生异常、肿瘤、淋巴瘤等有提示作用。</p></div></div>
+<div class="rung r3"><div class="lv">符合<small>支持证据</small></div><div class="tx"><b>符合性诊断</b><p>临床怀疑某病（如脓毒症、脾功能亢进），骨穿结果与初步诊断相符——作支持性证据，不作肯定诊断。</p></div></div>
+<div class="rung r4"><div class="lv">描述<small>如实报告</small></div><div class="tx"><b>描述性诊断</b><p>细胞形态看不出具体毛病，但确实与正常不一样——以描述性意见报告。</p></div></div>
+</figure>
+</div>
+</section>
+<!-- ===================== Part 3 ===================== -->
+<section class="part">
+<div class="part-head">
+<span class="part-no">PART 03</span>
+<h2 class="part-title" style="margin:0;font-size:19px">细胞怎么读：发育规律与各系形态</h2>
+<p class="part-sub">本部分是读片的基本功</p>
+</div>
+<div class="mod">
+<h2><span class="dot"></span>命名规律：原始 → 幼稚 → 成熟</h2>
+<figure class="figure" data-visual-id="lineage-naming" data-visual-relation="通用三段命名；粒系红系幼稚期细分早中晚幼，粒细胞成熟后分三类" data-visual-source="一般分为原始、幼稚和成熟三个阶段……分为早幼、中幼和晚幼……粒细胞成熟后分为三类" data-visual-title="血细胞命名的两种模式" data-visual-type="命名阶段图">
+<div class="namerow"><span class="nlab">通用三阶段</span><span class="nchip">原始</span><span class="narrow">→</span><span class="nchip">幼稚</span><span class="narrow">→</span><span class="nchip">成熟</span><span class="nmuted">成熟二字常省略</span></div>
+<div class="namerow"><span class="nlab">单核系</span><span class="nchip">原始单核细胞</span><span class="narrow">→</span><span class="nchip">幼稚单核细胞</span><span class="narrow">→</span><span class="nchip">单核细胞</span></div>
+<div class="namerow"><span class="nlab">粒系 · 红系</span><span class="nchip">原始</span><span class="narrow">→</span><span class="nchip">早幼</span><span class="narrow">→</span><span class="nchip">中幼</span><span class="narrow">→</span><span class="nchip">晚幼</span><span class="narrow">→</span><span class="nchip">成熟</span><span class="nmuted">幼稚期长、形态变化大，所以细分</span></div>
+<div class="namerow"><span class="nlab">粒系成熟后</span><span class="nchip">中性粒细胞</span><span class="nchip">嗜酸性粒细胞</span><span class="nchip">嗜碱性粒细胞</span><span class="nmuted">是"嗜酸、嗜碱"，不是"酸、碱"</span></div>
+</figure>
+<figcaption class="cap" style="display:block;margin-top:10px">外周血中的成熟血细胞：红细胞、血小板，以及 5 类白细胞——中性粒、嗜酸粒、嗜碱粒、淋巴、单核细胞。浆细胞与巨核细胞是例外（见下方"骨髓血屏障"）。</figcaption>
+</div>
+<div class="mod">
+<h2><span class="dot"></span>造血干细胞分化图谱</h2>
+<p class="sub">点击任一节点，高亮分化路径并显示形态要点</p>
+<figure class="figure" data-visual-id="hsc-differentiation" data-visual-relation="胚胎干细胞→造血干细胞→淋系/髓系；各系沿原始→幼稚→成熟分化，点击节点看路径与要点" data-visual-source="所有的血细胞都来自造血干细胞……分为髓系和淋系……最好做出一张动态的图" data-visual-title="造血干细胞分化图谱（可点击）" data-visual-type="交互分化树">
+<div class="scrollx">
+<svg id="hscTree" style="min-width:740px" viewBox="0 0 840 470">
+<g class="edge" data-from="embryo" data-to="hsc"><line x1="420" x2="420" y1="62" y2="110"></line></g>
+<g class="edge" data-from="hsc" data-to="ly"><line x1="420" x2="170" y1="150" y2="202"></line></g>
+<g class="edge" data-from="hsc" data-to="my"><line x1="420" x2="555" y1="150" y2="202"></line></g>
+<g class="edge" data-from="ly" data-to="t"><line x1="170" x2="75" y1="242" y2="296"></line></g>
+<g class="edge" data-from="ly" data-to="b"><line x1="170" x2="225" y1="242" y2="296"></line></g>
+<g class="edge" data-from="b" data-to="plasma"><line x1="225" x2="225" y1="336" y2="382"></line></g>
+<g class="edge" data-from="my" data-to="ery"><line x1="555" x2="445" y1="242" y2="296"></line></g>
+<g class="edge" data-from="my" data-to="meg"><line x1="555" x2="553" y1="242" y2="296"></line></g>
+<g class="edge" data-from="my" data-to="gm"><line x1="555" x2="668" y1="242" y2="296"></line></g>
+<g class="edge" data-from="my" data-to="eb"><line x1="555" x2="782" y1="242" y2="296"></line></g>
+<g class="edge" data-from="gm" data-to="gran"><line x1="668" x2="641" y1="340" y2="382"></line></g>
+<g class="edge" data-from="gm" data-to="mono"><line x1="668" x2="762" y1="340" y2="382"></line></g>
+<g class="node hub" data-id="embryo"><rect height="42" rx="10" width="200" x="320" y="20"></rect><text x="420" y="47">胚胎干细胞（全能）</text></g>
+<g class="node hub" data-id="hsc"><rect height="40" rx="10" width="170" x="335" y="110"></rect><text x="420" y="136">造血干细胞</text></g>
+<g class="node lineage" data-id="ly"><rect height="40" rx="10" width="130" x="105" y="202"></rect><text x="170" y="228">淋系</text></g>
+<g class="node lineage" data-id="my"><rect height="40" rx="10" width="130" x="490" y="202"></rect><text x="555" y="228">髓系</text></g>
+<g class="node" data-id="t"><rect height="40" rx="10" width="100" x="25" y="296"></rect><text x="75" y="322">T 细胞</text></g>
+<g class="node" data-id="b"><rect height="40" rx="10" width="100" x="175" y="296"></rect><text x="225" y="322">B 细胞</text></g>
+<g class="node" data-id="plasma"><rect height="40" rx="10" width="114" x="168" y="382"></rect><text x="225" y="408">浆细胞</text></g>
+<g class="node" data-id="ery"><rect height="40" rx="10" width="90" x="400" y="296"></rect><text x="445" y="322">红系</text></g>
+<g class="node" data-id="meg"><rect height="40" rx="10" width="96" x="505" y="296"></rect><text x="553" y="322">巨核系</text></g>
+<g class="node" data-id="gm"><rect height="44" rx="10" width="104" x="616" y="296"></rect><text x="668" y="324">粒单祖细胞</text></g>
+<g class="node" data-id="eb"><rect height="40" rx="10" width="92" x="736" y="296"></rect><text x="782" y="322">嗜酸·嗜碱祖</text></g>
+<g class="node" data-id="gran"><rect height="40" rx="10" width="90" x="596" y="382"></rect><text x="641" y="408">粒系</text></g>
+<g class="node" data-id="mono"><rect height="40" rx="10" width="100" x="712" y="382"></rect><text x="762" y="408">单核系</text></g>
+</svg>
+</div>
+<div class="insight" data-cur="" id="hscInfo">
+<span class="tag2">形态要点</span>
+<span><b id="hscInfoT">点击任意节点</b><span id="hscInfoB">——高亮它在分化路径中的位置，并显示该系要点。</span></span>
+</div>
+<button class="btn2" id="hscReset" type="button">重置视图</button>
+<figcaption class="cap">读片提示：原始阶段中性、嗜酸、嗜碱粒细胞分不出来，到中幼阶段出现特异性颗粒后才能区分。</figcaption>
+</figure>
+</div>
+<div class="mod">
+<h2><span class="dot"></span>骨髓血屏障：成熟才放行</h2>
+<figure class="figure" data-visual-id="marrow-barrier" data-visual-relation="屏障只选择性释放成熟细胞；浆细胞与巨核细胞为骨髓特有，正常外周血没有" data-visual-source="因为骨髓有屏障……只有真正成熟的血细胞被选择性释放……正常情况下，外周血没有浆细胞和巨核细胞" data-visual-title="骨髓血屏障与细胞分布" data-visual-type="屏障示意图">
+<div class="scrollx">
+<svg style="min-width:600px" viewBox="0 0 680 250">
+<rect fill="var(--slide-bg)" height="192" rx="12" stroke="var(--border)" width="296" x="10" y="16"></rect>
+<rect fill="var(--slide-bg)" height="192" rx="12" stroke="var(--border)" width="296" x="374" y="16"></rect>
+<text fill="var(--secondary)" font-size="13" font-weight="700" x="30" y="42">骨髓</text>
+<text fill="var(--secondary)" font-size="13" font-weight="700" x="394" y="42">外周血</text>
+<rect fill="var(--surface-2)" height="88" stroke="var(--border)" width="40" x="320" y="16"></rect>
+<rect fill="var(--surface-2)" height="40" stroke="var(--border)" width="40" x="320" y="168"></rect>
+<line stroke="var(--accent)" stroke-width="2" x1="306" x2="366" y1="136" y2="136"></line>
+<polygon fill="var(--accent)" points="366,131 378,136 366,141"></polygon>
+<text fill="var(--accent)" font-size="10.5" font-weight="700" text-anchor="middle" x="340" y="122">成熟细胞</text>
+<text fill="var(--muted)" font-size="10" text-anchor="middle" x="340" y="158">选择性释放</text>
+<circle cx="70" cy="70" fill="#6a72ba" r="17"></circle><circle cx="70" cy="70" fill="#6f4e97" r="11"></circle>
+<circle cx="112" cy="58" fill="#6a72ba" r="14"></circle><circle cx="112" cy="58" fill="#6f4e97" r="9"></circle>
+<text fill="var(--muted)" font-size="10.5" text-anchor="middle" x="96" y="102">原始 · 幼稚细胞</text>
+<circle cx="75" cy="170" fill="#5a5fb8" r="19"></circle>
+<circle cx="68" cy="170" fill="#cdd2ec" r="11"></circle>
+<circle cx="65" cy="170" fill="#6f4e97" r="9"></circle>
+<circle cx="75" cy="170" fill="none" opacity=".7" r="24" stroke="var(--accent)" stroke-dasharray="3 3" stroke-width="1.2"></circle>
+<text fill="var(--muted)" font-size="10.5" text-anchor="middle" x="88" y="203">浆细胞（特有）</text>
+<circle cx="196" cy="158" fill="#ecd6da" r="30"></circle>
+<g fill="#6f4e97"><circle cx="184" cy="150" r="9"></circle><circle cx="202" cy="154" r="9"></circle><circle cx="190" cy="168" r="8"></circle><circle cx="206" cy="170" r="7"></circle></g>
+<circle cx="196" cy="158" fill="none" opacity=".7" r="35" stroke="var(--accent)" stroke-dasharray="3 3" stroke-width="1.2"></circle>
+<text fill="var(--muted)" font-size="10.5" text-anchor="middle" x="204" y="203">巨核细胞（特有）</text>
+<circle cx="278" cy="98" fill="#e0857a" r="13"></circle><circle cx="278" cy="98" fill="#f2b9b1" r="5.5"></circle>
+<circle cx="266" cy="148" fill="#d5dae8" r="12"></circle>
+<g fill="#6f4e97"><circle cx="262" cy="145" r="4.5"></circle><circle cx="271" cy="147" r="4.5"></circle><circle cx="266" cy="153" r="4"></circle></g>
+<ellipse cx="293" cy="120" fill="#8a6ea0" rx="6" ry="4"></ellipse>
+<circle cx="462" cy="76" fill="#e0857a" r="15"></circle><circle cx="462" cy="76" fill="#f2b9b1" r="6.5"></circle>
+<text fill="var(--muted)" font-size="10.5" text-anchor="middle" x="462" y="110">红细胞</text>
+<circle cx="545" cy="86" fill="#d5dae8" r="14"></circle>
+<g fill="#6f4e97"><circle cx="540" cy="82" r="5"></circle><circle cx="551" cy="85" r="5"></circle><circle cx="545" cy="92" r="4.5"></circle></g>
+<text fill="var(--muted)" font-size="10.5" text-anchor="middle" x="545" y="119">白细胞（5 类）</text>
+<ellipse cx="490" cy="140" fill="#8a6ea0" rx="7" ry="4.6"></ellipse>
+<text fill="var(--muted)" font-size="10.5" text-anchor="middle" x="490" y="164">血小板</text>
+<circle cx="610" cy="122" fill="#e0857a" r="12"></circle><circle cx="610" cy="122" fill="#f2b9b1" r="5"></circle>
+<text fill="var(--accent)" font-size="11" font-weight="700" text-anchor="middle" x="522" y="196">正常外周血：没有浆细胞，也没有巨核细胞</text>
+</svg>
+</div>
+<figcaption class="cap">骨髓血屏障只把真正成熟的血细胞选择性释放出去。讲者课上先说反、随后更正：浆细胞与巨核细胞其实在骨髓中，属骨髓特有细胞。</figcaption>
+</figure>
+</div>
+<div class="mod">
+<h2><span class="dot"></span>从原始到成熟的形态规律<span class="badge">本节重点</span></h2>
+<figure class="figure" data-visual-id="maturation-gradient" data-visual-relation="越成熟：胞体核变小、核质比减小、核仁消失、染色质致密、核形改变、胞质增多变浅、颗粒出现（红系除外）" data-visual-source="血细胞从原始到成熟的发育过程中，形态有普遍性规律……以上规律在粒系和红系最为明显" data-visual-title="原始到成熟的形态规律（粒/红系切换）" data-visual-type="形态规律示意（可切换）">
+<div class="mat-top">
+<div class="seg" id="matSeg">
+<button class="act" data-line="gran" type="button">粒系</button>
+<button data-line="ery" type="button">红系</button>
+</div>
+<span class="nmuted">点击阶段按钮，观察细胞逐级变化</span>
+</div>
+<div class="mat-flex" data-grid="">
+<div class="slidebox"><svg aria-label="当前阶段细胞形态示意" id="matCell" role="img" viewBox="0 0 260 260"></svg></div>
+<div>
+<div class="stepper" id="matStepper"></div>
+<p class="mat-stage-name" id="matName"></p>
+<p class="mat-cap" id="matCap"></p>
+<p class="cap">图中：紫红粗点＝非特异性 A 颗粒；浅紫细点＝特异性颗粒（示例为中性粒方向）。</p>
+</div>
+</div>
+<div class="rules" data-grid="">
+<div class="rule"><i>1</i><span><b>胞体</b>：大 → 小——粒系明显，红系最明显</span></div>
+<div class="rule"><i>2</i><span><b>胞核</b>：大 → 小</span></div>
+<div class="rule"><i>3</i><span><b>核质比</b>：大 → 小——核减小、胞质增多</span></div>
+<div class="rule"><i>4</i><span><b>核仁</b>：清晰 → 不明显 → 消失</span></div>
+<div class="rule"><i>5</i><span><b>染色质</b>：细颗粒 → 粗颗粒 → 块状，越来越致密</span></div>
+<div class="rule"><i>6</i><span><b>核形</b>：粒系 类椭圆→类圆→半圆→肾形→分叶；红系始终圆形，最终核消失</span></div>
+<div class="rule"><i>7</i><span><b>胞质量</b>：少 → 多——越成熟功能越强，胞质越多</span></div>
+<div class="rule"><i>8</i><span><b>胞质嗜碱性</b>：强（深蓝）→ 弱（粉红 / 淡蓝）</span></div>
+<div class="rule"><i>9</i><span><b>颗粒</b>：无 → 有——红系始终无颗粒；粒系到中幼才出现特异性颗粒</span></div>
+</div>
+<p class="cap">注：核质比一条，讲者课上先说反、随后更正，以上为更正后口径；九条规律在粒系和红系最为明显。</p>
+<div class="insight">
+<span class="tag2">读片心法</span>
+<span>形态是连续渐变，像"人到了年龄该长高"——不确定时综合多个特征判断，不必与典型形态逐条对上。</span>
+</div>
+</figure>
+</div>
+<div class="mod">
+<h2><span class="dot"></span>六大细胞系形态速查</h2>
+<figure class="figure" data-visual-id="cell-line-explorer" data-visual-relation="红系看颜色渐变与无颗粒，粒系看颗粒演变，单核看大小形，淋巴看小圆少质，浆细胞核偏位淡染区，巨核多倍体产板" data-visual-source="现在开始讲这个各细胞系的形态特点……巨核细胞很大，都是这个多倍体的细胞" data-visual-title="六大细胞系形态速查（可切换）" data-visual-type="交互形态速查">
+<div class="tabbar" role="tablist">
+<button class="act" data-tab="ery2" type="button">红系</button>
+<button data-tab="gran2" type="button">粒系</button>
+<button data-tab="mono2" type="button">单核系</button>
+<button data-tab="lym2" type="button">淋巴系</button>
+<button data-tab="plas2" type="button">浆细胞系</button>
+<button data-tab="meg2" type="button">巨核系</button>
+</div>
+<div class="tabpanel show" data-panel="ery2">
+<div class="exp-grid" data-grid="">
+<div class="slidebox">
+<svg aria-label="红系形态示意" role="img" viewBox="0 0 360 258">
+<circle cx="92" cy="82" fill="#5560ae" r="50"></circle>
+<circle cx="94" cy="60" fill="#5560ae" r="9"></circle>
+<circle cx="128" cy="110" fill="#5560ae" r="8"></circle>
+<circle cx="88" cy="82" fill="#6f4e97" r="34"></circle>
+<circle cx="80" cy="74" fill="#36204e" r="3.4"></circle>
+<circle cx="96" cy="88" fill="#36204e" r="3.2"></circle>
+<line stroke="var(--muted)" stroke-width="1" x1="102" x2="196" y1="56" y2="38"></line>
+<text fill="var(--text)" font-size="10.5" x="200" y="36">有的有瘤状凸起（并非都有）</text>
+<line stroke="var(--muted)" stroke-width="1" x1="120" x2="196" y1="80" y2="66"></line>
+<text fill="var(--text)" font-size="10.5" x="200" y="64">核圆形、居中</text>
+<text fill="var(--accent)" font-size="10.5" font-weight="700" x="20" y="148">胞质无颗粒——见很多颗粒就不是红细胞</text>
+<text fill="var(--secondary)" font-size="10.5" font-weight="700" x="196" y="166">中幼红开始合成血红蛋白（红色）</text>
+<circle cx="55" cy="200" fill="#4a55a5" r="21"></circle><circle cx="50" cy="195" fill="#6f4e97" r="11"></circle><circle cx="47" cy="192" fill="#36204e" r="2.6"></circle>
+<circle cx="147" cy="200" fill="#a89fb4" r="21"></circle><circle cx="142" cy="196" fill="#6f4e97" r="11"></circle>
+<circle cx="239" cy="200" fill="#cf9d94" r="21"></circle><circle cx="235" cy="196" fill="#4e356f" r="8"></circle>
+<circle cx="322" cy="200" fill="#e0857a" r="21"></circle><circle cx="322" cy="200" fill="#efa79d" r="9"></circle>
+<polygon fill="var(--muted)" points="82,200 100,196 100,204"></polygon>
+<polygon fill="var(--muted)" points="174,200 192,196 192,204"></polygon>
+<polygon fill="var(--muted)" points="266,200 284,196 284,204"></polygon>
+<text fill="var(--muted)" font-size="10.5" text-anchor="middle" x="55" y="244">原始 · 早幼红</text>
+<text fill="var(--muted)" font-size="10.5" text-anchor="middle" x="147" y="244">中幼红</text>
+<text fill="var(--muted)" font-size="10.5" text-anchor="middle" x="239" y="244">晚幼红</text>
+<text fill="var(--muted)" font-size="10.5" text-anchor="middle" x="322" y="244">红细胞</text>
+</svg>
+</div>
+<ul class="exp-pts">
+<li>包括原始红、早幼红、中幼红、晚幼红；<b>胞体较规整</b>，有的带瘤状凸起，像小瘤一样鼓出——并非都有。</li>
+<li>核<b>始终圆形、居中</b>；胞质<b>始终无颗粒</b>。</li>
+<li>颜色很有规律：油墨样深蓝 → 灰蓝 / 灰红 → 成熟红。深蓝正是"越原始嗜碱性越强"的体现。</li>
+<li>中幼红起合成血红蛋白（染红色），叠上残余的蓝，就呈灰蓝或灰红。</li>
+</ul>
+</div>
+</div>
+<div class="tabpanel" data-panel="gran2">
+<div class="exp-grid" data-grid="">
+<div class="slidebox">
+<svg aria-label="粒系颗粒演变示意" role="img" viewBox="0 0 360 224">
+<circle cx="70" cy="96" fill="#6670ba" r="40"></circle>
+<circle cx="70" cy="90" fill="#6f4e97" r="24"></circle>
+<g fill="#7c4380"><circle cx="96" cy="66" r="3.4"></circle><circle cx="86" cy="122" r="3.4"></circle><circle cx="44" cy="98" r="3.4"></circle><circle cx="66" cy="56" r="3.4"></circle><circle cx="102" cy="108" r="3.4"></circle><circle cx="42" cy="122" r="3.4"></circle></g>
+<polygon fill="var(--muted)" points="118,96 130,92 130,100"></polygon>
+<circle cx="180" cy="96" fill="#a3aecf" r="38"></circle>
+<circle cx="176" cy="92" fill="#6f4e97" r="22"></circle>
+<g fill="#7c4380"><circle cx="200" cy="66" r="3.2"></circle><circle cx="158" cy="116" r="3.2"></circle></g>
+<g fill="#c9aecb"><circle cx="204" cy="92" r="1.9"></circle><circle cx="196" cy="118" r="1.9"></circle><circle cx="160" cy="70" r="1.9"></circle><circle cx="170" cy="124" r="1.9"></circle><circle cx="212" cy="104" r="1.9"></circle><circle cx="152" cy="90" r="1.9"></circle><circle cx="188" cy="60" r="1.9"></circle><circle cx="206" cy="122" r="1.9"></circle></g>
+<polygon fill="var(--muted)" points="226,96 238,92 238,100"></polygon>
+<circle cx="292" cy="96" fill="#e6d1d6" r="36"></circle>
+<circle cx="288" cy="92" fill="#6f4e97" r="18"></circle>
+<circle cx="302" cy="92" fill="#e6d1d6" r="11"></circle>
+<g fill="#c9aecb"><circle cx="316" cy="72" r="1.9"></circle><circle cx="266" cy="112" r="1.9"></circle><circle cx="308" cy="118" r="1.9"></circle><circle cx="272" cy="66" r="1.9"></circle><circle cx="290" cy="126" r="1.9"></circle><circle cx="314" cy="100" r="1.9"></circle></g>
+<text fill="var(--text)" font-size="11.5" font-weight="700" text-anchor="middle" x="70" y="160">早幼</text>
+<text fill="var(--muted)" font-size="10.5" text-anchor="middle" x="70" y="176">非特异 A 颗粒</text>
+<text fill="var(--text)" font-size="11.5" font-weight="700" text-anchor="middle" x="180" y="160">中幼</text>
+<text fill="var(--muted)" font-size="10.5" text-anchor="middle" x="180" y="176">特异颗粒出现</text>
+<text fill="var(--muted)" font-size="10.5" text-anchor="middle" x="180" y="190">与 A 颗粒并存</text>
+<text fill="var(--text)" font-size="11.5" font-weight="700" text-anchor="middle" x="292" y="160">晚幼以后</text>
+<text fill="var(--muted)" font-size="10.5" text-anchor="middle" x="292" y="176">只剩特异性颗粒</text>
+<text fill="var(--secondary)" font-size="10.5" font-weight="700" text-anchor="middle" x="180" y="216">发育链：原始 → 早幼 → 中幼 → 晚幼 → 杆状核 → 分叶核</text>
+</svg>
+</div>
+<ul class="exp-pts">
+<li>颗粒演变：<b>早幼</b>出现非特异性颗粒（A 颗粒）→ <b>中幼</b>出现特异性颗粒、两者并存 → <b>后期</b>只剩特异性颗粒。</li>
+<li>特异性颗粒分三类：中性、嗜酸性、嗜碱性——<b>一种细胞只能有一种</b>，出现哪种颗粒就归入哪种细胞。</li>
+<li>原始阶段三种方向分不出来；中幼起凭特异性颗粒才能区分。</li>
+<li>正常骨髓中，中幼粒与晚幼粒很多。</li>
+</ul>
+</div>
+</div>
+<div class="tabpanel" data-panel="mono2">
+<div class="exp-grid" data-grid="">
+<div class="slidebox">
+<svg aria-label="单核系形态示意" role="img" viewBox="0 0 360 218">
+<circle cx="120" cy="106" fill="#b9bfd8" r="56"></circle>
+<ellipse cx="106" cy="98" fill="#6f4e97" rx="34" ry="24" transform="rotate(18 106 98)"></ellipse>
+<ellipse cx="120" cy="84" fill="#b9bfd8" rx="13" ry="8" transform="rotate(-20 120 84)"></ellipse>
+<g fill="#7c88b8"><circle cx="150" cy="72" r="1.4"></circle><circle cx="162" cy="92" r="1.4"></circle><circle cx="146" cy="112" r="1.4"></circle><circle cx="162" cy="132" r="1.4"></circle><circle cx="122" cy="142" r="1.4"></circle><circle cx="98" cy="148" r="1.4"></circle><circle cx="76" cy="132" r="1.4"></circle><circle cx="68" cy="108" r="1.4"></circle><circle cx="74" cy="82" r="1.4"></circle><circle cx="88" cy="64" r="1.4"></circle><circle cx="134" cy="152" r="1.4"></circle><circle cx="156" cy="52" r="1.4"></circle></g>
+<circle cx="164" cy="112" fill="var(--slide-bg)" r="6.5" stroke="#8a7f92" stroke-width="1"></circle>
+<circle cx="150" cy="128" fill="var(--slide-bg)" r="4.2" stroke="#8a7f92" stroke-width="1"></circle>
+<line stroke="var(--muted)" stroke-width="1" x1="130" x2="198" y1="70" y2="48"></line>
+<text fill="var(--text)" font-size="10.5" x="202" y="46">胞体大、不规则、扭曲折叠</text>
+<line stroke="var(--muted)" stroke-width="1" x1="96" x2="198" y1="94" y2="84"></line>
+<text fill="var(--text)" font-size="10.5" x="202" y="82">染色质较同阶段细胞疏松</text>
+<line stroke="var(--muted)" stroke-width="1" x1="152" x2="198" y1="122" y2="120"></line>
+<text fill="var(--text)" font-size="10.5" x="202" y="118">蓝中带灰 · 粉尘样颗粒</text>
+<line stroke="var(--muted)" stroke-width="1" x1="168" x2="198" y1="112" y2="152"></line>
+<text fill="var(--text)" font-size="10.5" x="202" y="152">有时可见空泡</text>
+<text fill="var(--muted)" font-size="10.5" text-anchor="middle" x="120" y="200">蓝中带灰——不是油墨样的蓝</text>
+</svg>
+</div>
+<ul class="exp-pts">
+<li>胞体比同阶段粒细胞<b>大</b>，外形常<b>不规则</b>，有扭曲折叠。</li>
+<li>染色质比同阶段细胞<b>疏松</b>；胞质<b>蓝中带灰</b>——不是油墨样的深蓝。</li>
+<li>颗粒细小、呈<b>粉尘样</b>，比非特异性颗粒更细。</li>
+<li>正常单核细胞有时可见空泡。</li>
+</ul>
+</div>
+</div>
+<div class="tabpanel" data-panel="lym2">
+<div class="exp-grid" data-grid="">
+<div class="slidebox">
+<svg aria-label="淋巴系形态示意" role="img" viewBox="0 0 360 214">
+<circle cx="100" cy="92" fill="#e3e6f0" r="30"></circle>
+<circle cx="97" cy="89" fill="#6f4e97" r="23"></circle>
+<g fill="#4a3169" opacity=".6"><circle cx="90" cy="82" r="3.4"></circle><circle cx="104" cy="94" r="3.6"></circle><circle cx="96" cy="100" r="3"></circle></g>
+<circle cx="248" cy="92" fill="#dde2ef" r="44"></circle>
+<circle cx="240" cy="88" fill="#6f4e97" r="26"></circle>
+<circle cx="248" cy="180" fill="#e0857a" r="15"></circle><circle cx="248" cy="180" fill="#f2b9b1" r="6"></circle>
+<text fill="var(--text)" font-size="11.5" font-weight="700" text-anchor="middle" x="100" y="148">小淋巴细胞</text>
+<text fill="var(--muted)" font-size="10.5" text-anchor="middle" x="100" y="164">胞质很少 · 骨髓中几乎都是它</text>
+<text fill="var(--text)" font-size="11.5" font-weight="700" text-anchor="middle" x="248" y="152">大淋巴细胞</text>
+<text fill="var(--muted)" font-size="10.5" text-anchor="middle" x="248" y="168">胞质多 · 体积大</text>
+<text fill="var(--muted)" font-size="10.5" text-anchor="middle" x="248" y="208">淋巴细胞与红细胞大小相近</text>
+</svg>
+</div>
+<ul class="exp-pts">
+<li>发育链：原始 → 幼稚 → 成熟淋巴细胞；总体<b>体积小、胞质少</b>。</li>
+<li>骨髓中的成熟淋巴细胞几乎都是<b>小淋巴细胞</b>；大淋巴细胞胞质多、体积大。</li>
+<li>淋巴细胞大小与红细胞相近。</li>
+<li>多数规则、呈小圆形；也有不规则带凸起的——<b>需综合分析</b>。</li>
+</ul>
+</div>
+</div>
+<div class="tabpanel" data-panel="plas2">
+<div class="exp-grid" data-grid="">
+<div class="slidebox">
+<svg aria-label="浆细胞形态标注" role="img" viewBox="0 0 360 232">
+<circle cx="150" cy="108" fill="#5a5fb8" r="56"></circle>
+<circle cx="122" cy="108" fill="#cdd2ec" r="30"></circle>
+<circle cx="118" cy="108" fill="#6f4e97" r="24"></circle>
+<circle cx="186" cy="80" fill="var(--slide-bg)" r="6" stroke="#8a7f92" stroke-width="1"></circle>
+<circle cx="176" cy="136" fill="var(--slide-bg)" r="4.5" stroke="#8a7f92" stroke-width="1"></circle>
+<line stroke="var(--muted)" stroke-width="1" x1="130" x2="204" y1="90" y2="42"></line>
+<text fill="var(--text)" font-size="10.5" x="208" y="40">核圆、偏位（丰富胞质挤的）</text>
+<line stroke="var(--muted)" stroke-width="1" x1="152" x2="204" y1="108" y2="76"></line>
+<text fill="var(--text)" font-size="10.5" x="208" y="74">核旁淡染区（重要特征）</text>
+<line stroke="var(--muted)" stroke-width="1" x1="200" x2="204" y1="112" y2="112"></line>
+<text fill="var(--text)" font-size="10.5" x="208" y="110">胞质深蓝、丰富（分泌抗体需大量蛋白）</text>
+<line stroke="var(--muted)" stroke-width="1" x1="182" x2="204" y1="134" y2="146"></line>
+<text fill="var(--text)" font-size="10.5" x="208" y="146">可有空泡</text>
+<circle cx="292" cy="192" fill="#e0857a" r="16"></circle><circle cx="292" cy="192" fill="#f2b9b1" r="6.5"></circle>
+<text fill="var(--muted)" font-size="10.5" text-anchor="middle" x="250" y="222">胞体与红细胞相近、较圆</text>
+</svg>
+</div>
+<ul class="exp-pts">
+<li>核比较圆，但<b>位置偏</b>——丰富胞质把核挤到旁边，核质比很小。</li>
+<li>胞质<b>丰富、染色深</b>（表达抗体需要大量蛋白质）；两个阶段都可能很深。</li>
+<li><b>核旁淡染区</b>是重要特征。</li>
+<li>综合以上特征，浆细胞在所有细胞中相对<b>好认</b>。</li>
+</ul>
+</div>
+</div>
+<div class="tabpanel" data-panel="meg2">
+<div class="exp-grid" data-grid="">
+<div class="slidebox">
+<svg aria-label="巨核细胞与血小板生成" role="img" viewBox="0 0 360 258">
+<circle cx="140" cy="112" fill="#ecd6da" r="80"></circle>
+<g fill="#c9aecb"><circle cx="96" cy="66" r="2"></circle><circle cx="188" cy="62" r="2"></circle><circle cx="204" cy="120" r="2"></circle><circle cx="180" cy="170" r="2"></circle><circle cx="90" cy="150" r="2"></circle><circle cx="76" cy="102" r="2"></circle></g>
+<g fill="#6f4e97"><circle cx="122" cy="88" r="19"></circle><circle cx="160" cy="94" r="20"></circle><circle cx="140" cy="126" r="18"></circle><circle cx="108" cy="118" r="15"></circle><circle cx="164" cy="130" r="15"></circle></g>
+<ellipse cx="238" cy="72" fill="#8a6ea0" rx="9" ry="5.5" transform="rotate(20 238 72)"></ellipse>
+<ellipse cx="250" cy="96" fill="#8a6ea0" rx="8" ry="5" transform="rotate(-14 250 96)"></ellipse>
+<ellipse cx="242" cy="120" fill="#8a6ea0" rx="9" ry="5.5" transform="rotate(8 242 120)"></ellipse>
+<line stroke="var(--accent)" stroke-width="1.6" x1="216" x2="234" y1="104" y2="96"></line>
+<polygon fill="var(--accent)" points="234,96 226,94 230,102"></polygon>
+<g fill="#6f4e97"><circle cx="62" cy="222" r="9"></circle><circle cx="78" cy="226" r="8"></circle><circle cx="70" cy="212" r="7"></circle></g>
+<text fill="var(--muted)" font-size="10.5" x="96" y="228">产板后剩裸核</text>
+<text fill="var(--text)" font-size="10.5" x="252" y="46">多倍体大细胞</text>
+<text fill="var(--muted)" font-size="10.5" x="252" y="62">其他血细胞是二倍体</text>
+<text fill="var(--text)" font-size="10.5" x="252" y="94">核枫叶样分叶、高度重叠</text>
+<text fill="var(--accent)" font-size="10.5" font-weight="700" x="256" y="130">胞质脱落 → 血小板</text>
+<text fill="var(--muted)" font-size="10.5" x="256" y="148">无核 · 富含颗粒</text>
+</svg>
+</div>
+<ul class="exp-pts">
+<li>体积最大；是<b>多倍体</b>细胞——其他血细胞都是二倍体，所以核大、胞质多。</li>
+<li>发育链：原始巨核 → 幼稚巨核 → 成熟巨核；成熟巨核又分<b>颗粒型</b>与<b>产血小板型</b>。</li>
+<li>血小板由巨核细胞<b>胞质脱落</b>形成——没有细胞核、富含颗粒、功能强大；产板后细胞只剩<b>裸核</b>。</li>
+<li>产血小板量与倍体数相关：<b>倍体数越高，产板越多</b>。</li>
+<li>核不规则：像枫叶一叶一叶分裂、高度重叠。</li>
+<li>每张骨髓涂片中几十到一百多个属正常。</li>
+</ul>
+</div>
+</div>
+</figure>
+<p class="cap" style="margin-top:14px">其他少见细胞：肥大细胞、组织细胞、成骨细胞、破骨细胞、吞噬细胞。</p>
+</div>
+</section>
+<!-- ===================== Part 4 ===================== -->
+<section class="part">
+<div class="part-head">
+<span class="part-no">PART 04</span>
+<h2 class="part-title" style="margin:0;font-size:19px">细胞化学染色：定性 · 定位 · 定量</h2>
+<p class="part-sub">在形态之上再看一层化学</p>
+</div>
+<div class="mod">
+<h2><span class="dot"></span>总则：定义、阳性对照与标本</h2>
+<p style="margin:0 0 10px">以细胞形态为基础，运用化学反应原理，对细胞内的物质做检查：</p>
+<div class="chips" style="margin:0 0 12px">
+<span class="chip" style="border-color:var(--secondary);color:var(--secondary)">定性</span>
+<span class="chip" style="border-color:var(--secondary);color:var(--secondary)">定位</span>
+<span class="chip" style="border-color:var(--secondary);color:var(--secondary)">定量</span>
+</div>
+<p style="font-size:13.5px;margin:0 0 8px"><b>必须设阳性对照</b>——否则无法判定自己的染色操作有没有问题。</p>
+<p style="font-size:13.5px;margin:0"><b>标本</b>：绝大多数用<b>骨髓片</b>；唯一例外是 <b>NAP</b>（中性粒细胞碱性磷酸酶）——它染的是成熟中性粒细胞内的碱性磷酸酶，血片中这类细胞多，所以用外周血（手指血）片。</p>
+</div>
+<div class="mod">
+<h2><span class="dot"></span>六种常用染色速查</h2>
+<div class="stains">
+<div class="stain">
+<div class="stain-head"><b>POX</b><span class="subname">髓过氧化物酶（MPO）</span><span class="badge">首选</span><span class="chip">骨髓片</span></div>
+<div class="stain-row"><span class="k">用途</span><span>判断急性白血病细胞类型——首选、最重要的一种。</span></div>
+<div class="stain-row"><span class="k">结果</span><span>急粒、急单（粒 / 单核系细胞）大多阳性；急淋阳性概率＜3%。</span></div>
+<figure class="figure" data-visual-id="pox-staining" data-visual-relation="POX：急粒、急单大多阳性，急淋阳性率小于3%，为急白类型判断首选" data-visual-source="第一种髓过氧化物酶pox MPO……判断急性白血病细胞类型首选……阳性概率小于3%" data-visual-title="POX 染色结果对比" data-visual-type="染色结果对比">
+<div class="result-chips">
+<span class="rchip pos">急粒 · 大多阳性</span>
+<span class="rchip pos">急单 · 大多阳性</span>
+<span class="rchip neg">急淋 · 阳性率＜3%</span>
+</div>
+</figure>
+</div>
+<div class="stain">
+<div class="stain-head"><b>SE</b><span class="subname">特异性酯酶（氯乙酸 AS-D 萘酚酯酶）</span><span class="chip">骨髓片</span></div>
+<div class="stain-row"><span class="k">用途</span><span>对粒细胞白血病、急性早幼粒细胞白血病敏感且特异。</span></div>
+<div class="stain-row"><span class="k">结果</span><span>急粒 / 急早幼粒阳性较强；单核可有少数弱阳性；急淋阴性。</span></div>
+</div>
+<div class="stain">
+<div class="stain-head"><b>NSE</b><span class="subname">非特异性酯酶（α-醋酸萘酚酯酶）</span><span class="chip">骨髓片</span></div>
+<div class="stain-row"><span class="k">用途</span><span>辅助判断单核系（单核细胞）。</span></div>
+<div class="stain-row"><span class="k">结果</span><span>单核细胞阳性最强，且<b>可被氟化钠（NaF）抑制</b>。</span></div>
+</div>
+<div class="stain">
+<div class="stain-head"><b>PAS</b><span class="subname">过碘酸-雪夫反应</span><span class="chip">骨髓片</span></div>
+<div class="stain-row"><span class="k">用途</span><span>辅助分型；贫血时也可做。</span></div>
+<div class="stain-row"><span class="k">结果</span><span>阳性形态随系列而异：淋系粗颗粒、块状；单核系细颗粒；粒系弥散状；红系正常阴性、无颗粒，某些情况下也可阳性。</span></div>
+</div>
+<div class="stain">
+<div class="stain-head"><b>铁染色</b><span class="subname">外铁 / 内铁</span><span class="chip">骨髓片</span></div>
+<div class="stain-row"><span class="k">用途</span><span>缺铁性贫血的诊断、铁代谢紊乱的诊断。</span></div>
+<div class="stain-row"><span class="k">结果</span><span>缺铁性贫血：<b>外铁消失、内铁减少</b>；MDS（骨髓增生异常综合征）：环形铁粒幼细胞常 <b>≥15%</b>；继发性铁利用障碍时铁会增多。</span></div>
+</div>
+<div class="stain">
+<div class="stain-head"><b>NAP</b><span class="subname">中性粒细胞碱性磷酸酶</span><span class="chip risk">外周血片 · 唯一例外</span></div>
+<div class="stain-row"><span class="k">用途</span><span>鉴别细菌感染与慢性粒细胞白血病（CML）。</span></div>
+<div class="stain-row"><span class="k">结果</span><span>细菌感染积分明显升高；CML 积分明显下降。报告方式见下方计分演示。</span></div>
+</div>
+</div>
+<p class="cap" style="margin-top:12px">附：苏丹黑 B（SB）与酸性磷酸酶（ACP）临床上基本不用，略。</p>
+</div>
+<div class="mod">
+<h2><span class="dot"></span>NAP 的报告方式：阳性率与积分</h2>
+<figure class="figure" data-visual-id="nap-scoring" data-visual-relation="NAP 用外周血片；阳性率＝阳性细胞占比，积分按 +/++/+++ 计 1/2/3 分求和" data-visual-source="nap的报告方式……阳性率100个中性粒细胞中阳性细胞占多少，积分按照阳性强度……总和即为积分" data-visual-title="NAP 的报告方式：阳性率与积分" data-visual-type="交互计分演示">
+<div class="nap-flex" data-grid="">
+<div class="nap-grid" data-grid="" id="napGrid"></div>
+<div class="nap-stats">
+<div class="stat"><span>阳性率</span><b id="napPos">0%</b><span id="napPosN">阳性 0/20</span></div>
+<div class="stat"><span>积分</span><b id="napScore">0</b><span>各细胞得分求和</span></div>
+<button class="btn2" id="napReset" style="margin-top:0" type="button">清空重算</button>
+</div>
+</div>
+<figcaption class="cap">示例以 20 个细胞演示计法，实际报告按 <b>100 个中性粒细胞</b>统计：阳性率＝阳性细胞占比；积分＝ + 计 1 分、++ 计 2 分、+++ 计 3 分，100 个细胞的分数总和。点击上方细胞可循环切换 0 / + / ++ / +++。</figcaption>
+</figure>
+</div>
+</section>
+<!-- ===================== Part 5 ===================== -->
+<section class="part">
+<div class="part-head">
+<span class="part-no">PART 05</span>
+<h2 class="part-title" style="margin:0;font-size:19px">疾病落点：血液病分类与急性白血病判读</h2>
+<p class="part-sub">整节课的落点</p>
+</div>
+<div class="mod">
+<h2><span class="dot"></span>血液病的通俗分类</h2>
+<p class="sub">不按系统分，而是很通俗的分类方法</p>
+<figure class="figure" data-visual-id="hematology-disease-map" data-visual-relation="血液病通俗分为贫血类、出凝血、恶性血液病、慢性白血病、骨髓增殖性疾病与其他" data-visual-source="大类红细胞疾病贫血类……出凝血疾病……均为恶性血液病……骨髓增殖性疾病包括……" data-visual-title="血液病的通俗分类" data-visual-type="分类图">
+<div class="dis-grid">
+<div class="mcard"><b class="t">红细胞疾病（贫血类）</b><p>缺铁性贫血——补铁；巨幼细胞贫血——补维生素 B12 或叶酸；溶血性贫血——多为免疫性、免疫抑制剂有效，也有先天性；再生障碍性贫血——绝大多数不是恶性。</p></div>
+<div class="mcard"><b class="t">出凝血疾病</b><p>凝血因子缺乏、抗凝物质问题、血管问题、血小板问题。含原发免疫性血小板减少症（ITP）；<b style="color:var(--accent)">血栓性血小板减少性紫癜（TTP）临床危急</b>——要及时诊断并血浆置换，否则危及生命。</p></div>
+<div class="mcard" style="border-color:var(--accent)"><b class="t">恶性血液病 <span class="badge">最大的一块</span></b><p>急性白血病、恶性淋巴瘤（淋巴瘤均为恶性、无良性）、骨髓增生异常综合征、骨髓增殖性肿瘤、多发性骨髓瘤——均为恶性血液病。</p></div>
+<div class="mcard"><b class="t">慢性白血病</b><p>慢性粒细胞白血病、慢性淋巴细胞白血病、毛细胞白血病。</p></div>
+<div class="mcard"><b class="t">骨髓增殖性疾病</b><p>慢性粒细胞白血病、真性红细胞增多症、原发性血小板增多症、骨髓纤维化、慢性嗜酸性粒细胞白血病等。</p></div>
+<div class="mcard"><b class="t">其他</b><p>病毒感染相关、遗传性疾病、骨髓转移瘤。</p></div>
+</div>
+</figure>
+</div>
+<div class="mod">
+<h2><span class="dot"></span>急性白血病：先认细胞，再数比例</h2>
+<p class="sub">"急性"指疾病进展快、病程短；现代定义看原始细胞比例</p>
+<figure class="figure" data-visual-id="blast-threshold" data-visual-relation="外周血或骨髓原始细胞≥20%即急性白血病；M3 异常早幼粒不论数量均可判断" data-visual-source="原始细胞大于等于20%……急性早幼粒白血病……异常早幼粒细胞无论多少都可以判断" data-visual-title="急性白血病的 20% 阈值与原始细胞" data-visual-type="阈值示意图">
+<div class="scrollx">
+<svg style="min-width:600px" viewBox="0 0 720 132">
+<text fill="var(--accent)" font-size="13" font-weight="800" text-anchor="middle" x="180" y="30">阈值 20%</text>
+<rect fill="var(--secondary-soft)" height="30" rx="15" width="600" x="60" y="56"></rect>
+<rect fill="none" height="30" rx="15" stroke="var(--border-strong)" width="600" x="60" y="56"></rect>
+<path d="M180 56 H645 A15 15 0 0 1 660 71 A15 15 0 0 1 645 86 H180 Z" fill="var(--accent-soft)" stroke="var(--accent)" stroke-width="1.2"></path>
+<line stroke="var(--accent)" stroke-width="3" x1="180" x2="180" y1="40" y2="102"></line>
+<text fill="var(--secondary)" font-size="11" font-weight="700" text-anchor="middle" x="120" y="76">＜20%</text>
+<text fill="var(--accent)" font-size="12.5" font-weight="700" text-anchor="middle" x="420" y="76">原始细胞 ≥20% → 判断急性白血病</text>
+<g stroke="var(--muted)" stroke-width="1.2"><line x1="60" x2="60" y1="94" y2="102"></line><line x1="180" x2="180" y1="94" y2="102"></line><line x1="360" x2="360" y1="94" y2="102"></line><line x1="660" x2="660" y1="94" y2="102"></line></g>
+<g fill="var(--muted)" font-size="11" text-anchor="middle">
+<text x="60" y="120">0%</text><text x="180" y="120">20%</text><text x="360" y="120">50%</text><text x="660" y="120">100%</text>
+</g>
+</svg>
+</div>
+<figcaption class="cap">外周血或骨髓中原始细胞 ≥20%（正常人骨髓原始细胞很少）；任一部位达到即可。M3 是例外。</figcaption>
+</figure>
+<div class="chips" style="margin-top:14px">
+<span class="chip">急粒：原始粒细胞 ≥20%</span>
+<span class="chip">急单：原始单核＋幼稚单核 ≥20%</span>
+<span class="chip">急淋：淋巴系原始细胞 ≥20%</span>
+<span class="chip risk">M3（急性早幼粒细胞白血病）：异常早幼粒细胞无论多少，均可判断</span>
+</div>
+<h3 class="inmod">判读两步</h3>
+<div class="grid2" data-grid="">
+<div class="mcard"><b class="t">第一步 · 认出原始细胞</b><p>体积大、核大、核质比大、核仁明显、胞质蓝、无颗粒。</p></div>
+<div class="mcard"><b class="t">第二步 · 看比例</b><p>原始细胞 ≥20% 即判断急性白血病；若骨髓里全是这种细胞，更要判断。</p></div>
+</div>
+<div class="insight">
+<span class="tag2">判读逻辑</span>
+<span>先定性（认细胞）、再定量（数比例）；唯一不看比例的例外是 M3。</span>
+</div>
+</div>
+<div class="mod">
+<h2><span class="dot"></span>FAB 形态学分型 M0–M7</h2>
+<p class="sub">纯形态学分型</p>
+<figure class="figure" data-visual-id="fab-classification" data-visual-relation="FAB 纯形态学分型 M0–M7；完整分型还需免疫、遗传、分子，形态学是基础" data-visual-source="按照形态学分型，FAB体系纯形态学分型分成M0……M7……形态学分析是基础" data-visual-title="FAB 形态学分型 M0–M7" data-visual-type="分型网格图">
+<div class="fab-grid" data-grid="" data-keep-columns="">
+<div class="fab"><b>M0</b><span>急性未分化性髓细胞白血病</span></div>
+<div class="fab"><b>M1</b><span>急性粒细胞白血病 · 未分化型</span></div>
+<div class="fab"><b>M2</b><span>急性粒细胞白血病 · 部分分化型</span></div>
+<div class="fab"><b>M3</b><span>急性早幼粒细胞白血病</span><i>无论数量可判</i></div>
+<div class="fab"><b>M4</b><span>急性粒单核细胞白血病</span></div>
+<div class="fab"><b>M5</b><span>急性单核细胞白血病</span></div>
+<div class="fab"><b>M6</b><span>红白血病（红系白血病）</span><i>极少见</i></div>
+<div class="fab"><b>M7</b><span>巨核细胞白血病</span><i>比较少见</i></div>
+</div>
+</figure>
+<div class="chips">
+<span class="chip">急性白血病两大类：髓系（急髓）· 淋系（急淋）</span>
+<span class="chip">急淋按免疫分型分 T 或 B 型</span>
+</div>
+<p class="cap" style="margin-top:10px">完整分型还要加做<b>分子生物学、免疫、遗传学</b>分析——形态学分析是基础。</p>
+</div>
+<div class="mod">
+<h2><span class="dot"></span>重点自测：点击翻卡<span class="badge alt">交互</span></h2>
+<figure class="figure" data-visual-id="quiz-cards" data-visual-relation="点击卡片展开答案，覆盖20%阈值、NAP标本、POX意义、铁染色、NSE抑制与骨髓特有细胞" data-visual-source="有一些重点呢，可以做成一种题目对答的方式……用户点击之后展示出来答案" data-visual-title="重点自测：点击翻卡" data-visual-type="交互自测翻卡">
+<div class="qgrid" data-grid="">
+<div aria-expanded="false" class="qcard" role="button" tabindex="0">
+<div class="q-head"><span class="q-no">1</span><span class="q-type">选择</span></div>
+<p class="q-text">外周血或骨髓中原始细胞达到多少，即支持急性白血病？</p>
+<div class="q-opts"><span class="opt">≥10%</span><span class="opt right">≥20%</span><span class="opt">≥30%</span><span class="opt">不看比例</span></div>
+<div class="q-ans"><b>≥20%</b>——例外：M3 的异常早幼粒细胞无论多少均可判断。</div>
+</div>
+<div aria-expanded="false" class="qcard" role="button" tabindex="0">
+<div class="q-head"><span class="q-no">2</span><span class="q-type">选择</span></div>
+<p class="q-text">NAP 染色应选用哪种标本？</p>
+<div class="q-opts"><span class="opt">骨髓片</span><span class="opt right">外周血片</span><span class="opt">两者均可</span></div>
+<div class="q-ans"><b>外周血（手指血）片</b>——它染的是成熟中性粒细胞内的碱性磷酸酶，血片中这类细胞多。</div>
+</div>
+<div aria-expanded="false" class="qcard" role="button" tabindex="0">
+<div class="q-head"><span class="q-no">3</span><span class="q-type">选择</span></div>
+<p class="q-text">判断急性白血病细胞类型的首选、最重要染色是？</p>
+<div class="q-opts"><span class="opt right">POX</span><span class="opt">PAS</span><span class="opt">铁染色</span></div>
+<div class="q-ans"><b>POX（髓过氧化物酶）</b>——急粒、急单大多阳性；急淋阳性率＜3%。</div>
+</div>
+<div aria-expanded="false" class="qcard" role="button" tabindex="0">
+<div class="q-head"><span class="q-no">4</span><span class="q-type">填空</span></div>
+<p class="q-text">缺铁性贫血的铁染色：外铁＿＿＿＿，内铁＿＿＿＿。</p>
+<div class="q-ans"><b>外铁消失，内铁减少</b>。</div>
+</div>
+<div aria-expanded="false" class="qcard" role="button" tabindex="0">
+<div class="q-head"><span class="q-no">5</span><span class="q-type">填空</span></div>
+<p class="q-text">单核细胞 NSE 阳性最强，且可被＿＿＿＿抑制。</p>
+<div class="q-ans"><b>氟化钠（NaF）</b>。</div>
+</div>
+<div aria-expanded="false" class="qcard" role="button" tabindex="0">
+<div class="q-head"><span class="q-no">6</span><span class="q-type">填空</span></div>
+<p class="q-text">正常外周血中没有、属骨髓特有的两种细胞：＿＿＿与＿＿＿。</p>
+<div class="q-ans"><b>浆细胞</b>与<b>巨核细胞</b>——骨髓血屏障只选择性释放成熟细胞。</div>
+</div>
+</div>
+<p class="q-hint">点击卡片查看答案，再点一次收起。</p>
+</figure>
+</div>
+</section>
+</div>
+<template id="share-cover"><svg height="512" viewBox="0 0 512 512" width="512" xmlns="http://www.w3.org/2000/svg">
+<rect fill="#f7f4f1" height="512" width="512"></rect>
+<circle cx="256" cy="256" fill="#fdf8f5" r="204" stroke="#9c2f3f" stroke-width="10"></circle>
+<circle cx="176" cy="176" fill="#d96a5f" r="58"></circle><circle cx="176" cy="176" fill="#eaa398" r="22"></circle>
+<circle cx="330" cy="150" fill="#d96a5f" r="40"></circle><circle cx="330" cy="150" fill="#eaa398" r="16"></circle>
+<circle cx="256" cy="308" fill="#7d84c4" r="82"></circle>
+<circle cx="242" cy="308" fill="#cdd2ec" r="46"></circle>
+<circle cx="236" cy="308" fill="#5c4183" r="34"></circle>
+<circle cx="222" cy="292" fill="#3a2757" r="6"></circle><circle cx="248" cy="316" fill="#3a2757" r="5.5"></circle>
+<circle cx="308" cy="268" fill="#f1eee6" r="8" stroke="#8a7f92" stroke-width="2.5"></circle>
+<ellipse cx="150" cy="330" fill="#8a6ea0" rx="20" ry="13" transform="rotate(24 150 330)"></ellipse>
+<ellipse cx="368" cy="332" fill="#8a6ea0" rx="16" ry="10" transform="rotate(-18 368 332)"></ellipse>
+<circle cx="404" cy="216" fill="#d96a5f" r="34"></circle><circle cx="404" cy="216" fill="#eaa398" r="13"></circle>
+<circle cx="120" cy="252" fill="#d96a5f" r="26"></circle><circle cx="120" cy="252" fill="#eaa398" r="10"></circle>
+</svg></template>
+<script>
+(function(){
+  // 通用标签页
+  document.querySelectorAll('.tabbar').forEach(function(bar){
+    bar.addEventListener('click',function(e){
+      var btn=e.target.closest('button[data-tab]');if(!btn)return;
+      var mod=btn.closest('.mod');
+      bar.querySelectorAll('button').forEach(function(b){b.classList.toggle('act',b===btn);b.setAttribute('aria-selected',b===btn?'true':'false');});
+      mod.querySelectorAll('.tabpanel').forEach(function(p){p.classList.toggle('show',p.dataset.panel===btn.dataset.tab);});
+    });
+  });
+  // 自测翻卡
+  document.querySelectorAll('.qcard').forEach(function(c){
+    var tog=function(){var o=c.classList.toggle('open');c.setAttribute('aria-expanded',o?'true':'false');};
+    c.addEventListener('click',tog);
+    c.addEventListener('keydown',function(e){if(e.key==='Enter'||e.key===' '){e.preventDefault();tog();}});
+  });
+  // 造血干细胞分化树
+  (function(){
+    var svg=document.getElementById('hscTree');if(!svg)return;
+    var box=document.getElementById('hscInfo'),ttl=document.getElementById('hscInfoT'),txt=document.getElementById('hscInfoB');
+    var PARENT={hsc:'embryo',ly:'hsc',my:'hsc',t:'ly',b:'ly',plasma:'b',ery:'my',meg:'my',gm:'my',eb:'my',gran:'gm',mono:'gm'};
+    var NOTES={
+      embryo:['胚胎干细胞（全能）','所有造血细胞的源头。'],
+      hsc:['造血干细胞','所有血细胞都来自造血干细胞；分为髓系与淋系两支。'],
+      ly:['淋系','向 T 细胞与 B 细胞分化。'],
+      my:['髓系','包括红系、粒单祖细胞、巨核系与嗜酸·嗜碱祖细胞。'],
+      t:['T 细胞','形态学上 T、B 分不出来，有的书放在一起讲；二者同源而形态学特征不同。'],
+      b:['B 细胞','被激活后分化为浆细胞；形态学上与 T 细胞区分不了。'],
+      plasma:['浆细胞','B 细胞激活 → 原始 → 幼稚 → 成熟浆细胞；属淋系。'],
+      ery:['红系','原始→早幼→中幼→晚幼→红细胞；胞体缩小最明显，全程无颗粒，最终核消失。'],
+      meg:['巨核系','多倍体大细胞，胞质脱落形成血小板；骨髓特有，正常外周血没有。'],
+      eb:['嗜酸 · 嗜碱祖细胞','原始阶段与中性粒无法区分；中幼阶段出现各自特异性颗粒后才能辨认。'],
+      gm:['粒单祖细胞','再往下分化为粒细胞系与单核细胞系。'],
+      gran:['粒系','中幼阶段出现特异性颗粒，分中性、嗜酸、嗜碱三个方向；一种细胞只有一种特异性颗粒。'],
+      mono:['单核系','与粒系同出粒单祖细胞；胞体大、常不规则，染色质疏松、粉尘样颗粒。']
+    };
+    function reset(){
+      svg.querySelectorAll('.node').forEach(function(n){n.classList.remove('on','off');});
+      svg.querySelectorAll('.edge').forEach(function(e){e.classList.remove('on');});
+      ttl.textContent='点击任意节点';txt.textContent='——高亮它在分化路径中的位置，并显示该系要点。';
+      box.dataset.cur='';
+    }
+    function show(id){
+      var chain=[id],c=PARENT[id];
+      while(c){chain.push(c);c=PARENT[c];}
+      var set={};chain.forEach(function(x){set[x]=1;});
+      svg.querySelectorAll('.node').forEach(function(n){var has=!!set[n.dataset.id];n.classList.toggle('on',has);n.classList.toggle('off',!has);});
+      svg.querySelectorAll('.edge').forEach(function(ed){ed.classList.toggle('on',!!set[ed.dataset.from]&&!!set[ed.dataset.to]);});
+      ttl.textContent=NOTES[id][0];txt.textContent='：'+NOTES[id][1];
+      box.dataset.cur=id;
+    }
+    svg.addEventListener('click',function(e){
+      var g=e.target.closest('.node');if(!g)return;
+      var id=g.dataset.id;
+      if(box.dataset.cur===id){reset();return;}
+      show(id);
+    });
+    document.getElementById('hscReset').addEventListener('click',reset);
+  })();
+  // 成熟规律演示
+  (function(){
+    var NR='#6f4e97',CH='#4a3169',NOL='#36204e',AZ='#7c4380',SP='#c9aecb';
+    var MAT={
+      gran:[
+        {name:'原始粒细胞',cap:'胞体最大；核大、核质比大；核仁清晰；染色质细颗粒状；胞质深蓝、无颗粒。',cyto:'#5b64b2',cellR:80,nucR:56,shape:'round',noli:3,chrom:'fine',gran:'none'},
+        {name:'早幼粒细胞',cap:'出现非特异性颗粒（A颗粒）；核仁仍可见；染色质开始变粗。',cyto:'#6a72ba',cellR:77,nucR:52,shape:'round',noli:2,chrom:'coarse',gran:'azuro'},
+        {name:'中幼粒细胞',cap:'特异性颗粒出现（示例为中性方向），与A颗粒并存；核仁消失；染色质变粗。',cyto:'#a3aecf',cellR:66,nucR:42,shape:'round',noli:0,chrom:'coarse',gran:'both'},
+        {name:'晚幼粒细胞',cap:'核呈肾形；染色质块状致密；以特异性颗粒为主，胞质转淡。',cyto:'#dcc3cb',cellR:57,nucR:31,shape:'kidney',noli:0,chrom:'clump',gran:'spec'},
+        {name:'杆状核粒细胞',cap:'核弯曲成杆状；胞质接近成熟粉红。',cyto:'#e6d1d6',cellR:51,nucR:26,shape:'rod',noli:0,chrom:'clump',gran:'spec'},
+        {name:'分叶核粒细胞',cap:'核分叶；体积最小，胞质粉红，染色质致密成块。',cyto:'#ead9dc',cellR:47,nucR:24,shape:'lobed',noli:0,chrom:'clump',gran:'spec'}
+      ],
+      ery:[
+        {name:'原始红细胞',cap:'油墨样深蓝胞质；核仁清晰；染色质细颗粒。',cyto:'#4a55a5',cellR:80,nucR:56,shape:'round',noli:3,chrom:'fine',gran:'none'},
+        {name:'早幼红细胞',cap:'胞质仍深蓝；染色质变粗；核仍圆形、居中。',cyto:'#5560ae',cellR:74,nucR:52,shape:'round',noli:2,chrom:'coarse',gran:'none'},
+        {name:'中幼红细胞',cap:'开始合成血红蛋白——胞质转灰蓝/灰红；核仁消失；染色质成块。',cyto:'#a89fb4',cellR:62,nucR:42,shape:'round',noli:0,chrom:'clump',gran:'none'},
+        {name:'晚幼红细胞',cap:'胞质灰红；核致密缩小，仍为圆形。',cyto:'#cf9d94',cellR:54,nucR:25,shape:'round',noli:0,chrom:'clump',gran:'none'},
+        {name:'红细胞',cap:'核消失；胞质红色、中央淡染——从此进入外周血。',cyto:'#e0857a',cellR:46,shape:'rbc'}
+      ]
+    };
+    var line='gran',idx=0;
+    var cellEl=document.getElementById('matCell'),nameEl=document.getElementById('matName'),capEl=document.getElementById('matCap'),stepper=document.getElementById('matStepper'),seg=document.getElementById('matSeg');
+    function rng(seed){var s=seed>>>0||7;return function(){s=(s*1664525+1013904223)>>>0;return s/4294967296;};}
+    function dots(seed,n,r0,r1,size,color,cx,cy){
+      var r=rng(seed),o='';
+      for(var i=0;i<n;i++){var a=r()*6.2832,d=r0+(r1-r0)*r();o+='<circle cx="'+(cx+Math.cos(a)*d).toFixed(1)+'" cy="'+(cy+Math.sin(a)*d).toFixed(1)+'" r="'+size+'" fill="'+color+'" opacity="'+(0.7+0.3*r()).toFixed(2)+'"/>';}
+      return o;
+    }
+    function chroma(st,cx,cy){
+      var map={fine:[14,1.6,.22],coarse:[9,2.7,.38],clump:[6,4.6,.5]};
+      var m=map[st.chrom];if(!m)return '';
+      var r=rng(99),o='';
+      for(var i=0;i<m[0];i++){var a=r()*6.2832,d=r()*(st.nucR-6);o+='<circle cx="'+(cx+Math.cos(a)*d).toFixed(1)+'" cy="'+(cy+Math.sin(a)*d).toFixed(1)+'" r="'+m[1]+'" fill="'+CH+'" opacity="'+m[2]+'"/>';}
+      return o;
+    }
+    function nuc(st,cx,cy){
+      var r=st.nucR;
+      if(st.shape==='round')return '<circle cx="'+cx+'" cy="'+cy+'" r="'+r+'" fill="'+NR+'"/>';
+      if(st.shape==='kidney')return '<circle cx="'+cx+'" cy="'+cy+'" r="'+r+'" fill="'+NR+'"/><circle cx="'+(cx+r*0.85).toFixed(1)+'" cy="'+cy+'" r="'+(r*0.62).toFixed(1)+'" fill="'+st.cyto+'"/>';
+      if(st.shape==='rod')return '<g transform="rotate(-30 '+cx+' '+cy+')"><rect x="'+(cx-r)+'" y="'+(cy-r*0.42)+'" width="'+(r*2)+'" height="'+(r*0.84)+'" rx="'+(r*0.42)+'" fill="'+NR+'"/></g>';
+      if(st.shape==='lobed'){var s=r*0.62;return '<g fill="'+NR+'"><circle cx="'+(cx-r*0.55).toFixed(1)+'" cy="'+(cy-r*0.18).toFixed(1)+'" r="'+s.toFixed(1)+'"/><circle cx="'+(cx+r*0.5).toFixed(1)+'" cy="'+(cy-r*0.12).toFixed(1)+'" r="'+s.toFixed(1)+'"/><circle cx="'+cx+'" cy="'+(cy+r*0.42).toFixed(1)+'" r="'+(s*0.9).toFixed(1)+'"/></g>';}
+      return '';
+    }
+    function noli(st,cx,cy){
+      if(!st.noli)return '';
+      var o='';
+      for(var i=0;i<st.noli;i++){var a=(i/st.noli)*6.2832+0.6;o+='<circle cx="'+(cx+Math.cos(a)*st.nucR*0.5).toFixed(1)+'" cy="'+(cy+Math.sin(a)*st.nucR*0.5).toFixed(1)+'" r="3.4" fill="'+NOL+'"/>';}
+      return o;
+    }
+    function render(){
+      var st=MAT[line][idx],cx=130,cy=130,s;
+      s='<circle cx="'+cx+'" cy="'+cy+'" r="'+st.cellR+'" fill="'+st.cyto+'" stroke="var(--slide-line)" stroke-width="1.5"/>';
+      if(st.gran==='azuro'||st.gran==='both')s+=dots(11,8,st.nucR+9,st.cellR-8,3.4,AZ,cx,cy);
+      if(st.gran==='spec'||st.gran==='both')s+=dots(29,18,st.nucR+7,st.cellR-6,1.9,SP,cx,cy);
+      if(st.shape==='rbc'){s+='<circle cx="'+cx+'" cy="'+cy+'" r="'+(st.cellR*0.42).toFixed(1)+'" fill="#f4bdb4" opacity="0.8"/>';}
+      else{
+        s+=nuc(st,cx,cy);
+        if(st.shape==='round'||st.shape==='kidney'){s+=chroma(st,st.shape==='kidney'?cx-st.nucR*0.12:cx,cy);s+=noli(st,cx,cy);}
+      }
+      cellEl.innerHTML=s;
+      nameEl.textContent=st.name;capEl.textContent=st.cap;
+      stepper.querySelectorAll('button').forEach(function(b,i){b.classList.toggle('act',i===idx);});
+    }
+    function buildStepper(){
+      stepper.innerHTML=MAT[line].map(function(s,i){return '<button type="button" class="stbtn'+(i===idx?' act':'')+'" data-i="'+i+'">'+s.name+'</button>';}).join('');
+    }
+    stepper.addEventListener('click',function(e){
+      var b=e.target.closest('button');if(!b)return;
+      idx=+b.dataset.i;render();
+    });
+    seg.addEventListener('click',function(e){
+      var b=e.target.closest('button');if(!b||b.dataset.line===line)return;
+      line=b.dataset.line;idx=0;
+      seg.querySelectorAll('button').forEach(function(x){x.classList.toggle('act',x===b);});
+      buildStepper();render();
+    });
+    buildStepper();render();
+  })();
+  // NAP 计分演示
+  (function(){
+    var grid=document.getElementById('napGrid');if(!grid)return;
+    var SYM=['–','+','++','+++'];
+    var grades=Array(20).fill(0);
+    function paint(){
+      Array.prototype.forEach.call(grid.children,function(b,i){
+        b.className='napc g'+grades[i];b.textContent=SYM[grades[i]];
+      });
+      var pos=grades.filter(function(g){return g>0;}).length;
+      var sc=grades.reduce(function(a,b){return a+b;},0);
+      document.getElementById('napPos').textContent=Math.round(pos/20*100)+'%';
+      document.getElementById('napPosN').textContent='阳性 '+pos+'/20';
+      document.getElementById('napScore').textContent=sc;
+    }
+    for(var i=0;i<20;i++){
+      (function(i){
+        var b=document.createElement('button');
+        b.type='button';b.className='napc g0';b.textContent='–';
+        b.setAttribute('aria-label','第'+(i+1)+'个细胞，点击切换阳性强度');
+        b.addEventListener('click',function(){grades[i]=(grades[i]+1)%4;paint();});
+        grid.appendChild(b);
+      })(i);
+    }
+    document.getElementById('napReset').addEventListener('click',function(){grades=Array(20).fill(0);paint();});
+    paint();
+  })();
+})();
+</script>
+
+</body></html>

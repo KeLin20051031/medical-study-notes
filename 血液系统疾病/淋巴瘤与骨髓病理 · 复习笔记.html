@@ -1,0 +1,1081 @@
+<!DOCTYPE html><html lang="zh-CN" data-recap-state="ok"><head><script>(function (measureRoot) {
+  var RESIZE = 'voice-recorder:resize';
+  var MEASURE = 'voice-recorder:measure';
+  var SCROLL = 'voice-recorder:scroll';
+  var STATE_ATTRIBUTE = 'data-recap-state';
+  var DEFAULT_STATE = 'ok';
+  var MEASURE_FALLBACK_DELAY = 120;
+  var pending = false;
+  var pendingTimer = null;
+  var lastHeight = 0;
+  var lastBackgroundColor;
+  var lastViewportHeight = window.innerHeight;
+  var expanding = 0;
+  var raf = window.requestAnimationFrame
+    || window.webkitRequestAnimationFrame
+    || function (callback) { return setTimeout(callback, 16); };
+
+  function readState() {
+    try {
+      return document.documentElement.getAttribute(STATE_ATTRIBUTE) || DEFAULT_STATE;
+    } catch (error) {
+      return DEFAULT_STATE;
+    }
+  }
+
+  function isBlankColor(color) {
+    return !color || color === 'transparent' || /^rgba\([^)]*,\s*0\s*\)$/.test(color);
+  }
+
+  function readBackgroundColor() {
+    try {
+      var elements = [document.body, document.documentElement];
+      for (var i = 0; i < elements.length; i += 1) {
+        if (!elements[i]) continue;
+        var color = getComputedStyle(elements[i]).backgroundColor;
+        if (isBlankColor(color)) continue;
+        // 半透明色无法直接作为外层底色，交给现有主题默认色兜底。
+        if (/^rgba\(/.test(color) && !/,\s*1\s*\)$/.test(color)) return '';
+        return color;
+      }
+    } catch (error) {
+      // 取色失败不影响高度同步。
+    }
+    return '';
+  }
+
+  function measure() {
+    pending = false;
+    if (pendingTimer) {
+      clearTimeout(pendingTimer);
+      pendingTimer = null;
+    }
+    var body = document.body;
+    if (!body) return;
+    var style = getComputedStyle(body);
+    var height = Math.ceil(Math.max(body.scrollHeight, body.offsetHeight)
+      + (parseFloat(style.marginTop) || 0) + (parseFloat(style.marginBottom) || 0));
+    // 纪要只量 body。html 的百分比高度会跟随 iframe，叠加内边距后会反复撑高。
+    if (measureRoot) {
+      // 图文网页还要包含折叠到 body 外的首尾边距和小数像素。
+      var root = document.documentElement;
+      var rootHeight = root.getBoundingClientRect ? root.getBoundingClientRect().height : root.offsetHeight;
+      height = Math.max(height, Math.ceil(rootHeight || 0));
+      // 例如 100vh 封面后还有正文，iframe 每次扩高都会让封面再变高。
+      var resizedByParent = window.innerHeight !== lastViewportHeight && window.innerHeight === lastHeight;
+      lastViewportHeight = window.innerHeight;
+      expanding = resizedByParent && height > lastHeight ? expanding + 1 : 0;
+    }
+    var backgroundColor = readBackgroundColor();
+    if (height <= 0 || (height === lastHeight && backgroundColor === lastBackgroundColor)) return;
+    lastHeight = height;
+    lastBackgroundColor = backgroundColor;
+    var layout = {
+      type: RESIZE,
+      height: height,
+      backgroundColor: backgroundColor,
+      state: readState(),
+    };
+    if (expanding >= 2) layout.useViewportHeight = true;
+    window.parent.postMessage(layout, '*');
+  }
+
+  function reportHeight() {
+    if (pending) return;
+    pending = true;
+    // rAF 在后台标签或被节流时可能长期不触发，用定时器兜底解锁，避免闩锁永久卡住。
+    pendingTimer = setTimeout(measure, MEASURE_FALLBACK_DELAY);
+    raf(measure);
+  }
+
+  window.addEventListener('message', function (event) {
+    if (event.source !== window.parent || !event.data || event.data.type !== MEASURE) return;
+    lastHeight = 0;
+    reportHeight();
+  });
+
+  function scrollToAnchor(hash) {
+    if (window.parent === window || !hash || hash.charAt(0) !== '#') return;
+    // 保留原生导航，直接读取浏览器选中的目标；ID 编码、旧式 name 和 :target 语义均由浏览器处理。
+    var target = document.querySelector(':target');
+    if (!target) {
+      var name = hash.slice(1);
+      try { name = decodeURIComponent(name); } catch (error) { /* 保留非标准编码的 ID。 */ }
+      if (name && name.toLowerCase() !== 'top') return;
+    }
+    if (target && !target.getClientRects().length) return;
+    // :target 或正文 hashchange 处理可能展开内容，先同步高度，避免父页按旧高度截断坐标。
+    measure();
+    // 使用正文文档坐标：原生导航可能先滚动旧尺寸的 iframe，全文扩高后内部滚动会归零。
+    var top = target ? target.getBoundingClientRect().top + (window.pageYOffset || 0) : 0;
+    if (target) top -= parseFloat(getComputedStyle(target).scrollMarginTop) || 0;
+    if (!isFinite(top)) return;
+    window.parent.postMessage({ type: SCROLL, top: Math.max(0, top) }, '*');
+  }
+
+  if (document.addEventListener) {
+    document.addEventListener('click', function (event) {
+      if (event.defaultPrevented || event.button !== 0
+        || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+      var link = event.target;
+      while (link && (!link.tagName || link.tagName.toLowerCase() !== 'a')) link = link.parentNode;
+      if (!link || window.parent === window) return;
+      var previousURL = window.location.href;
+      // 捕获阶段只观察。等正文的 document/window 委托及默认动作完成后再检查是否被取消。
+      setTimeout(function () {
+        if (event.defaultPrevented || window.location.href !== previousURL || link.hasAttribute('download')) return;
+        var base = document.querySelector('base[target]');
+        var target = link.getAttribute('target') || (base && base.getAttribute('target'));
+        if (target && target.toLowerCase() !== '_self') return;
+        var href = link.href;
+        if (typeof href !== 'string' || href !== previousURL) return;
+        var separator = href.indexOf('#');
+        // 只补同一 URL 的重复点击；新的 fragment 由原生导航和 hashchange 处理。
+        if (separator >= 0) scrollToAnchor(href.slice(separator));
+      }, 0);
+    }, true);
+  }
+  window.addEventListener('hashchange', function () {
+    var href = window.location.href;
+    setTimeout(function () {
+      if (window.location.href !== href) return;
+      var separator = href.indexOf('#');
+      // location.hash 无法区分没有 fragment 和空 #；前者保留浏览器的历史位置恢复。
+      if (separator >= 0) scrollToAnchor(href.slice(separator));
+    }, 0);
+  });
+
+  function watchImages() {
+    var images = document.images || [];
+    for (var i = 0; i < images.length; i += 1) {
+      if (images[i].complete || !images[i].addEventListener) continue;
+      images[i].addEventListener('load', reportHeight);
+      images[i].addEventListener('error', reportHeight);
+    }
+  }
+
+  function observe() {
+    if (window.ResizeObserver) {
+      var sizeObserver = new ResizeObserver(reportHeight);
+      sizeObserver.observe(document.documentElement);
+      if (document.body) sizeObserver.observe(document.body);
+    }
+    if (window.MutationObserver) {
+      // 子树变化也要观察：未标注宽高的图片和异步样式都会改变正文高度。
+      new MutationObserver(reportHeight).observe(document.documentElement, {
+        attributes: true,
+        attributeFilter: ['class', 'style', 'data-theme'],
+        childList: true,
+        subtree: true,
+      });
+    }
+    if (window.matchMedia) {
+      var theme = window.matchMedia('(prefers-color-scheme: dark)');
+      if (theme.addEventListener) theme.addEventListener('change', reportHeight);
+      else if (theme.addListener) theme.addListener(reportHeight);
+    }
+    watchImages();
+    reportHeight();
+    if (document.fonts && document.fonts.ready && document.fonts.ready.then) {
+      document.fonts.ready.then(reportHeight);
+    }
+  }
+
+  if (document.readyState === 'loading' && document.addEventListener) {
+    document.addEventListener('DOMContentLoaded', observe);
+  } else {
+    observe();
+  }
+  window.addEventListener('load', reportHeight);
+  window.addEventListener('resize', reportHeight);
+})(false);</script>
+<meta charset="utf-8">
+<meta content="width=device-width, initial-scale=1" name="viewport">
+<meta content="substantive" name="content-status">
+<meta content="doc" name="artifact-kind">
+<title>淋巴瘤与骨髓病理 · 复习笔记</title>
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+:root{
+  color-scheme:light dark;
+  --page-bg:#edf3f6;
+  --surface:#ffffff;
+  --surface-2:#f2f7fa;
+  --text:#152630;
+  --muted:#5b6e78;
+  --accent:#0e7490;
+  --accent-contrast:#ffffff;
+  --accent-soft:#dceff4;
+  --border:#d7e2e8;
+  --pos:#0c7d5a;--pos-soft:#def0e8;
+  --neg:#ab4550;--neg-soft:#f6e7e8;
+  --warn:#8f6210;--warn-soft:#f7eeda;
+  --fig-b:#0e7490;--fig-b-soft:#d8ecf2;--fig-gc:#f2fafc;
+  --fig-t:#bd5a22;
+  --fig-m-soft:#e9e4da;--fig-m-line:#9c8a74;
+  --sky-bg:#123843;--sky-cell:#8fd0de;--sky-star:#f2fafb;--sky-ring:#7ec8d6;--sky-pole:#eaf7f9;
+  --font:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif;
+  --mono:ui-monospace,"SF Mono",Menlo,Consolas,monospace;
+}
+@media (prefers-color-scheme:dark){
+  :root{
+    --page-bg:#0d1518;
+    --surface:#152126;
+    --surface-2:#1a2a31;
+    --text:#e6eef1;
+    --muted:#94a8b1;
+    --accent:#5bc9dd;
+    --accent-contrast:#06222a;
+    --accent-soft:#10333d;
+    --border:#273a42;
+    --pos:#4ec69b;--pos-soft:#0f2f27;
+    --neg:#e08b90;--neg-soft:#3a2023;
+    --warn:#d9a44a;--warn-soft:#32290f;
+    --fig-b:#5bc9dd;--fig-b-soft:#123a44;--fig-gc:#0e2f38;
+    --fig-t:#e59a6b;
+    --fig-m-soft:#252e35;--fig-m-line:#6d8290;
+    --sky-bg:#0a2933;--sky-cell:#7fc4d4;--sky-star:#eef7f9;--sky-ring:#4da9ba;--sky-pole:#2a4b55;
+  }
+}
+html{scroll-behavior:smooth}
+html,body{background-color:var(--page-bg)}
+body{font-family:var(--font);color:var(--text);line-height:1.72;font-size:15.5px;-webkit-font-smoothing:antialiased}
+.wrap{max-width:830px;margin:0 auto;padding:0 18px}
+/* hero */
+.hero{padding:42px 0 20px}
+.kick{font-size:12px;font-weight:700;letter-spacing:3px;color:var(--accent);margin-bottom:8px}
+h1{font-size:clamp(25px,5.4vw,33px);font-weight:800;letter-spacing:.5px;line-height:1.32}
+.lede{margin-top:10px;color:var(--muted);font-size:14.5px;max-width:680px}
+.lede b{color:var(--text)}
+.exam-strip{margin-top:18px;background:var(--surface);border:1px solid var(--border);border-left:4px solid var(--accent);border-radius:12px;padding:13px 15px}
+.exam-strip>b{font-size:13.5px}
+.exam{display:grid;grid-template-columns:repeat(4,1fr);gap:8px;margin-top:10px}
+@media(max-width:640px){.exam{grid-template-columns:1fr 1fr}}
+.exam-i{border:1px solid var(--border);background:var(--surface-2);border-radius:9px;padding:8px 11px;font-size:12.5px;line-height:1.5}
+.exam-i b{display:block;color:var(--accent);font-size:12.5px}
+/* nav */
+.nav{position:sticky;top:0;z-index:40;background:rgba(237,243,246,.86);backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px);border-bottom:1px solid var(--border)}
+@media (prefers-color-scheme:dark){.nav{background:rgba(13,21,24,.86)}}
+.nav-in{display:flex;gap:8px;overflow-x:auto;padding:9px 18px;max-width:830px;margin:0 auto;scrollbar-width:none}
+.nav-in::-webkit-scrollbar{display:none}
+.nav-chip{flex:none;font-size:13px;padding:5px 13px;border-radius:999px;border:1px solid var(--border);background:var(--surface);color:var(--muted);text-decoration:none;font-weight:500;transition:.15s}
+.nav-chip.active{background:var(--accent);border-color:var(--accent);color:var(--accent-contrast)}
+/* part & module */
+.part{margin-top:38px;scroll-margin-top:66px}
+.part-head{display:flex;align-items:baseline;gap:11px;padding-bottom:9px;border-bottom:2px solid var(--border);margin-bottom:16px}
+.part-head .pn{font-size:26px;font-weight:800;color:var(--accent);font-family:var(--mono);line-height:1}
+.part-head h2{font-size:19px;font-weight:700}
+.m{background:var(--surface);border:1px solid var(--border);border-radius:14px;padding:18px;margin:14px 0;scroll-margin-top:70px}
+.m h3{font-size:16.5px;font-weight:700;margin-bottom:9px;display:flex;align-items:center;gap:9px;flex-wrap:wrap;line-height:1.5}
+.m p{margin:7px 0}
+.m p b,.fld b,.mm-c h4{font-weight:600}
+.tag{flex:none;font-size:11px;font-weight:600;padding:2px 9px;border-radius:999px;letter-spacing:.5px}
+.tag-e{background:var(--accent-soft);color:var(--accent)}
+.tag-w{background:var(--warn-soft);color:var(--warn)}
+.note{font-size:13px;color:var(--muted)}
+.pitline{margin-top:10px;padding:9px 13px;background:var(--warn-soft);border-radius:9px;font-size:13.5px}
+.insight{margin-top:13px;padding:9px 13px;border-left:3px solid var(--accent);background:var(--accent-soft);border-radius:0 9px 9px 0;font-size:13.5px;line-height:1.65}
+.insight b{color:var(--accent);font-weight:700;margin-right:5px}
+/* markers */
+.mk,.mkp,.mkn{font-family:var(--mono);font-size:.85em;font-weight:600;padding:1px 6px;border-radius:5px;white-space:nowrap;display:inline-block;margin:1px 1px}
+.mk{background:var(--accent-soft);color:var(--accent)}
+.mkp{background:var(--pos-soft);color:var(--pos)}
+.mkn{background:var(--neg-soft);color:var(--neg)}
+.gene{font-family:var(--mono);font-weight:600;color:var(--accent);font-size:.92em}
+/* figure */
+figure{margin:12px 0}
+.fig{background:var(--surface-2);border:1px solid var(--border);border-radius:12px;padding:14px}
+figcaption{font-size:12.5px;color:var(--muted);margin-top:9px;line-height:1.65}
+figcaption b{color:var(--text)}
+.legend{display:flex;flex-wrap:wrap;gap:5px 15px;margin-bottom:6px}
+.legend i{display:inline-block;width:9px;height:9px;border-radius:3px;margin-right:5px}
+/* tables */
+.tscroll{overflow-x:auto;border:1px solid var(--border);border-radius:10px;background:var(--surface);-webkit-overflow-scrolling:touch}
+table{width:100%;border-collapse:collapse;font-size:13px;min-width:600px}
+th{text-align:left;font-size:12px;font-weight:700;color:var(--muted);background:var(--surface-2);padding:8px 11px;border-bottom:1px solid var(--border);white-space:nowrap}
+td{padding:8px 11px;border-bottom:1px solid var(--border);vertical-align:top;line-height:1.62}
+tr:last-child td{border-bottom:0}
+tr.grp td{background:var(--accent-soft);color:var(--accent);font-weight:700;font-size:11.5px;letter-spacing:2px;padding:5px 11px}
+/* field rows */
+.fld{display:flex;gap:9px;margin:8px 0;font-size:14px}
+.fld>b{flex:none;min-width:40px;color:var(--accent);font-size:12.5px;font-weight:700;padding-top:2px}
+.fld>div{flex:1;min-width:0}
+/* generic mini cards */
+.mm-c{border:1px solid var(--border);border-radius:10px;padding:11px 13px;font-size:13.5px;background:var(--surface)}
+.mm-c h4{font-size:13.5px;margin-bottom:4px;font-weight:700}
+.mm-c.hot{border-left:3px solid var(--accent)}
+.mm-c.pitb{border-left:3px solid var(--warn)}
+.duo2{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:10px}
+@media(max-width:640px){.duo2{grid-template-columns:1fr}}
+/* mismatch */
+.mm{display:grid;grid-template-columns:1fr auto 1fr;gap:10px;align-items:stretch}
+@media(max-width:640px){.mm{grid-template-columns:1fr}}
+.mm-mid{display:flex;align-items:center;justify-content:center;color:var(--warn);font-weight:700;font-size:19px}
+@media(max-width:640px){.mm-mid{transform:rotate(90deg)}}
+/* pairs */
+.pairs{display:flex;flex-wrap:wrap;gap:8px}
+.pair{border:1px dashed var(--border);border-radius:999px;padding:4px 13px;font-size:12.5px;color:var(--muted);background:var(--surface)}
+.pair b{color:var(--text);font-weight:600}
+/* chain */
+.chain{display:flex;align-items:center;flex-wrap:wrap;gap:7px;font-size:13px}
+.chain .cn{border:1px solid var(--accent);color:var(--accent);font-weight:600;border-radius:8px;padding:3px 11px;background:var(--accent-soft)}
+.chain .ca{color:var(--muted)}
+/* who / causes grids */
+.grid2{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.grid3{display:grid;grid-template-columns:repeat(3,1fr);gap:10px}
+@media(max-width:640px){.grid2,.grid3{grid-template-columns:1fr}}
+.gi{border:1px solid var(--border);border-top:3px solid var(--fig-m-line);border-radius:10px;padding:11px 13px;background:var(--surface);font-size:13px}
+.gi.hot{border-top-color:var(--accent)}
+.gi h4{font-size:13.5px;margin-bottom:4px;display:flex;align-items:center;gap:6px;flex-wrap:wrap;font-weight:700}
+.gi .sm{color:var(--muted);font-size:12.5px}
+.pathline{margin-top:10px;background:var(--accent-soft);border-radius:8px;padding:8px 12px;font-size:13px}
+.pathline b{color:var(--accent)}
+/* duo relation */
+.duo{display:grid;grid-template-columns:1fr 82px 1fr;gap:10px;align-items:stretch}
+@media(max-width:640px){.duo{grid-template-columns:1fr}}
+.duo-mid{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:3px;color:var(--accent);font-weight:700;font-size:12.5px;text-align:center}
+.duo-mid .ar{font-size:20px;line-height:1}
+/* decision flow */
+.dec{display:grid;gap:9px}
+.dec-node{border:1px solid var(--border);border-radius:10px;padding:10px 13px;font-size:13.5px;background:var(--surface)}
+.dec-node>b{font-weight:700}
+.dec-onc{border-left:3px solid var(--fig-t)}
+.dec-lym{border-left:3px solid var(--fig-b)}
+.dec-soft{border:1px dashed var(--border);font-size:13px;color:var(--muted);background:var(--surface)}
+.dec-alert{background:var(--warn-soft);border-radius:10px;padding:10px 13px;font-size:13px}
+.dec-branch{display:grid;grid-template-columns:1fr 1fr;gap:9px}
+@media(max-width:640px){.dec-branch{grid-template-columns:1fr}}
+.darr{text-align:center;color:var(--muted);font-size:12.5px}
+.darr b{color:var(--accent)}
+/* stage flow */
+.sflow{display:flex;gap:8px;align-items:stretch}
+.sflow .arr{flex:none;align-self:center;color:var(--muted);display:flex}
+.stage{flex:1;min-width:0;border:1px solid var(--border);border-top:3px solid var(--accent);border-radius:10px;padding:10px 11px;background:var(--surface)}
+.stage .st-n{font-size:12.5px;font-weight:700;margin-bottom:5px}
+.stage .st-m{font-size:11px;font-family:var(--mono);color:var(--accent);margin-bottom:6px;line-height:1.8}
+.stage .st-d{font-size:12px;line-height:1.6}
+@media(max-width:700px){.sflow{flex-direction:column}.sflow .arr{transform:rotate(90deg);justify-content:center;padding:2px 0}}
+/* badges */
+.badge{flex:none;font-size:11px;padding:2px 9px;border-radius:999px;font-weight:600}
+.badge.ind{background:var(--pos-soft);color:var(--pos)}
+.badge.aggr{background:var(--neg-soft);color:var(--neg)}
+.badge.pre{background:var(--accent-soft);color:var(--accent)}
+/* sky */
+.skygrid{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+@media(max-width:480px){.skygrid{grid-template-columns:1fr}}
+.sky-col h4{font-size:13px;margin-bottom:6px;display:flex;gap:7px;align-items:center;font-weight:700}
+.sdot{flex:none;width:9px;height:9px;border-radius:50%}
+svg.sky{width:100%;height:auto;display:block}
+.skynote{font-size:12.5px;color:var(--muted);margin-top:7px;line-height:1.6}
+svg text{font-family:var(--font)}
+</style>
+<style id="recording-agent-mobile-safety">
+/* Component-name-agnostic mobile safety net.
+   Structural guarantees are expressed against CSS Grid/Flex behaviour and
+   generic attribute hooks rather than a fixed class vocabulary, so generating
+   models may invent component names freely for any recording type. */
+*, *::before, *::after { box-sizing: border-box; }
+html { width: 100%; min-width: 0; -webkit-text-size-adjust: 100%; text-size-adjust: 100%; }
+body { width: 100%; min-width: 0; margin: 0; overflow-wrap: break-word; }
+main, header, footer, nav, section, article, aside, figure, div, ul, ol, li, dl, dd, details { min-width: 0; }
+img, picture, video, canvas, svg { display: block; max-width: 100%; height: auto; }
+pre, code, kbd, samp { max-width: 100%; overflow-wrap: anywhere; word-break: break-word; }
+h1, h2, h3, h4, h5, h6, p, li, td, th, dt, dd, blockquote, figcaption { overflow-wrap: anywhere; }
+input, textarea, select, button { max-width: 100%; font: inherit; }
+/* Any table gets a scroll container by intent or by generic hook. */
+.table-scroll, .table-wrap, .matrix-wrap, [data-table-scroll], [data-scroll-x] {
+  max-width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch;
+}
+.table-scroll > table, .table-wrap > table, .matrix-wrap > table,
+[data-table-scroll] > table, [data-scroll-x] > table { margin: 0; }
+/* Numbered step rows: keep body copy out of the counter track. */
+.step-item, [data-step-item] { grid-template-columns: 32px minmax(0, 1fr) !important; }
+.step-item::before, [data-step-item]::before { grid-column: 1 !important; grid-row: 1 !important; }
+.step-item > :empty, [data-step-item] > :empty { display: none !important; }
+.step-item > *, [data-step-item] > * { grid-column: 2 !important; min-width: 0 !important; }
+.data-value, .metric-value, [data-value] { max-width: 100%; font-variant-numeric: tabular-nums; }
+/* A single surviving child of ANY grid spans the full row. Applied to every
+   element that declares a grid, so unknown component names are covered too. */
+[class*="grid"] > :only-child,
+[class*="board"] > :only-child,
+[class*="cluster"] > :only-child,
+[class*="row"] > :only-child,
+[class*="split"] > :only-child,
+[class*="cols"] > :only-child,
+[class*="columns"] > :only-child,
+[class*="layout"] > :only-child,
+[class*="panel"] > :only-child,
+[data-grid] > :only-child,
+[data-cols] > :only-child {
+  grid-column: 1 / -1 !important;
+  width: 100% !important;
+}
+@media (max-width: 600px) {
+  body { font-size: 14.5px !important; line-height: 1.62 !important; }
+  :where(body > main, body > .report-shell, body > .report, body > .container, body > [data-shell]) {
+    width: calc(100% - 40px) !important;
+    max-width: 100% !important;
+    margin-inline: auto !important;
+  }
+  h1 { font-size: 29px !important; line-height: 1.22 !important; letter-spacing: 0 !important; }
+  h2 { font-size: 22px !important; line-height: 1.3 !important; letter-spacing: 0 !important; }
+  h3 { font-size: 16px !important; line-height: 1.42 !important; letter-spacing: 0 !important; }
+  /* Generic collapse: every multi-column grid becomes single column unless it
+     explicitly opts into staying paired (data-keep-columns) or is a table. */
+  [class*="grid"]:not([data-keep-columns]),
+  [class*="board"]:not([data-keep-columns]),
+  [class*="split"]:not([data-keep-columns]),
+  [class*="cols"]:not([data-keep-columns]),
+  [class*="columns"]:not([data-keep-columns]),
+  [class*="layout"]:not([data-keep-columns]),
+  [data-grid]:not([data-keep-columns]) {
+    grid-template-columns: minmax(0, 1fr) !important;
+  }
+  /* Compact numeric clusters may stay two-up, but a trailing odd card must
+     span both columns so no empty half-row is left on narrow screens. */
+  [data-keep-columns] { grid-template-columns: repeat(2, minmax(0, 1fr)) !important; }
+  [data-keep-columns] > :last-child:nth-child(odd) { grid-column: 1 / -1 !important; }
+  [data-span-all], [data-value-kind="formula"], [data-value-kind="range"] { grid-column: 1 / -1 !important; }
+  /* Horizontal flows become vertical. */
+  [class*="flow"], [class*="chain"], [class*="timeline"] { flex-direction: column !important; }
+  [class*="arrow"] { transform: rotate(90deg); min-height: 16px !important; }
+  table { font-size: 12.5px; }
+  th, td { padding: 9px 8px !important; }
+  nav { max-width: 100%; }
+  nav[data-scrollable] { overflow-x: auto; overscroll-behavior-inline: contain; scrollbar-width: thin; }
+  button, summary, [role="button"] { min-width: 44px; min-height: 44px; }
+  nav a { display: inline-flex; min-width: 44px; min-height: 44px; padding: 6px 10px !important; align-items: center; justify-content: center; font-size: 12.5px !important; }
+}
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { scroll-behavior: auto !important; animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important; }
+}
+</style>
+<style id="recording-agent-first-viewport-safety">
+body > :first-child { margin-top: 0 !important; }
+:where(body, body > main, [class*="shell"], [class*="container"]) > :where(
+  [class*="hero"], [class*="cover"], [data-hero]
+):first-child {
+  min-height: auto !important;
+  max-height: none !important;
+  margin-top: 0 !important;
+  padding-top: min(40px, 8vw) !important;
+}
+@media (max-width: 600px) {
+  :where(body, body > main, [class*="shell"], [class*="container"]) > :where(
+    [class*="hero"], [class*="cover"], [data-hero]
+  ):first-child { padding-top: 20px !important; }
+}
+</style>
+<style id="container-gutter-shorthand-v1">[data-repair-container-gutter="18"]{padding-left:18px!important;padding-right:18px!important}</style><style>@media(max-width:600px){body > main.wrap{width:100%!important;max-width:100%!important;margin-left:auto!important;margin-right:auto!important}}body > main.wrap{margin-bottom:26px!important}</style></head>
+<body>
+<header class="hero wrap" data-repair-container-gutter="18">
+<p class="kick">病理学 · 淋巴造血系统</p>
+<h1>淋巴瘤与骨髓病理 · 复习笔记</h1>
+<p class="lede">本章公认最难：标记多、形态会“撒谎”、概念成对混淆。复习主线——<b>先建立正常结构的基准线，再靠免疫组化与基因定性</b>。</p>
+<figure class="exam-strip" data-visual-id="exam-disease-hallmarks" data-visual-relation="四种代表疾病各对应一个必考特征：分型、染色体、基因突变、核形态" data-visual-source="霍奇金淋巴瘤的分型，CML的费城染色体，PV/ET/PMF的JAK2突变，还有朗格汉斯细胞的咖啡豆样核" data-visual-title="代表性疾病与必考特征对应" data-visual-type="对应关系条">
+<b>考试必考</b>（本节重点是标记与基因；后三者的细节在下一节，先记住结论）
+    <div class="exam" data-grid="">
+<span class="exam-i"><b>霍奇金淋巴瘤</b>分型</span>
+<span class="exam-i"><b>CML</b>费城染色体</span>
+<span class="exam-i"><b>PV / ET / PMF</b>JAK2 突变</span>
+<span class="exam-i"><b>朗格汉斯细胞</b>咖啡豆样核</span>
+</div>
+</figure>
+</header>
+<nav aria-label="章节导航" class="nav">
+<div class="nav-in">
+<a class="nav-chip" href="#part-a">总论框架</a>
+<a class="nav-chip" href="#part-b">正常结构</a>
+<a class="nav-chip" href="#part-c">淋巴结肿大</a>
+<a class="nav-chip" href="#part-d">标记与基因</a>
+<a class="nav-chip" href="#table-main">综合速查</a>
+<a class="nav-chip" href="#part-e">B细胞各论</a>
+<a class="nav-chip" href="#part-f">临床与治疗</a>
+</div>
+</nav>
+<main class="wrap">
+<!-- ============ PART A ============ -->
+<section class="part" data-spy="" id="part-a">
+<div class="part-head"><span class="pn">A</span><h2>总论与分类框架</h2></div>
+<div class="m">
+<h3><span class="tag tag-e">方法</span>三大难点与应对</h3>
+<p><b>① 标记像海洋</b>｜CD 编号已排到 300 多，临床常用只有几十个。对策不是死记全部编号：先抓 T / B / NK / 髓系四条谱系主线，再按分化阶段与肿瘤类型向外扩。</p>
+<p><b>② 形态会错位</b>｜本章最容易翻车的地方：</p>
+<figure class="fig" data-visual-id="morphology-mismatch" data-visual-relation="生发中心正常细胞呈恶性指标样形态；部分恶性淋巴瘤细胞反而似成熟小淋巴细胞" data-visual-source="生发中心的细胞核大、核仁明显……反过来某些恶性淋巴瘤的细胞可以长得很温和" data-visual-title="正常与恶性形态的双向错位" data-visual-type="对比卡">
+<div class="mm" data-grid="">
+<div class="mm-c"><h4>看着恶性 → 其实正常</h4>生发中心细胞核大 2~3 倍、核仁明显、核分裂多——但结构完整，属正常反应。</div>
+<div class="mm-mid">⇄</div>
+<div class="mm-c"><h4>看着温和 → 其实恶性</h4>部分恶性淋巴瘤细胞长得像成熟的小淋巴细胞，小而一致。</div>
+</div>
+<figcaption>定性不靠单个细胞的“长相”，靠背景结构与标记。</figcaption>
+</figure>
+<p><b>③ 成对混淆</b>｜五对高发考点，每一对都长得像：</p>
+<figure class="fig" data-visual-id="confusable-pairs" data-visual-relation="五对形态相似的概念，每一对都必须依靠标记与分子检测区分" data-visual-source="每一对都长得很像，每一对都必须要依靠标记和分子检测来区分" data-visual-title="五对易混淆概念清单" data-visual-type="对照清单">
+<div class="pairs">
+<span class="pair"><b>淋巴瘤</b> ↔ 癌</span>
+<span class="pair"><b>淋巴瘤</b> ↔ 反应性增生</span>
+<span class="pair"><b>霍奇金</b> ↔ 非霍奇金</span>
+<span class="pair"><b>经典型霍奇金</b> ↔ 结节性淋巴细胞为主型</span>
+<span class="pair"><b>类白血病反应</b> ↔ 白血病</span>
+</div>
+<figcaption>区分武器都是免疫组化与分子检测——所以要背的东西很多。</figcaption>
+</figure>
+</div>
+<div class="m">
+<h3>肿瘤定义与命名陷阱</h3>
+<p>先立总概念——后面的判断都建在这个定义上。<b>四个关键词缺一不可</b>：</p>
+<figure class="fig" data-visual-id="tumor-definition" data-visual-relation="肿瘤定义由致瘤因素、基因水平、克隆性增生、新生物构成；克隆性把肿瘤与反应性增生区分开" data-visual-source="肿瘤是指在各种致瘤因素的作用下……导致克隆性异常增生形成的新生物。四个关键词缺一不可，其中克隆性尤其重要" data-visual-title="肿瘤定义的四个关键词与克隆性意义" data-visual-type="概念结构图">
+<div class="chain">
+<span class="cn">致瘤因素</span><span class="ca">→</span>
+<span class="cn">基因水平失控</span><span class="ca">→</span>
+<span class="cn">克隆性增生</span><span class="ca">→</span>
+<span class="cn">新生物</span>
+</div>
+<div class="duo2" data-grid="">
+<div class="mm-c"><h4>反应性增生＝多克隆</h4>机体对各种刺激的正常反应。</div>
+<div class="mm-c hot"><h4>肿瘤＝单克隆</h4>一个细胞的后代无限扩增。</div>
+</div>
+<figcaption><b>克隆性</b>是分界词——它把肿瘤与反应性增生区分开。</figcaption>
+</figure>
+<p><b>肿瘤 ≠ 肿块</b>：肿瘤通常表现为肿块，但白血病是例外——同样起源于单个细胞的克隆性增生，却在骨髓内弥漫增生并进入外周血，不形成肿块。理解这个例外，才能理解后面的互相转化与连写病名。</p>
+<figure class="fig" data-visual-id="naming-leukemia-traps" data-visual-relation="命名中瘤多为良性；淋巴瘤是例外一律恶性；腺淋巴瘤是唯一带淋巴瘤名的良性肿瘤" data-visual-source="淋巴瘤是一个例外……唯一的反例则是腺淋巴瘤……是一种腮腺常见的良性肿瘤" data-visual-title="命名规则与两个陷阱" data-visual-type="概念对比卡">
+<div class="duo2" data-grid="" style="margin-top:0">
+<div class="mm-c"><h4>一般规则：“瘤”是中性的</h4>脂肪瘤、纤维瘤、平滑肌瘤、血管瘤都是良性的。</div>
+<div class="mm-c hot"><h4>例外一：淋巴瘤一律恶性</h4>没有“良性淋巴瘤”这种东西。</div>
+</div>
+<div class="mm-c pitb" style="margin-top:10px"><h4>例外二（单选陷阱）：腺淋巴瘤</h4>又称 Warthin 瘤，腮腺常见的良性肿瘤——名字带“淋巴瘤”，却是良性的。</div>
+<figcaption>“瘤”并不都是良性；反过来，淋巴瘤也并非有良性——两个方向都可能是坑。</figcaption>
+</figure>
+</div>
+<div class="m">
+<h3>淋巴瘤与白血病：一个克隆，两个名字</h3>
+<p>一句话：两者是<b>同一类疾病的不同表现形式</b>，可以互相累及。</p>
+<figure class="fig" data-visual-id="sll-cll-relation" data-visual-relation="淋巴瘤与白血病互相累及；同一克隆疾病按受累部位使用两个连写病名" data-visual-source="两者是同一类疾病的不同表现形式，可以互相累及……同一种疾病在不同部位的表现" data-visual-title="同一克隆疾病的两个名字" data-visual-type="对应关系图">
+<div class="duo" data-grid="">
+<div class="mm-c"><h4>以肿块为主时</h4>叫“淋巴瘤”：小淋巴细胞淋巴瘤（SLL）；淋巴母细胞淋巴瘤。</div>
+<div class="duo-mid"><span class="ar">⇄</span>同一种病<br>两个名字</div>
+<div class="mm-c"><h4>以血液骨髓为主时</h4>叫“白血病”：慢性淋巴细胞白血病（CLL）；急性淋巴细胞白血病。</div>
+</div>
+<figcaption>互相累及的两个方向：淋巴瘤进入血液、侵犯骨髓＝<b>淋巴瘤的白血病期</b>；白血病也可累及淋巴结与结外组织形成肿块——如急性淋巴细胞白血病的<b>纵隔巨大肿块</b>。</figcaption>
+</figure>
+<p>所以 WHO 把淋巴瘤和白血病放进同一框架，很多类型名字要连写：<b>CLL / SLL</b>、<b>淋巴母细胞淋巴瘤 / 急性淋巴细胞白血病</b>——来源相同，受累部位决定用哪个名字。</p>
+</div>
+<div class="m">
+<h3>WHO 三大块与判断路径</h3>
+<p>分类不按“长在哪里”，按<b>细胞起源、免疫表型、遗传学改变</b>（WHO 第 5 版）——这也是 CLL/SLL 连写的原因。</p>
+<figure class="fig" data-visual-id="who-classification-tree" data-visual-relation="WHO第5版按细胞起源、免疫表型与遗传学将淋巴造血肿瘤分为三大块；淋巴细胞肿瘤是本节重点" data-visual-source="WHO淋巴造血系统肿瘤分类按照第5版……分成三大块：第一块是淋巴细胞的肿瘤……第二块是髓系的肿瘤" data-visual-title="WHO 第五版淋巴造血肿瘤三大块分类" data-visual-type="结构示意图">
+<div class="grid3" data-grid="">
+<div class="gi hot"><h4>① 淋巴细胞肿瘤 <span class="tag tag-e">本节重点</span></h4><div class="sm">淋巴瘤＋淋巴细胞白血病</div></div>
+<div class="gi"><h4>② 髓系肿瘤</h4><div class="sm">急性髓性白血病（AML）、骨髓增生异常综合征（MDS）、骨髓增殖性肿瘤（MPN）</div></div>
+<div class="gi"><h4>③ 组织细胞与树突细胞肿瘤</h4><div class="sm">朗格汉斯细胞组织细胞增生症（LCH）</div></div>
+</div>
+<div class="pathline">判断路径：<b>落在哪一块</b> → <b>B / T / NK</b> → <b>前驱还是成熟</b> → <b>惰性还是侵袭性</b>——层层推进，记住路径比记住名字更有用。</div>
+<figcaption>落在淋巴细胞肿瘤内，再按“谱系 → 阶段 → 行为”继续往下分。</figcaption>
+</figure>
+</div>
+</section>
+<!-- ============ PART B ============ -->
+<section class="part" data-spy="" id="part-b">
+<div class="part-head"><span class="pn">B</span><h2>正常淋巴结：判断的基准线</h2></div>
+<div class="m">
+<h3>分区结构、大小口径与三个一致性</h3>
+<p>判断淋巴结有没有病，先要知道正常的长什么样。分区自外向内：<b>被膜 → 皮质（淋巴滤泡）→ 副皮质区 → 髓质（髓索＋髓窦）</b>；被膜与小梁向内延伸形成支架，髓质内主要是淋巴细胞、浆细胞和巨噬细胞。</p>
+<figure class="fig" data-visual-id="lymph-node-structure" data-visual-relation="被膜-皮质滤泡-副皮质区-髓质分区；B细胞居滤泡（CD20＋），T细胞居副皮质区（CD3＋）" data-visual-source="B细胞主要在滤泡里，T细胞主要在副皮质区……CD20的阳性集中在滤泡，CD3的阳性集中在副皮质区" data-visual-title="正常淋巴结结构与 B/T 分区" data-visual-type="结构示意图">
+<svg aria-label="正常淋巴结分区示意" role="img" viewBox="0 0 430 344">
+<ellipse cx="215" cy="168" fill="var(--fig-b-soft)" rx="192" ry="148" stroke="var(--fig-b)" stroke-width="9"></ellipse>
+<line opacity=".45" stroke="var(--fig-b)" stroke-linecap="round" stroke-width="5" x1="326" x2="300" y1="50" y2="82"></line>
+<ellipse cx="252" cy="216" fill="var(--fig-m-soft)" rx="112" ry="86"></ellipse>
+<path d="M172 208 q42 -18 88 -9" fill="none" stroke="var(--fig-m-line)" stroke-linecap="round" stroke-width="7"></path>
+<path d="M188 244 q46 -12 92 2" fill="none" stroke="var(--fig-m-line)" stroke-linecap="round" stroke-width="7"></path>
+<path d="M218 274 q36 6 64 -8" fill="none" stroke="var(--fig-m-line)" stroke-linecap="round" stroke-width="7"></path>
+<circle cx="95" cy="112" fill="var(--fig-b)" opacity=".3" r="27"></circle>
+<circle cx="95" cy="112" fill="none" r="27" stroke="var(--fig-b)" stroke-width="2"></circle>
+<circle cx="182" cy="64" fill="var(--fig-b)" opacity=".32" r="38"></circle>
+<circle cx="182" cy="64" fill="var(--fig-gc)" r="25"></circle>
+<circle cx="172" cy="60" fill="var(--fig-t)" opacity=".8" r="3.2"></circle>
+<circle cx="192" cy="70" fill="var(--fig-t)" opacity=".8" r="3.6"></circle>
+<circle cx="184" cy="52" fill="var(--fig-t)" opacity=".8" r="2.6"></circle>
+<circle cx="288" cy="90" fill="var(--fig-b)" opacity=".32" r="33"></circle>
+<circle cx="288" cy="90" fill="var(--fig-gc)" r="21"></circle>
+<circle cx="284" cy="88" fill="var(--fig-t)" opacity=".8" r="3"></circle>
+<circle cx="296" cy="96" fill="var(--fig-t)" opacity=".8" r="2.6"></circle>
+<text fill="var(--fig-b)" font-size="14.5" font-weight="600" x="6" y="24">淋巴滤泡（B 细胞区）</text>
+<line opacity=".7" stroke="var(--fig-b)" stroke-width="1.2" x1="93" x2="95" y1="32" y2="82"></line>
+<text fill="var(--muted)" font-size="12.5" x="332" y="70">生发中心</text>
+<line opacity=".7" stroke="var(--muted)" stroke-width="1.1" x1="307" x2="328" y1="82" y2="72"></line>
+<text fill="var(--fig-t)" font-size="14.5" font-weight="600" x="118" y="158">副皮质区（T 细胞区）</text>
+<text fill="var(--muted)" font-size="13" x="20" y="312">被膜</text>
+<line opacity=".7" stroke="var(--muted)" stroke-width="1.1" x1="68" x2="42" y1="263" y2="298"></line>
+<text fill="var(--muted)" font-size="13" x="188" y="338">髓质：髓索＋髓窦</text>
+<line opacity=".7" stroke="var(--muted)" stroke-width="1.1" x1="252" x2="252" y1="302" y2="326"></line>
+</svg>
+<figcaption>
+<span class="legend">
+<span><i style="background:var(--fig-b)"></i>滤泡＝B 细胞区，<span class="mk">CD20+</span> 集中于此</span>
+<span><i style="background:var(--fig-t)"></i>副皮质区＝T 细胞区，<span class="mk">CD3+</span> 集中于此</span>
+<span><i style="background:var(--fig-m-line)"></i>髓质＝髓索＋髓窦</span>
+</span>
+        这个<b>位置逻辑是免疫组化判读的基础</b>：标记不仅要看阴阳性，还要看分布对不对。
+      </figcaption>
+</figure>
+<p><b>大小口径</b>（临床实用值）：正常淋巴结一般 &lt;5mm，1cm 左右也可接受。黄豆大、质软、活动、无压痛——通常不必紧张；<b>&gt;1cm、变硬、活动度差、无痛性增大——需要进一步检查</b>。</p>
+<p><b>三个一致性</b>（结构正常的判断标准）：滤泡在皮质内<b>分布均匀</b>、<b>大小一致</b>、皮质—副皮质—髓质<b>层次清晰</b>。三者被打破 → 警惕滤泡性淋巴瘤、弥漫大 B 细胞淋巴瘤。</p>
+</div>
+<div class="m">
+<h3><span class="tag tag-w">易错</span>生发中心：看着像恶性，其实是正常</h3>
+<p><b>滤泡两态</b>：初级滤泡＝未受抗原刺激，只有套区小淋巴细胞（<span class="mkp">CD20+</span><span class="mkp">CD5+</span><span class="mkp">IgM+</span>）；次级滤泡＝抗原刺激后形成，外围套区、中央出现淡染的<b>生发中心</b>。左图里的初级滤泡与两个次级滤泡就是这两种状态。</p>
+<p>生发中心在做的事：B 细胞<b>克隆性扩增、体细胞高频突变、亲和力成熟</b>，同时伴大量凋亡和巨噬细胞吞噬。</p>
+<p><b>“恶性样”形态清单</b>：核大（比套区小淋巴细胞大 2~3 倍）、核浆比高、核深染（染色质粗糙）、核仁明显（1~3 个、常贴核膜）、核分裂象多（每高倍视野可见多个）。单看任何一条，初学者都会怀疑恶性——但生发中心<b>结构完整</b>、有套细胞包绕、有星空现象，属正常反应。</p>
+<p><b>淡染的两层原因</b>：中心母细胞染色质疏松、胞质相对多；大量可染体巨噬细胞（tingible body macrophage）吞噬凋亡碎片 → 明暗相间。</p>
+<p class="pitline">⚠ 淡染 ≠ 坏死。淋巴结里淡染最常见的原因就是生发中心；判断坏死要看<b>结构是否完全消失＋核碎裂＋中性粒细胞浸润</b>。</p>
+</div>
+<div class="m">
+<h3><span class="tag tag-e">核心</span>星空现象：一个形态，两种命运</h3>
+<figure class="fig" data-visual-id="starry-sky-dual-context" data-visual-relation="反应性生发中心的星空是良性证据，伯基特弥漫成片、Ki-67≈100%的星空是高度恶性标志" data-visual-source="同一个名词是一个良性的证据，一个是恶性的证据，必须要结合背景的细胞形态……还有KI-67" data-visual-title="星空现象：同一形态的良恶性双语境" data-visual-type="对比图">
+<div class="skygrid" data-grid="">
+<div class="sky-col">
+<h4><i class="sdot" style="background:var(--pos)"></i>反应性生发中心 → 良性</h4>
+<svg class="sky" data-cells="66" data-pole="1" data-ring="1" data-seed="11" data-stars="7" viewBox="0 0 320 212">
+<circle cx="160" cy="106" fill="var(--sky-bg)" r="96"></circle>
+</svg>
+<p class="skynote">出现在<b>有套区、明暗极性</b>的滤泡内——凋亡清除机制正常工作。</p>
+</div>
+<div class="sky-col">
+<h4><i class="sdot" style="background:var(--neg)"></i>伯基特淋巴瘤 → 高增殖恶性</h4>
+<svg class="sky" data-cells="80" data-pole="0" data-ring="0" data-seed="42" data-stars="9" viewBox="0 0 320 212">
+<circle cx="160" cy="106" fill="var(--sky-bg)" r="96"></circle>
+</svg>
+<p class="skynote"><b>弥漫成片、结构完全消失</b>；Ki-67≈100%，星空典型而均匀。</p>
+</div>
+</div>
+<figcaption>星空＝深染细胞背景中散布的淡染巨噬细胞（胞质内充满吞噬的凋亡小体）。它只提示“高增殖＋高凋亡”，<b>良恶性取决于背景结构与 Ki-67</b>。</figcaption>
+</figure>
+<p class="pitline">⚠ 反向指标：生发中心里的组织细胞消失（看不到星空）→ 怀疑<b>滤泡性淋巴瘤</b>——肿瘤性滤泡缺少正常的凋亡清除过程。</p>
+<div class="insight"><b>洞察</b>形态会撒谎，结构不会。同一种“星空”，放进不同背景就是相反的答案——定性靠结构完整性、标记分布与 Ki-67，不靠单个细胞的长相。</div>
+</div>
+</section>
+<!-- ============ PART C ============ -->
+<section class="part" data-spy="" id="part-c">
+<div class="part-head"><span class="pn">C</span><h2>淋巴结肿大：从门诊到病理</h2></div>
+<div class="m">
+<h3>四大类原因与临床四要素</h3>
+<figure class="fig" data-visual-id="lymphadenopathy-four-causes" data-visual-relation="淋巴结肿大分四类原因，临床首先排除转移癌，四类的鉴别最终都落到病理" data-visual-source="淋巴结肿大的四大原因要分为四类……临床上一个淋巴结肿大首先要排除的就是转移癌" data-visual-title="淋巴结肿大四大类原因" data-visual-type="分类图">
+<div class="grid2" data-grid="">
+<div class="gi hot"><h4>① 良性反应性增生 <span class="tag tag-e">最常见</span></h4><div class="sm">感染引起的反应性淋巴结炎、疫苗接种后反应；质软、有压痛，病因去除后缩小。</div></div>
+<div class="gi"><h4>② 特异性感染</h4><div class="sm">结核、真菌、猫抓病——各有特征性病理形态。</div></div>
+<div class="gi"><h4>③ 恶性原发＝淋巴瘤</h4><div class="sm">霍奇金淋巴瘤、非霍奇金淋巴瘤。</div></div>
+<div class="gi"><h4>④ 转移癌 <span class="tag tag-w">首先排除</span></h4><div class="sm">头颈部肿瘤→颈部淋巴结；乳腺癌→腋窝；消化道、泌尿生殖→腹膜后。</div></div>
+</div>
+<figcaption>四类的鉴别最终都落到病理：形态上看有无<b>巢状结构</b>、<b>肉芽肿</b>、<b>结构是否被破坏</b>；免疫组化看 <b>CK</b> 阳性还是 <b>LCA</b> 阳性。</figcaption>
+</figure>
+<p>临床上遇到淋巴结肿大，<b>首先要排除转移癌</b>——它的处理方式与淋巴瘤完全不同，而且往往提示原发灶已经存在。</p>
+<figure class="fig" data-visual-id="clinical-four-elements" data-visual-relation="有无疼痛、进展速度、质地活动度、大小可逆性四要素，构成炎症与肿瘤的初步鉴别口径" data-visual-source="有无疼痛，然后进展速度，还有这个淋巴结的质地、活动度构成了门诊初步判断的四要素" data-visual-title="淋巴结肿大临床四要素对照" data-visual-type="对照表">
+<div class="tscroll">
+<table>
+<thead><tr><th>要素</th><th>偏炎症（良性）</th><th>警惕肿瘤</th></tr></thead>
+<tbody>
+<tr><td><b>疼痛</b></td><td>有压痛——充血水肿渗出牵拉被膜</td><td>无痛——早期不牵拉神经；出现疼痛可能已到晚期或合并感染</td></tr>
+<tr><td><b>进展速度</b></td><td>快，几天甚至一夜肿起；抗感染后缩小</td><td>进行性、持续性增大，不自行消退</td></tr>
+<tr><td><b>质地 / 活动度</b></td><td>软、活动</td><td>硬、固定、可融合</td></tr>
+<tr><td><b>大小</b></td><td>可逆，抗炎后缩小</td><td>进行性增大，抗炎无效</td></tr>
+</tbody>
+</table>
+</div>
+<figcaption>规律是<b>概率性</b>的，并非绝对：淋巴瘤坏死或合并感染也会痛，结核等炎症可以无痛。考试口径：<b>疼痛按偏炎症，无痛按偏肿瘤</b>。</figcaption>
+</figure>
+</div>
+<div class="m">
+<h3>反应性淋巴结炎：三种模式</h3>
+<p>淋巴结良性病变里<b>最常见</b>的一种，本质是对抗原刺激的正常反应性增生。临床常有引流区炎症灶——咽炎、扁桃体炎、牙周炎、皮肤感染、下肢破溃，可伴压痛。</p>
+<figure class="fig" data-visual-id="reactive-hyperplasia-patterns" data-visual-relation="三种增生模式对应不同分区与临床背景：滤泡增生、副皮质区增生、窦组织细胞增生" data-visual-source="滤泡增生多见于类风湿关节炎、梅毒和弓形虫感染。副皮质增生见于病毒感染……窦组织细胞增多，多见于引流区的肿瘤或者某些感染" data-visual-title="反应性淋巴结炎的三种增生模式" data-visual-type="对应关系表">
+<div class="tscroll">
+<table>
+<thead><tr><th>模式</th><th>部位与形态</th><th>常见背景</th></tr></thead>
+<tbody>
+<tr><td><b>滤泡增生</b><br><span class="note">B 细胞区</span></td><td>滤泡数量增多、生发中心扩大</td><td>类风湿关节炎、梅毒、弓形虫感染</td></tr>
+<tr><td><b>副皮质区增生</b><br><span class="note">T 细胞区</span></td><td>副皮质区增大，可见免疫母细胞</td><td>病毒感染，尤其传染性单核细胞增多症、病毒性淋巴结炎</td></tr>
+<tr><td><b>窦组织细胞增生</b></td><td>髓窦内组织细胞增多，质地变硬</td><td>引流区肿瘤、某些感染</td></tr>
+</tbody>
+</table>
+</div>
+<figcaption>病理报告写“淋巴结反应性增生，滤泡增生模式”，即提示最后一列的相应病因方向。</figcaption>
+</figure>
+<p class="note">反应性增生在形态上可以非常活跃——生发中心扩大、核分裂增多、免疫母细胞和浆细胞易见，看起来像淋巴瘤。排除肿瘤靠三点：<b>结构保留、多克隆性、标记的正常分布</b>。</p>
+<p><b>慢性非特异性淋巴结炎</b>：无特殊病原体、病程长，由反复局部刺激引起（慢性咽炎、扁桃体炎、牙周炎、皮肤慢性感染，常见于颈部）。可逐渐纤维化、脂肪化——细胞少、结构乱，是<b>慢性炎症的退行性改变</b>，初学者别误判为病变。</p>
+<p class="pitline">⚠ 随访还是活检的分界：大小稳定、无进行性增大、无质地改变、无全身症状 → 定期随访；短期内明显增大、变硬、融合固定 → 活检。</p>
+</div>
+<div class="m">
+<h3>三种特异性感染</h3>
+<figure class="fig" data-visual-id="specific-infection-patterns" data-visual-relation="结核靠抗酸染色确诊；真菌见于免疫低下靠六胺银/PAS；猫抓病=星芒状脓肿+栅栏状组织细胞" data-visual-source="确诊要靠抗酸染色才能找到结核杆菌……用六氨银PAS能够找到菌丝或者孢子……星芒状脓肿加上轮状栅栏状的组织细胞的组合" data-visual-title="三种特异性感染的形态与确诊依据" data-visual-type="对应关系表">
+<div class="tscroll">
+<table>
+<thead><tr><th>疾病</th><th>人群 / 背景</th><th>特征形态</th><th>确诊依据</th></tr></thead>
+<tbody>
+<tr><td><b>淋巴结结核</b></td><td>肉芽肿性炎</td><td>中央<b>干酪样坏死</b>（无结构粉染物），周围上皮样细胞、朗汉斯巨细胞、淋巴细胞，最外层纤维组织</td><td><b>抗酸染色</b>找结核杆菌；培养或 TB-DNA 检测补充。形态典型≠确诊——结节病、真菌等肉芽肿也会长得像</td></tr>
+<tr><td><b>真菌感染</b></td><td>免疫低下：长期激素 / 化疗、糖尿病、艾滋病</td><td>肉芽肿性炎或坏死性炎</td><td><b>六胺银、PAS 染色</b>找到菌丝或孢子</td></tr>
+<tr><td><b>猫抓病</b></td><td>汉赛巴通体；有猫抓伤史</td><td>化脓性肉芽肿：早期上皮样细胞增生，随后中央<b>星芒状微脓肿</b>（中性粒细胞聚集的化脓灶），周围<b>栅栏状排列的组织细胞</b>——最有提示意义的组合；好发腋窝、腹股沟</td><td>临床病史＋血清学抗体等病原学</td></tr>
+</tbody>
+</table>
+</div>
+</figure>
+</div>
+<div class="m">
+<h3><span class="tag tag-e">考点</span>菊池病：最像淋巴瘤的良性病</h3>
+<p>组织细胞坏死性淋巴结炎——本节<b>最值得警惕</b>的良性病变，因为它最容易和淋巴瘤混淆。</p>
+<figure class="fig" data-visual-id="kikuchi-distinction" data-visual-relation="菊池病最需与结核、霍奇金、非霍奇金淋巴瘤区分，各靠不同特征与标记鉴别" data-visual-source="第一别把它当做结核病……第二别把它当成霍奇金淋巴瘤，有典型的R-S细胞和CD30阳性。第三，别把它当成非霍奇金淋巴瘤" data-visual-title="菊池病的特征与三个鉴别方向" data-visual-type="对照图">
+<div class="duo2" data-grid="" style="margin-top:0">
+<div class="mm-c hot">
+<h4>菊池病要点</h4>
+<p style="margin:4px 0"><b>临床三联</b>：女性多发、发热、颈部淋巴结肿大<b>伴疼痛</b>；部分病前有上呼吸道感染史；血象血小板可减少；<b>自限性</b>，数周至数月自行缓解。</p>
+<p style="margin:4px 0"><b>形态</b>：副皮质区不规则、不完全的坏死灶＋大量<b>核碎裂小体（凋亡小体）</b>＋大量组织细胞和浆细胞样树突细胞增生，<b>几乎没有中性粒细胞</b>——“坏死＋凋亡小体＋无中性粒”是与化脓性炎的重要区别。</p>
+<p style="margin:4px 0"><b>免疫组化</b>：<span class="mkp">CD68+</span> 标记增生的组织细胞；<span class="mkp">CD123+</span> 标记浆细胞样树突细胞；T 细胞为主、B 细胞很少。</p>
+</div>
+<div class="mm-c pitb">
+<h4>三个鉴别方向</h4>
+<p style="margin:4px 0"><b>≠ 结核</b>：结核有干酪样坏死＋上皮样细胞。</p>
+<p style="margin:4px 0"><b>≠ 经典霍奇金</b>：霍奇金有典型 R-S 细胞、CD30 阳性。</p>
+<p style="margin:4px 0"><b>≠ 非霍奇金淋巴瘤</b>：菊池用 CD68（组织细胞）、CD123（浆样树突细胞）说话，结合“无中性粒细胞的坏死”与自限病程。</p>
+</div>
+</div>
+</figure>
+</div>
+<div class="m">
+<h3><span class="tag tag-w">易错</span>传染性单核细胞增多症（IM）</h3>
+<div class="fld"><b>临床</b><div>EB 病毒感染引起，多见于青少年；发热、咽痛、淋巴结肿大、外周血出现异常淋巴细胞。是“反应性淋巴结肿大＋发热”的经典病因之一，也是<b>最容易被误诊为淋巴瘤的良性病</b>。</div></div>
+<div class="fld"><b>形态</b><div>淋巴结结构保留，<b>副皮质区明显扩大</b>，大量免疫母细胞和大转化细胞（核仁明显、核分裂多），“看起来很凶”——但它们是 EBV 感染的 B 细胞与反应性增生的 T 细胞混合，<b>不是单克隆的肿瘤细胞</b>。</div></div>
+<div class="fld"><b>EBER</b><div>原位杂交阳性提示 EBV 感染，<b>但不能区分良恶性</b>——淋巴瘤也有 EBV 阳性的类型；在 IM 里它的价值是提示 EBV 相关。</div></div>
+<div class="fld"><b>真鉴别</b><div>三点：<b>结构保留</b>（淋巴结骨架还在）、<b>多克隆性</b>（免疫球蛋白轻链无限制）、<b>临床自限性</b>。</div></div>
+<div class="fld"><b>两组对照</b><div><b>vs 经典霍奇金</b>：IM 的大细胞 CD30 可以阳性，但不形成典型 R-S 细胞形态与相应的炎症背景；EBER 阳性细胞<b>散在、多克隆</b>，而霍奇金 R-S 细胞 EBER 阳性且<b>单克隆</b>（可用 IGH 基因重排证明）。<br><b>vs NK/T 细胞淋巴瘤</b>：看有无坏死、血管中心性浸润和 <span class="mk">CD56+</span>（NK 细胞标记）。</div></div>
+</div>
+<div class="m">
+<h3><span class="tag tag-e">方法</span>活检取材与两步鉴别</h3>
+<figure class="fig" data-visual-id="biopsy-methods-compare" data-visual-relation="FNA 只能筛细胞形态、看不到结构；CNB 取组织条但结构不全；完整切除是淋巴瘤诊断金标准" data-visual-source="细针穿刺细胞学检查创伤最小……粗针穿刺能够取到一小段组织……完整切除活检……是金标准" data-visual-title="细针、粗针与完整切除活检对比" data-visual-type="对照表">
+<div class="tscroll">
+<table>
+<thead><tr><th>方式</th><th>获得</th><th>能做</th><th>局限</th><th>定位</th></tr></thead>
+<tbody>
+<tr><td><b>细针穿刺</b><br><span class="note">FNA</span></td><td>细胞、血液、涂片</td><td>细胞学初筛；快速区分炎症 / 肿瘤 / 转移瘤；有限的免疫组化</td><td><b>看不到组织结构</b>——无法判断滤泡保留、包膜浸润，无法定淋巴瘤亚型</td><td>筛查（涂片见成团癌细胞或典型炎细胞，可避免不必要的手术）</td></tr>
+<tr><td><b>粗针穿刺</b><br><span class="note">CNB</span></td><td>1~2mm 直径的组织条</td><td>看到部分结构；免疫组化＋部分分子检测；必要时留样本做流式、遗传学</td><td>结构不全，滤泡性与弥漫性病变难区分</td><td>过渡 / 补充</td></tr>
+<tr><td><b>完整切除</b></td><td>完整淋巴结＋被膜</td><td>结构完整；免疫组化＋分子 / 遗传学全部可做</td><td>有创、需手术，深部淋巴结不易操作</td><td><b>金标准</b></td></tr>
+</tbody>
+</table>
+</div>
+</figure>
+<p class="pitline">⚠ 怀疑淋巴瘤 → 首选<b>完整切除活检</b>（诊断依赖结构＋免疫表型＋遗传学综合判断）。最好<b>第一次取材就与临床沟通</b>；只有细针材料而临床高度怀疑淋巴瘤时，报告要明确写“<b>取材不足，无法分类，建议完整切除活检</b>”——不要硬报一个亚型，报错了比不报的后果更严重。</p>
+<figure class="fig" data-visual-id="biopsy-decision-flow" data-visual-relation="小活检经广谱标记在癌与淋巴瘤之间分流；淋巴来源先定大方向暂缓手术，再按 B/T/NK 细分亚型" data-visual-source="第一步：明确是上皮还是淋巴，用广谱标记。第二步：再具体区分，用谱系区分" data-visual-title="小块活检：癌与淋巴瘤的两步鉴别路径" data-visual-type="决策流程图">
+<div class="dec">
+<div class="dec-node"><b>入口：小活检组织</b>｜胃镜咬下的黏膜或淋巴结穿刺——一团<b>小蓝圆细胞</b>，无角化、无明显巢团，形态分不出路。活检中<b>癌与淋巴瘤的鉴别是核心任务</b>。</div>
+<div class="darr">↓　<b>第一步</b>　广谱标记定来源</div>
+<div class="dec-branch" data-grid="">
+<div class="dec-node dec-onc"><b>CK 阳性 → 上皮来源</b><br>诊断癌（尤其低分化癌、小细胞癌等小蓝圆细胞癌）→ 首选手术：<b>扩大切除＋淋巴结清扫</b>。</div>
+<div class="dec-node dec-lym"><b>LCA（CD45）阳性 → 淋巴造血来源</b><br>先报大方向：<b>暂缓手术，转血液科准备化疗</b>；第二步用谱系标记细分 <b>B / T / NK</b>，确定亚型。</div>
+</div>
+<div class="dec-node dec-soft">广谱标记后仍定不了具体类型，但已确定是淋巴瘤？→ 先把大方向报出去，让临床暂不急着手术，后续补做细分标记。</div>
+<div class="dec-alert">⚠ 双向误判都有代价：把淋巴瘤当癌——病人接受一次不该做的大手术；把癌当淋巴瘤——病人错过手术时机。</div>
+</div>
+</figure>
+</div>
+</section>
+<!-- ============ PART D ============ -->
+<section class="part" data-spy="" id="part-d">
+<div class="part-head"><span class="pn">D</span><h2>标记与基因：本章要背的核心</h2></div>
+<div class="m">
+<h3><span class="tag tag-e">必背</span>免疫组化标记速查</h3>
+<figure class="fig" data-visual-id="ihc-marker-panel" data-visual-relation="按谱系主线、谱系扩展、分化阶段与疾病三组整理常用标记；经典霍奇金RS细胞的阴性组合是例外要点" data-visual-source="CD3是T细胞的标记，CD20是B细胞的……TdT是前驱或者原始的淋巴细胞……CD138是浆细胞……CD1a朗格汉斯细胞组织增生" data-visual-title="免疫组化标记速查表" data-visual-type="对照表">
+<div class="tscroll">
+<table>
+<thead><tr><th>标记</th><th>意义</th><th>提示 / 例外</th></tr></thead>
+<tbody>
+<tr class="grp"><td colspan="3">谱系主线（先记这四条）</td></tr>
+<tr><td><span class="mk">CD3</span></td><td>T 细胞</td><td>石蜡切片上 T 系<b>最特异</b>；阳性集中于副皮质区</td></tr>
+<tr><td><span class="mk">CD20</span></td><td>B 细胞</td><td>阳性集中于滤泡；CLL/SLL 为弱阳性</td></tr>
+<tr><td><span class="mk">CD16</span> / <span class="mk">CD56</span></td><td>NK 细胞</td><td>细胞毒性颗粒相关分子辅助</td></tr>
+<tr><td><span class="mk">MPO</span></td><td>髓系特异标志（髓过氧化物酶）</td><td>对应 POX 染色，区分髓系与淋巴系</td></tr>
+<tr class="grp"><td colspan="3">谱系扩展（同谱系泛标）</td></tr>
+<tr><td>B 系扩展</td><td colspan="2"><span class="mk">CD79α</span><span class="mk">PAX5</span><span class="mk">CD19</span><span class="mk">CD22</span></td></tr>
+<tr><td>T 系扩展</td><td colspan="2"><span class="mk">CD2</span><span class="mk">CD5</span><span class="mk">CD7</span><span class="mk">CD4</span><span class="mk">CD8</span></td></tr>
+<tr><td>NK 扩展</td><td colspan="2"><span class="mk">CD16</span>＋细胞毒性颗粒相关分子</td></tr>
+<tr class="grp"><td colspan="3">分化阶段与疾病特异</td></tr>
+<tr><td><span class="mk">CD10</span>＋<span class="mk">BCL6</span></td><td>生发中心 B 细胞（滤泡中心细胞）</td><td>滤泡性淋巴瘤、部分弥漫大 B、伯基特表达</td></tr>
+<tr><td><span class="mk">CD5</span>＋<span class="mk">CD23</span></td><td>共表达于 CLL / SLL</td><td>最典型组合；套细胞为 CD23−</td></tr>
+<tr><td><span class="mk">Cyclin D1</span>（CCND1）</td><td>套细胞淋巴瘤标志</td><td>推动 G1→S 期；由 t(11;14) 所致</td></tr>
+<tr><td><span class="mk">TdT</span></td><td>前驱 / 原始淋巴细胞（末端脱氧核苷酸转移酶）</td><td>淋巴母细胞淋巴瘤 / 白血病阳性；<b>坑</b>：正常胸腺皮质生理性阳性</td></tr>
+<tr><td><span class="mk">CD34</span></td><td>干 / 祖细胞</td><td>淋巴母细胞肿瘤配套：CD99、CD10、CD1a（皮质胸腺细胞）</td></tr>
+<tr><td><span class="mk">CD138</span></td><td>浆细胞</td><td>浆细胞瘤、多发性骨髓瘤</td></tr>
+<tr><td><span class="mk">CD68</span></td><td>组织细胞 / 巨噬细胞</td><td>菊池病坏死区阳性</td></tr>
+<tr><td><span class="mk">CD21</span> / <span class="mk">CD35</span></td><td>滤泡树突细胞（FDC）</td><td>显示滤泡树突网，帮助判断滤泡结构是否保留</td></tr>
+<tr><td><span class="mk">CD30</span></td><td>活化淋巴细胞</td><td>经典霍奇金 R-S 细胞阳性、间变大细胞淋巴瘤阳性</td></tr>
+<tr><td><span class="mk">CD15</span></td><td>粒系；经典霍奇金 R-S 细胞常阳性</td><td>与 CD30 联用</td></tr>
+<tr><td><span class="mk">CD45</span>（LCA）</td><td>白细胞共同抗原——淋巴造血细胞通用</td><td><b>例外：经典霍奇金 R-S 细胞阴性</b></td></tr>
+<tr><td><span class="mk">CD1a</span></td><td>朗格汉斯细胞</td><td>朗格汉斯细胞组织细胞增生症特异（咖啡豆样核，下节详述）</td></tr>
+<tr><td><span class="mk">Ki-67</span></td><td>增殖指数</td><td>伯基特 ≈100%；弥漫大 B 常 40%~90%</td></tr>
+</tbody>
+</table>
+</div>
+<figcaption><b>R-S 细胞的例外逻辑</b>：分子层面证实是 B 细胞（存在 IGH 基因重排），却丢失了几乎全部 B 细胞程序——CD45、CD20、CD19、CD79α 阴性，连 B 细胞转录因子都被关闭。所以经典霍奇金＝<span class="mkp">CD30+</span><span class="mkp">CD15+</span><span class="mkn">CD20−</span><span class="mkn">CD45−</span><span class="mkn">CD79α−</span>；而结节性淋巴细胞为主型相反：<span class="mkp">CD45+</span><span class="mkp">CD20+</span><span class="mkn">CD30−</span>。</figcaption>
+</figure>
+</div>
+<div class="m">
+<h3><span class="tag tag-e">核心对比</span>BCL2 开关：阴性变阳性</h3>
+<figure class="fig" data-visual-id="gc-bcl2-panel" data-visual-relation="正常生发中心与伯基特同为 BCL2 阴性，滤泡性淋巴瘤 BCL2 转阳；三标记组合可区分生发中心来源各类型" data-visual-source="正常的生发中心BCL2阴性，然后滤泡性淋巴瘤的BCL2是阳性，这个阴性变阳性的对比正是本章最好记的一组关系" data-visual-title="CD10/BCL6/BCL2 五对象组合对比" data-visual-type="对照矩阵">
+<div class="tscroll">
+<table>
+<thead><tr><th>对象</th><th>CD10</th><th>BCL6</th><th>BCL2</th><th>备注</th></tr></thead>
+<tbody>
+<tr><td>正常生发中心</td><td><b class="mkp">+</b></td><td><b class="mkp">+</b></td><td><b class="mkn">−</b></td><td>靠凋亡淘汰亲和力不足的细胞</td></tr>
+<tr><td>滤泡性淋巴瘤</td><td><b class="mkp">+</b></td><td><b class="mkp">+</b></td><td><b class="mkp">+（特征）</b></td><td>t(14;18) 约 85%~90%</td></tr>
+<tr><td>弥漫大 B · GCB 型</td><td><b class="mkp">+</b></td><td><b class="mkp">+</b></td><td><b class="mkn">可−</b></td><td>预后较好</td></tr>
+<tr><td>弥漫大 B · ABC 型（活化型）</td><td><b class="mkn">−</b></td><td><b class="mkp">可+</b></td><td><b class="mkp">+</b></td><td>预后较差</td></tr>
+<tr><td>伯基特淋巴瘤</td><td><b class="mkp">+</b></td><td><b class="mkp">+</b></td><td><b class="mkn">− 或弱+</b></td><td>Ki-67≈100%</td></tr>
+</tbody>
+</table>
+</div>
+</figure>
+<p><b>机制</b>：<b>BCL6</b> 是转录抑制因子、生发中心形成的核心调控分子；<b>BCL2</b> 是抗凋亡蛋白（正常位于线粒体膜）。生发中心的功能之一就是靠凋亡淘汰亲和力不足的 B 细胞，所以正常生发中心 BCL2 阴性；<b>t(14;18)</b> 把 BCL2 基因并到免疫球蛋白重链基因的强增强子旁 → 持续高表达 → 细胞逃逸凋亡、逐渐积累 → 滤泡性淋巴瘤。</p>
+<p>看到 <b>BCL2 阳性</b>就先想滤泡性淋巴瘤——强提示。<b>BCL2 与 BCL6 是本章最易混淆的一对</b>；部分弥漫大 B 也会表达 BCL2。</p>
+<div class="insight"><b>洞察</b>本章最好记的是一组“开关”：BCL2 在正常生发中心阴性、在滤泡性淋巴瘤转阳。记住开关，比背几十个编号高效。</div>
+</div>
+<div class="m">
+<h3><span class="tag tag-e">必背</span>遗传学速记</h3>
+<figure class="fig" data-visual-id="genetics-core" data-visual-relation="t(14;18)→滤泡性、t(11;14)→套细胞、MYC→伯基特、t(11;18)→MALT耐药、双重打击→DLBCL高危" data-visual-source="遗传学上面如果是14、18易位，则是考虑滤泡性淋巴瘤，如果是11、14，那则考虑是套细胞淋巴瘤。如果是MYC，就是伯基特" data-visual-title="核心遗传学改变与对应疾病" data-visual-type="对应关系表">
+<div class="tscroll">
+<table>
+<thead><tr><th>改变</th><th>机制 / 后果</th><th>指向</th></tr></thead>
+<tbody>
+<tr><td><span class="gene">t(14;18)</span></td><td>BCL2 并入 IgH 强增强子旁 → 抗凋亡持续表达</td><td><b>滤泡性淋巴瘤</b>（约 85%~90%）</td></tr>
+<tr><td><span class="gene">t(11;14)</span></td><td>CCND1 与 IgH 启动子并置 → Cyclin D1 过表达，推动 G1→S</td><td><b>套细胞淋巴瘤</b></td></tr>
+<tr><td><span class="gene">MYC 异位</span>：t(8;14) 最常见，其次 t(8;2)、t(8;22)</td><td>MYC 活化</td><td><b>伯基特淋巴瘤</b></td></tr>
+<tr><td><span class="gene">t(11;18)</span></td><td>API2–MALT1 融合基因</td><td>胃 MALT——<b>抗 HP 治疗反应差</b></td></tr>
+<tr><td><span class="gene">MYC＋BCL2/BCL6 双异位</span></td><td>双重打击淋巴瘤（仅蛋白高表达无异位＝双重表达，预后也差）</td><td>弥漫大 B 高危，预后差</td></tr>
+<tr><td><span class="gene">JAK2 突变</span></td><td>—</td><td>PV / ET / PMF（下节细节，必考）</td></tr>
+<tr><td><span class="gene">费城染色体</span></td><td>—</td><td>CML（下节细节，必考）</td></tr>
+</tbody>
+</table>
+</div>
+</figure>
+</div>
+<div class="m" id="table-main">
+<h3><span class="tag tag-e">一页速查</span>疾病 × 标记 × 基因 综合表</h3>
+<figure class="fig" data-visual-id="disease-marker-gene-table" data-visual-relation="每类疾病的好发人群、关键免疫表型、遗传学改变与核心特征汇总，互相补充不冲突" data-visual-source="把每个肿瘤和疾病特征的标志标记物，还有对应的基因发生的核型改变全部整理在一起，互相补充" data-visual-title="疾病与标记、基因综合速查表" data-visual-type="对照表">
+<div class="tscroll">
+<table style="min-width:760px">
+<thead><tr><th>疾病（好发）</th><th>关键免疫表型</th><th>遗传学</th><th>核心特征</th></tr></thead>
+<tbody>
+<tr class="grp"><td colspan="4">前驱与 B 细胞肿瘤</td></tr>
+<tr><td><b>淋巴母细胞淋巴瘤 / 急性淋巴细胞白血病</b><br><span class="note">儿童青少年；纵隔肿块或骨髓受累</span></td><td><span class="mkp">TdT+</span><span class="mkp">CD34+</span><span class="mkp">CD99+</span><span class="mkp">CD10+</span><span class="mkp">CD1a+</span>（T 系皮质胸腺细胞）</td><td>—</td><td>前驱阶段；进展极快，诊断要快</td></tr>
+<tr><td><b>套细胞淋巴瘤（MCL）</b><br><span class="note">中老年</span></td><td><span class="mkp">CD20+</span><span class="mkp">CD5+</span><span class="mkp">Cyclin D1+</span><span class="mkn">CD23−</span><span class="mkn">CD10−</span></td><td><span class="gene">t(11;14)</span></td><td>CD5+ 但 CD23−，与 CLL/SLL 相对</td></tr>
+<tr><td><b>滤泡性淋巴瘤（FL）</b><br><span class="note">中老年</span></td><td><span class="mkp">CD20+</span><span class="mkp">CD10+</span><span class="mkp">BCL6+</span><span class="mkp">BCL2+</span><span class="mkn">CD5−</span><span class="mkn">CD43−</span></td><td><span class="gene">t(14;18)</span>（约 85%~90%）</td><td>最常见的惰性 B 细胞淋巴瘤；滤泡密集、无极性、星空消失</td></tr>
+<tr><td><b>CLL / SLL</b><br><span class="note">50 岁以上，男性多见</span></td><td><span class="mkp">CD20 弱+</span><span class="mkp">CD5+</span><span class="mkp">CD23+</span><span class="mkp">LEF1+</span><span class="mkp">CD43+</span><span class="mkn">CD10−</span><span class="mkn">Cyclin D1−</span><span class="mkn">FMC7−</span></td><td>—</td><td>惰性；假生发中心；可 Richter 转化</td></tr>
+<tr><td><b>弥漫大 B（DLBCL）· GCB 型</b><br><span class="note">中老年约 60 岁；结外多见</span></td><td><span class="mkp">CD20+</span><span class="mkp">CD45+</span><span class="mkp">PAX5+</span><span class="mkp">CD10+</span> 或 <span class="mkp">BCL6+</span><span class="mkn">BCL2 可−</span></td><td>可有 MYC/BCL2/BCL6 异位（双打击＝高危）</td><td>最常见 B 细胞淋巴瘤（成人 NHL 的 30%~40%）；R-CHOP 可治愈</td></tr>
+<tr><td><b>弥漫大 B · ABC 型（non-GCB）</b></td><td><span class="mkn">CD10−</span><span class="mkp">MUM1 常+</span><span class="mkp">BCL2+</span></td><td>同上</td><td>预后较 GCB 型差</td></tr>
+<tr><td><b>伯基特淋巴瘤（BL）</b><br><span class="note">儿童青少年；HIV（免疫缺陷型）</span></td><td><span class="mkp">CD10+</span><span class="mkp">BCL6+</span><span class="mkp">CD20+</span><span class="mkn">BCL2−或弱+</span><span class="mkn">TdT−</span><span class="mkn">MUM1−</span><span class="mkp">Ki-67≈100%</span></td><td><span class="gene">MYC</span>：t(8;14)＞t(8;2)＞t(8;22)</td><td>中等一致细胞＋均匀星空；增殖最快但化疗敏感、可治愈</td></tr>
+<tr><td><b>MALT 淋巴瘤（结外边缘区）</b><br><span class="note">成人；胃最常见</span></td><td><span class="mkp">CD20+</span><span class="mkp">BCL2+</span><span class="mkn">CD5−</span><span class="mkn">CD10−</span><span class="mkn">CD23−</span><span class="mkn">Cyclin D1−</span></td><td><span class="gene">t(11;18)</span> API2–MALT1 → 抗 HP 耐药</td><td>淋巴上皮病变；HP+ 早期首选抗 HP 治疗</td></tr>
+<tr class="grp"><td colspan="4">霍奇金淋巴瘤</td></tr>
+<tr><td><b>经典霍奇金（R-S 细胞）</b></td><td><span class="mkp">CD30+</span><span class="mkp">CD15+</span><span class="mkn">CD20−</span><span class="mkn">CD45−</span><span class="mkn">CD79α−</span></td><td>EBER 可阳性且单克隆（IGH 重排证实）</td><td>B 程序丢失的“假非 B”；分型细节下节</td></tr>
+<tr><td><b>结节性淋巴细胞为主型霍奇金</b></td><td><span class="mkp">CD45+</span><span class="mkp">CD20+</span><span class="mkn">CD30−</span></td><td>—</td><td>与经典型相对</td></tr>
+<tr class="grp"><td colspan="4">浆细胞与其他</td></tr>
+<tr><td><b>浆细胞瘤 / 多发性骨髓瘤</b></td><td><span class="mkp">CD138+</span></td><td>—</td><td>下节展开</td></tr>
+<tr><td><b>朗格汉斯细胞组织细胞增生症</b></td><td><span class="mkp">CD1a+</span></td><td>—</td><td>咖啡豆样核（必考，下节）</td></tr>
+<tr class="grp"><td colspan="4">良性 / 结构参照</td></tr>
+<tr><td><b>菊池病</b><br><span class="note">女性多发</span></td><td><span class="mkp">CD68+</span><span class="mkp">CD123+</span></td><td>—</td><td>坏死＋凋亡小体、几乎无中性粒；自限</td></tr>
+<tr><td><b>滤泡树突细胞（FDC）</b></td><td><span class="mk">CD21</span><span class="mk">CD35</span></td><td>—</td><td>显示滤泡树突网，助判滤泡结构</td></tr>
+</tbody>
+</table>
+</div>
+<figcaption>口径说明：经典霍奇金分型、浆细胞肿瘤与朗格汉斯细胞组织细胞增生症的详细内容在下一节；表中只汇总本节已给出的标记结论。</figcaption>
+</figure>
+</div>
+</section>
+<!-- ============ PART E ============ -->
+<section class="part" data-spy="" id="part-e">
+<div class="part-head"><span class="pn">E</span><h2>B 细胞淋巴瘤各论</h2></div>
+<div class="m">
+<h3><span class="tag tag-e">提纲</span>发育阶段总图</h3>
+<p>最提纲挈领的一段：按“肿瘤细胞相当于淋巴细胞发育的哪个阶段”归类，几十个类型压缩成几组——<b>记住这条路径比记住名字有用</b>。</p>
+<figure class="fig" data-visual-id="stage-tumor-map" data-visual-relation="按发育阶段把淋巴瘤压缩为五组：前驱、套区、生发中心、生发中心后、浆细胞，各配关键标记" data-visual-source="按照肿瘤细胞相当于淋巴细胞发育的哪个阶段来归类，了解这一点，几十个类型就可以压缩成五类" data-visual-title="淋巴细胞发育阶段与对应肿瘤" data-visual-type="路径图">
+<div class="sflow">
+<div class="stage"><div class="st-n">① 前驱 / 原始细胞</div><div class="st-m">TdT+ · CD34+ · CD99+ · CD10+</div><div class="st-d">淋巴母细胞淋巴瘤 / 急性淋巴细胞白血病</div></div>
+<div class="arr"><svg height="13" viewBox="0 0 14 14" width="13"><path d="M3 2l6 5-6 5" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2.2"></path></svg></div>
+<div class="stage"><div class="st-n">② 套区成熟 B（未受抗原刺激）</div><div class="st-m">CD20+ · CD5+ · IgM+</div><div class="st-d">套细胞淋巴瘤（Cyclin D1+）</div></div>
+<div class="arr"><svg height="13" viewBox="0 0 14 14" width="13"><path d="M3 2l6 5-6 5" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2.2"></path></svg></div>
+<div class="stage"><div class="st-n">③ 生发中心细胞（受抗原刺激）</div><div class="st-m">CD10+ · BCL6+ · BCL2−</div><div class="st-d">滤泡性淋巴瘤（BCL2 异常转+）、弥漫大 B、伯基特、结节性淋巴细胞为主型霍奇金</div></div>
+<div class="arr"><svg height="13" viewBox="0 0 14 14" width="13"><path d="M3 2l6 5-6 5" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2.2"></path></svg></div>
+<div class="stage"><div class="st-n">④ 生发中心后记忆 B</div><div class="st-m">CD5+ · CD23+ · CD20+</div><div class="st-d">CLL / SLL；MALT（CD20+）</div></div>
+<div class="arr"><svg height="13" viewBox="0 0 14 14" width="13"><path d="M3 2l6 5-6 5" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2.2"></path></svg></div>
+<div class="stage"><div class="st-n">⑤ 浆细胞</div><div class="st-m">CD138+</div><div class="st-d">浆细胞瘤、多发性骨髓瘤</div></div>
+</div>
+<figcaption>每一站都有“关键标记”锚点——先定阶段，再定疾病。</figcaption>
+</figure>
+</div>
+<div class="m dz">
+<h3>CLL / SLL <span class="badge ind">惰性</span></h3>
+<div class="fld"><b>临床</b><div>好发 <b>50 岁以上</b>、男性多见；起病隐匿，多为查体发现淋巴结肿大或体检发现血象异常。全身多发淋巴结肿大（颈部、腋窝、腹股沟，常对称无痛），淋巴细胞绝对计数常 <b>≥5×10<sup>9</sup>/L</b>，可高达数十甚至上百；常伴肝脾肿大、骨髓浸润。部分病人多年不需治疗。</div></div>
+<div class="fld"><b>形态</b><div>结构破坏，形态一致的小淋巴细胞弥漫取代，染色质块状（龟背样）；<b>假生发中心（增殖中心）</b>＝前淋巴细胞＋免疫母细胞聚集，无套区、无 CD10 阳性的中心母细胞——本病的特征性结构，不是真正的生发中心。</div></div>
+<div class="fld"><b>表型</b><div><span class="mkp">CD20 弱+</span><span class="mkp">CD5+</span><span class="mkp">CD23+</span><span class="mkp">LEF1+</span><span class="mkp">CD43+</span>；<span class="mkn">CD10−</span><span class="mkn">Cyclin D1−</span><span class="mkn">FMC7−</span>。<b>CD5+CD23+ 的 B 细胞淋巴瘤即指向本病</b>——最典型的组合。</div></div>
+<div class="fld"><b>转化</b><div>可发生 <b>Richter 转化</b>为弥漫大 B：淋巴结突然快速增大、出现 B 症状、乳酸脱氢酶升高——惰性淋巴瘤“变凶”的典型例子。</div></div>
+<p class="note">对照：与套细胞淋巴瘤同为 CD5+，但 MCL 是 CD23−、Cyclin D1+。</p>
+</div>
+<div class="m dz">
+<h3>滤泡性淋巴瘤（FL）<span class="badge ind">惰性</span></h3>
+<div class="fld"><b>临床</b><div><b>最常见的惰性 B 细胞淋巴瘤</b>；好发中老年。无痛性、慢性进行性的多发淋巴结肿大，可累及骨髓和脾。</div></div>
+<div class="fld"><b>遗传</b><div><span class="gene">t(14;18)</span>，约 85%~90%——BCL2 持续高表达（机制见 D 部分 BCL2 开关）。</div></div>
+<div class="fld"><b>形态</b><div>滤泡性生长：肿瘤性滤泡<b>密集分布，可占据皮质和髓质</b>；大小悬殊、形状不规则；<b>套区消失或明显变薄</b>；缺乏明暗极性；滤泡内<b>无或极少可染体巨噬细胞——星空消失</b>。与反应性增生（大小一致、套区完整、极性明显、有星空）形成鲜明对比。</div></div>
+<div class="fld"><b>表型</b><div><span class="mkp">CD20+</span><span class="mkp">CD10+</span><span class="mkp">BCL6+</span><span class="mkp">BCL2+</span>（异位所致，特征性）；<span class="mkn">CD5−</span><span class="mkn">CD43−</span>。</div></div>
+<p class="pitline">⚠ 看到 BCL2 阳性 → 先想滤泡性淋巴瘤。</p>
+</div>
+<div class="m dz">
+<h3>弥漫大 B 细胞淋巴瘤（DLBCL）<span class="badge aggr">侵袭性 · 可治愈</span></h3>
+<div class="fld"><b>临床</b><div><b>最常见的 B 细胞淋巴瘤</b>，占成人非霍奇金淋巴瘤的 <b>30%~40%</b>；中老年（约 60 岁上下）好发，各年龄段均可发病。结外病变多见：胃肠道、皮肤、中枢神经、骨骼、睾丸，表现为快速增大的肿块。可原发，也可由惰性淋巴瘤（滤泡性、边缘区、CLL/SLL）转化而来。</div></div>
+<div class="fld"><b>形态</b><div>弥漫生长，淋巴结结构<b>完全破坏</b>。大细胞——核大于正常淋巴细胞的 2 倍以上、或大于巨噬细胞核；核仁明显、胞质中等、核分裂多。变异型：中心母细胞型、免疫母细胞型、间变型。Ki-67 常 40%~90%。</div></div>
+<div class="fld"><b>表型</b><div><span class="mkp">CD20+</span><span class="mkp">CD45+</span><span class="mkp">PAX5+</span><span class="mkn">CD3−</span>。</div></div>
+<div class="fld"><b>分型</b><div><b>GCB 型</b>（生发中心型）：表达 CD10 或 BCL6，预后较好；<b>ABC 型</b>（non-GCB / 活化型）：不表达 CD10、常表达 MUM1，预后较差。以前靠免疫组化 Hans 算法近似判定，现在越来越多用基因表达谱。</div></div>
+<div class="fld"><b>治疗</b><div><b>可治愈的侵袭性淋巴瘤代表</b>。标准方案 <b>R-CHOP</b>＝利妥昔单抗（抗 CD20）＋环磷酰胺＋阿霉素＋长春新碱＋泼尼松，可治愈相当一部分病人。</div></div>
+<div class="fld"><b>高危</b><div><b>双重打击</b>＝同时有 MYC 与 BCL2（或 BCL6）的异位，预后差；<b>双重表达</b>＝只有蛋白过量而无异位，预后也比较差——需要额外标注。</div></div>
+</div>
+<div class="m dz">
+<h3>伯基特淋巴瘤（BL）<span class="badge aggr">高度侵袭 · 可治愈</span></h3>
+<div class="fld"><b>临床</b><div>三种变异型：<b>地方型</b>（儿童；下颌骨、面骨）、<b>散发型</b>（儿童；腹部回盲部等结外部位）、<b>免疫缺陷相关型</b>（HIV 患者；淋巴结、骨髓）——相关病毒一致（EBV），差异在好发人群与部位。对化疗高度敏感、治愈率很高，是<b>增殖最快但可治愈</b>的肿瘤之一。</div></div>
+<div class="fld"><b>形态</b><div>中等大小、形态<b>高度一致</b>的 B 细胞；弥漫成片、<b>铺路石样</b>排列；结构完全破坏、无滤泡；<b>星空现象典型而均匀</b>。</div></div>
+<div class="fld"><b>增殖</b><div><b>Ki-67 ≈100%</b>——几乎每个细胞都在增殖，最重要的量化特征。</div></div>
+<div class="fld"><b>表型</b><div><span class="mkp">CD10+</span><span class="mkp">BCL6+</span><span class="mkp">CD20+</span><span class="mkn">BCL2−或弱+</span><span class="mkn">TdT−</span><span class="mkn">MUM1−</span>——标志与正常生发中心基本一致。</div></div>
+<div class="fld"><b>遗传</b><div><b>MYC 异位</b>：t(8;14) 最常见，其次 t(8;2)、t(8;22)。</div></div>
+<figure class="fig" data-visual-id="burkitt-vs-dlbcl" data-visual-relation="两型在细胞大小、一致性、星空、Ki-67、BCL2、MYC 与年龄上系统可分" data-visual-source="细胞大小的话弥漫大B细胞淋巴瘤很显然更大……Ki-67伯基特接近百分之百弥漫大B只有40~90" data-visual-title="伯基特与弥漫大B细胞淋巴瘤鉴别" data-visual-type="对照表">
+<div class="tscroll">
+<table style="min-width:520px">
+<thead><tr><th>鉴别点</th><th>伯基特</th><th>弥漫大 B（DLBCL）</th></tr></thead>
+<tbody>
+<tr><td>细胞</td><td>中等大小、<b>高度一致</b></td><td>大、大小不一</td></tr>
+<tr><td>星空现象</td><td>典型、均匀</td><td>不典型</td></tr>
+<tr><td>Ki-67</td><td>≈100%</td><td>40%~90%</td></tr>
+<tr><td>BCL2</td><td>− 或弱+</td><td>常+</td></tr>
+<tr><td>MYC</td><td>常有异位 t(8;14)</td><td>仅少数有 MYC 异位</td></tr>
+<tr><td>好发年龄</td><td>儿童、青少年</td><td>老年（约 60 岁）</td></tr>
+</tbody>
+</table>
+</div>
+</figure>
+</div>
+<div class="m dz">
+<h3>MALT 淋巴瘤（结外边缘区）<span class="badge ind">惰性</span></h3>
+<div class="fld"><b>定位</b><div><b>结外最常见的 B 细胞淋巴瘤类型</b>。好发于有黏膜的器官：<b>胃最常见</b>，还有小肠、唾液腺、甲状腺、肺、眼附属器、皮肤。</div></div>
+<div class="fld"><b>路径</b><div>胃 MALT 的独特因果链：长期<b>幽门螺杆菌（HP）感染</b> → 慢性胃炎、淋巴组织增生 → 边缘区 B 细胞单克隆增殖 → MALT。</div></div>
+<div class="fld"><b>形态</b><div>黏膜固有层内弥漫的中小淋巴细胞浸润，伴<b>淋巴上皮病变</b>——肿瘤细胞浸润并破坏腺上皮形成淋巴上皮灶，特征性形态。</div></div>
+<div class="fld"><b>治疗</b><div>考点：早期、HP 阳性的胃 MALT，<b>首选抗 HP 治疗</b>（抗生素＋抑酸）——相当一部分病人可达完全缓解，用抗生素治疗肿瘤的著名例子。</div></div>
+<div class="fld"><b>耐药</b><div><span class="gene">t(11;18)</span>（API2–MALT1 融合基因）阳性者对抗 HP 治疗反应差 → 考虑放疗或化疗。</div></div>
+<div class="fld"><b>表型</b><div><span class="mkp">CD20+</span><span class="mkp">BCL2+</span>；<span class="mkn">CD5−</span><span class="mkn">CD10−</span><span class="mkn">CD23−</span><span class="mkn">Cyclin D1−</span>——CD10−＝非生发中心来源；CD5−＝区别于 CLL/SLL 与套细胞；Cyclin D1−＝排除套细胞。</div></div>
+</div>
+</section>
+<!-- ============ PART F ============ -->
+<section class="part" data-spy="" id="part-f">
+<div class="part-head"><span class="pn">F</span><h2>临床线索与治疗</h2></div>
+<div class="m">
+<h3><span class="tag tag-e">考点</span>年龄是最好的鉴别线索</h3>
+<figure class="fig" data-visual-id="age-predilection" data-visual-relation="儿童集中于淋巴母细胞、伯基特、经典霍奇金、间变大细胞；成人以惰性类型与弥漫大B为主" data-visual-source="看病例先看年龄，能省掉一半的鉴别……浆细胞淋巴瘤慢性淋巴细胞白血病在儿童基本上见不到" data-visual-title="儿童与成人好发淋巴瘤类型对照" data-visual-type="对照卡">
+<div class="duo2" data-grid="" style="margin-top:0">
+<div class="mm-c"><h4>儿童 / 青少年（类型相对集中）</h4>淋巴母细胞淋巴瘤——纵隔肿块或骨髓受累；伯基特——腹部包块或颌面部肿块；经典霍奇金——颈部淋巴结（结节硬化型 / 混合细胞型）；间变性大细胞淋巴瘤。<b>CLL/SLL 在儿童基本见不到。</b></div>
+<div class="mm-c"><h4>成人 / 老年（年龄越大比例越高）</h4>弥漫大 B、滤泡性、CLL/SLL、套细胞、边缘区淋巴瘤。老年人还要考虑免疫衰退的影响——EBV 相关淋巴增殖性疾病更多见。</div>
+</div>
+<figcaption>年龄是淋巴瘤诊断里<b>最有价值的一条临床线索</b>。</figcaption>
+</figure>
+<div class="insight"><b>洞察</b>看病例先看年龄，能省掉一半的鉴别：儿童＋腹部包块 → 大概率伯基特；老年＋全身淋巴结肿大＋淋巴细胞增高 → 大概率 CLL/SLL。</div>
+</div>
+<div class="m">
+<h3>治疗思路：全身疾病，不是局部肿块</h3>
+<div class="duo2" data-grid="" style="margin-top:0">
+<div class="mm-c"><h4>癌＝局部疾病</h4>逐步浸润、转移；早期以手术切除为主，晚期依赖全身治疗。</div>
+<div class="mm-c hot"><h4>淋巴瘤＝系统性疾病</h4>淋巴细胞本身全身循环——看似局限在一个淋巴结，本质是全身性的。首选<b>全身化疗</b>，部分类型加放疗，再配合靶向药物（如抗 CD20）与免疫治疗；手术只承担活检取材和少数特殊情况（胃肠道局部病变切除、脾切除）。</div>
+</div>
+<div class="fld" style="margin-top:12px"><b>要准</b><div>诊断报错双向都有害：淋巴瘤报成癌 → 不必要的扩大手术；癌报成淋巴瘤 → 错过手术时机。</div></div>
+<div class="fld"><b>要快</b><div><b>伯基特淋巴瘤、淋巴母细胞淋巴瘤</b>几天之内就可能明显进展——病理科遇到高度怀疑的病例要优先处理。</div></div>
+<div class="insight"><b>洞察</b>淋巴瘤的风险常常不在“晚”，而在“误”。常见误解是到了晚期就没救——实际上较晚期淋巴瘤的治疗反应与预后常好于很多实体癌，不少能达到完全缓解；但它容易复发，需要长期随访。</div>
+</div>
+</section>
+</main>
+<template id="share-cover">
+<svg height="512" viewBox="0 0 512 512" width="512" xmlns="http://www.w3.org/2000/svg">
+<rect fill="#edf3f6" height="512" width="512"></rect>
+<circle cx="256" cy="256" fill="#0e7490" r="204"></circle>
+<defs>
+<circle fill="#a9dbe6" id="sc" r="4.2"></circle>
+<circle fill="#f2fafb" id="ss" r="11.5"></circle>
+</defs>
+<g opacity="0.55">
+<use href="#sc" x="150" y="160"></use><use href="#sc" x="195" y="120"></use><use href="#sc" x="250" y="105"></use>
+<use href="#sc" x="305" y="130"></use><use href="#sc" x="340" y="180"></use><use href="#sc" x="150" y="220"></use>
+<use href="#sc" x="200" y="250"></use><use href="#sc" x="255" y="285"></use><use href="#sc" x="310" y="255"></use>
+<use href="#sc" x="350" y="225"></use><use href="#sc" x="175" y="320"></use><use href="#sc" x="240" y="345"></use>
+<use href="#sc" x="300" y="330"></use><use href="#sc" x="130" y="270"></use><use href="#sc" x="360" y="290"></use>
+<use href="#sc" x="225" y="175"></use><use href="#sc" x="285" y="185"></use><use href="#sc" x="170" y="255"></use>
+<use href="#sc" x="325" y="140"></use><use href="#sc" x="140" y="190"></use><use href="#sc" x="280" y="320"></use>
+<use href="#sc" x="205" y="305"></use>
+</g>
+<use href="#ss" x="215" y="185"></use>
+<use href="#ss" x="285" y="150"></use>
+<use href="#ss" x="165" y="300"></use>
+<use href="#ss" x="305" y="290"></use>
+<use href="#ss" x="250" y="260"></use>
+<use href="#ss" x="185" y="205"></use>
+<use href="#ss" x="330" y="215"></use>
+<use href="#ss" x="240" y="320"></use>
+<circle cx="256" cy="256" fill="none" opacity="0.55" r="168" stroke="#8fd0de" stroke-width="9"></circle>
+</svg>
+</template>
+<script>
+(function(){
+  /* 星空点阵生成（确定性伪随机，两种主题均用变量取色） */
+  var NS='http://www.w3.org/2000/svg';
+  function seedRnd(s){return function(){s=(s*9301+49297)%233280;return s/233280;};}
+  document.querySelectorAll('svg.sky').forEach(function(svg){
+    var rnd=seedRnd(+svg.dataset.seed||7);
+    var cx=160, cy=106, R=96;
+    var cells=+svg.dataset.cells||60, stars=+svg.dataset.stars||7;
+    if(svg.dataset.pole==='1'){
+      var p=document.createElementNS(NS,'circle');
+      p.setAttribute('cx',cx-26);p.setAttribute('cy',cy-16);p.setAttribute('r',R*0.5);
+      p.setAttribute('fill','var(--sky-pole)');p.setAttribute('opacity','.3');
+      svg.appendChild(p);
+    }
+    for(var i=0;i<cells;i++){
+      var a=rnd()*Math.PI*2, d=Math.sqrt(rnd())*R*0.97;
+      var c=document.createElementNS(NS,'circle');
+      c.setAttribute('cx',(cx+Math.cos(a)*d).toFixed(1));
+      c.setAttribute('cy',(cy+Math.sin(a)*d).toFixed(1));
+      c.setAttribute('r',(1.4+rnd()*1.6).toFixed(1));
+      c.setAttribute('fill','var(--sky-cell)');
+      c.setAttribute('opacity',(0.35+rnd()*0.5).toFixed(2));
+      svg.appendChild(c);
+    }
+    for(var j=0;j<stars;j++){
+      var a2=rnd()*Math.PI*2, d2=Math.sqrt(rnd())*R*0.78;
+      var st=document.createElementNS(NS,'circle');
+      st.setAttribute('cx',(cx+Math.cos(a2)*d2).toFixed(1));
+      st.setAttribute('cy',(cy+Math.sin(a2)*d2).toFixed(1));
+      st.setAttribute('r',(5.5+rnd()*3).toFixed(1));
+      st.setAttribute('fill','var(--sky-star)');
+      svg.appendChild(st);
+    }
+    if(svg.dataset.ring==='1'){
+      var rg=document.createElementNS(NS,'circle');
+      rg.setAttribute('cx',cx);rg.setAttribute('cy',cy);rg.setAttribute('r',R*0.88);
+      rg.setAttribute('fill','none');rg.setAttribute('stroke','var(--sky-ring)');
+      rg.setAttribute('stroke-width','9');rg.setAttribute('opacity','.8');
+      svg.appendChild(rg);
+    }
+  });
+  /* 导航高亮 */
+  var secs=[].slice.call(document.querySelectorAll('[data-spy]'));
+  var chips=[].slice.call(document.querySelectorAll('.nav-chip'));
+  function spy(){
+    var y=window.scrollY+92, cur=null;
+    secs.forEach(function(s){ if(s.offsetTop<=y) cur=s.id; });
+    chips.forEach(function(c){ c.classList.toggle('active', c.getAttribute('href')==='#'+cur); });
+  }
+  chips.forEach(function(c){ c.addEventListener('click',function(){
+    chips.forEach(function(x){x.classList.remove('active');});
+    c.classList.add('active');
+  });});
+  window.addEventListener('scroll',spy,{passive:true});
+  spy();
+})();
+</script>
+</body></html>

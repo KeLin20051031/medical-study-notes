@@ -1,0 +1,801 @@
+<!DOCTYPE html><html lang="zh-CN" data-recap-state="ok"><head><script>(function (measureRoot) {
+  var RESIZE = 'voice-recorder:resize';
+  var MEASURE = 'voice-recorder:measure';
+  var SCROLL = 'voice-recorder:scroll';
+  var STATE_ATTRIBUTE = 'data-recap-state';
+  var DEFAULT_STATE = 'ok';
+  var MEASURE_FALLBACK_DELAY = 120;
+  var pending = false;
+  var pendingTimer = null;
+  var lastHeight = 0;
+  var lastBackgroundColor;
+  var lastViewportHeight = window.innerHeight;
+  var expanding = 0;
+  var raf = window.requestAnimationFrame
+    || window.webkitRequestAnimationFrame
+    || function (callback) { return setTimeout(callback, 16); };
+
+  function readState() {
+    try {
+      return document.documentElement.getAttribute(STATE_ATTRIBUTE) || DEFAULT_STATE;
+    } catch (error) {
+      return DEFAULT_STATE;
+    }
+  }
+
+  function isBlankColor(color) {
+    return !color || color === 'transparent' || /^rgba\([^)]*,\s*0\s*\)$/.test(color);
+  }
+
+  function readBackgroundColor() {
+    try {
+      var elements = [document.body, document.documentElement];
+      for (var i = 0; i < elements.length; i += 1) {
+        if (!elements[i]) continue;
+        var color = getComputedStyle(elements[i]).backgroundColor;
+        if (isBlankColor(color)) continue;
+        // 半透明色无法直接作为外层底色，交给现有主题默认色兜底。
+        if (/^rgba\(/.test(color) && !/,\s*1\s*\)$/.test(color)) return '';
+        return color;
+      }
+    } catch (error) {
+      // 取色失败不影响高度同步。
+    }
+    return '';
+  }
+
+  function measure() {
+    pending = false;
+    if (pendingTimer) {
+      clearTimeout(pendingTimer);
+      pendingTimer = null;
+    }
+    var body = document.body;
+    if (!body) return;
+    var style = getComputedStyle(body);
+    var height = Math.ceil(Math.max(body.scrollHeight, body.offsetHeight)
+      + (parseFloat(style.marginTop) || 0) + (parseFloat(style.marginBottom) || 0));
+    // 纪要只量 body。html 的百分比高度会跟随 iframe，叠加内边距后会反复撑高。
+    if (measureRoot) {
+      // 图文网页还要包含折叠到 body 外的首尾边距和小数像素。
+      var root = document.documentElement;
+      var rootHeight = root.getBoundingClientRect ? root.getBoundingClientRect().height : root.offsetHeight;
+      height = Math.max(height, Math.ceil(rootHeight || 0));
+      // 例如 100vh 封面后还有正文，iframe 每次扩高都会让封面再变高。
+      var resizedByParent = window.innerHeight !== lastViewportHeight && window.innerHeight === lastHeight;
+      lastViewportHeight = window.innerHeight;
+      expanding = resizedByParent && height > lastHeight ? expanding + 1 : 0;
+    }
+    var backgroundColor = readBackgroundColor();
+    if (height <= 0 || (height === lastHeight && backgroundColor === lastBackgroundColor)) return;
+    lastHeight = height;
+    lastBackgroundColor = backgroundColor;
+    var layout = {
+      type: RESIZE,
+      height: height,
+      backgroundColor: backgroundColor,
+      state: readState(),
+    };
+    if (expanding >= 2) layout.useViewportHeight = true;
+    window.parent.postMessage(layout, '*');
+  }
+
+  function reportHeight() {
+    if (pending) return;
+    pending = true;
+    // rAF 在后台标签或被节流时可能长期不触发，用定时器兜底解锁，避免闩锁永久卡住。
+    pendingTimer = setTimeout(measure, MEASURE_FALLBACK_DELAY);
+    raf(measure);
+  }
+
+  window.addEventListener('message', function (event) {
+    if (event.source !== window.parent || !event.data || event.data.type !== MEASURE) return;
+    lastHeight = 0;
+    reportHeight();
+  });
+
+  function scrollToAnchor(hash) {
+    if (window.parent === window || !hash || hash.charAt(0) !== '#') return;
+    // 保留原生导航，直接读取浏览器选中的目标；ID 编码、旧式 name 和 :target 语义均由浏览器处理。
+    var target = document.querySelector(':target');
+    if (!target) {
+      var name = hash.slice(1);
+      try { name = decodeURIComponent(name); } catch (error) { /* 保留非标准编码的 ID。 */ }
+      if (name && name.toLowerCase() !== 'top') return;
+    }
+    if (target && !target.getClientRects().length) return;
+    // :target 或正文 hashchange 处理可能展开内容，先同步高度，避免父页按旧高度截断坐标。
+    measure();
+    // 使用正文文档坐标：原生导航可能先滚动旧尺寸的 iframe，全文扩高后内部滚动会归零。
+    var top = target ? target.getBoundingClientRect().top + (window.pageYOffset || 0) : 0;
+    if (target) top -= parseFloat(getComputedStyle(target).scrollMarginTop) || 0;
+    if (!isFinite(top)) return;
+    window.parent.postMessage({ type: SCROLL, top: Math.max(0, top) }, '*');
+  }
+
+  if (document.addEventListener) {
+    document.addEventListener('click', function (event) {
+      if (event.defaultPrevented || event.button !== 0
+        || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+      var link = event.target;
+      while (link && (!link.tagName || link.tagName.toLowerCase() !== 'a')) link = link.parentNode;
+      if (!link || window.parent === window) return;
+      var previousURL = window.location.href;
+      // 捕获阶段只观察。等正文的 document/window 委托及默认动作完成后再检查是否被取消。
+      setTimeout(function () {
+        if (event.defaultPrevented || window.location.href !== previousURL || link.hasAttribute('download')) return;
+        var base = document.querySelector('base[target]');
+        var target = link.getAttribute('target') || (base && base.getAttribute('target'));
+        if (target && target.toLowerCase() !== '_self') return;
+        var href = link.href;
+        if (typeof href !== 'string' || href !== previousURL) return;
+        var separator = href.indexOf('#');
+        // 只补同一 URL 的重复点击；新的 fragment 由原生导航和 hashchange 处理。
+        if (separator >= 0) scrollToAnchor(href.slice(separator));
+      }, 0);
+    }, true);
+  }
+  window.addEventListener('hashchange', function () {
+    var href = window.location.href;
+    setTimeout(function () {
+      if (window.location.href !== href) return;
+      var separator = href.indexOf('#');
+      // location.hash 无法区分没有 fragment 和空 #；前者保留浏览器的历史位置恢复。
+      if (separator >= 0) scrollToAnchor(href.slice(separator));
+    }, 0);
+  });
+
+  function watchImages() {
+    var images = document.images || [];
+    for (var i = 0; i < images.length; i += 1) {
+      if (images[i].complete || !images[i].addEventListener) continue;
+      images[i].addEventListener('load', reportHeight);
+      images[i].addEventListener('error', reportHeight);
+    }
+  }
+
+  function observe() {
+    if (window.ResizeObserver) {
+      var sizeObserver = new ResizeObserver(reportHeight);
+      sizeObserver.observe(document.documentElement);
+      if (document.body) sizeObserver.observe(document.body);
+    }
+    if (window.MutationObserver) {
+      // 子树变化也要观察：未标注宽高的图片和异步样式都会改变正文高度。
+      new MutationObserver(reportHeight).observe(document.documentElement, {
+        attributes: true,
+        attributeFilter: ['class', 'style', 'data-theme'],
+        childList: true,
+        subtree: true,
+      });
+    }
+    if (window.matchMedia) {
+      var theme = window.matchMedia('(prefers-color-scheme: dark)');
+      if (theme.addEventListener) theme.addEventListener('change', reportHeight);
+      else if (theme.addListener) theme.addListener(reportHeight);
+    }
+    watchImages();
+    reportHeight();
+    if (document.fonts && document.fonts.ready && document.fonts.ready.then) {
+      document.fonts.ready.then(reportHeight);
+    }
+  }
+
+  if (document.readyState === 'loading' && document.addEventListener) {
+    document.addEventListener('DOMContentLoaded', observe);
+  } else {
+    observe();
+  }
+  window.addEventListener('load', reportHeight);
+  window.addEventListener('resize', reportHeight);
+})(false);</script>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="content-status" content="substantive">
+<title>骨髓增生异常肿瘤（MDS）</title>
+<meta name="artifact-kind" content="doc">
+<style>
+:root{
+  color-scheme:light dark;
+  --page-bg:#f5f6f8;
+  --surface:#ffffff;
+  --surface-2:#f8f9fb;
+  --text:#1b2229;
+  --muted:#5a6470;
+  --accent:#b93327;
+  --accent-soft:#faeceb;
+  --on-accent:#ffffff;
+  --border:#e2e6ea;
+  --scale-sev:#c43d30;
+  --scale-mod:#e59a56;
+  --scale-mild:#f2cf8f;
+  --shadow:0 1px 2px rgba(27,34,41,.04);
+}
+@media (prefers-color-scheme: dark){
+  :root{
+    --page-bg:#111519;
+    --surface:#1a2027;
+    --surface-2:#161c22;
+    --text:#e8ecf0;
+    --muted:#9aa4af;
+    --accent:#ef7a6c;
+    --accent-soft:#2b1e1d;
+    --on-accent:#2a1512;
+    --border:#2a323c;
+    --scale-sev:#a8382c;
+    --scale-mod:#b57a3e;
+    --scale-mild:#9c8146;
+    --shadow:none;
+  }
+}
+*{box-sizing:border-box}
+html,body{background-color:var(--page-bg)}
+body{margin:0;font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Hiragino Sans GB","Microsoft YaHei","Segoe UI",sans-serif;color:var(--text);font-size:15px;line-height:1.7;-webkit-text-size-adjust:100%}
+.wrap{max-width:840px;margin:0 auto;padding:0 20px}
+h1,h2,h3,h4,p,ul,ol,figure{margin:0;padding:0}
+b{font-weight:700}
+
+.hero{padding:52px 0 26px}
+.overline{font-size:12px;letter-spacing:.2em;color:var(--accent);font-weight:800;margin-bottom:14px}
+.hero h1{font-size:clamp(26px,6.4vw,36px);line-height:1.25;font-weight:800;letter-spacing:.01em;margin-bottom:12px}
+.hero h1 .en{color:var(--accent)}
+.hero-sub{font-size:14.5px;color:var(--muted);line-height:1.8;max-width:640px}
+
+.part-head{display:flex;align-items:baseline;gap:12px;margin:44px 0 16px;padding-bottom:10px;border-bottom:1px solid var(--border)}
+.part-no{font-size:12px;font-weight:800;color:var(--accent);letter-spacing:.16em;white-space:nowrap}
+.part-head h2{font-size:20px;font-weight:800}
+main{padding-bottom:72px}
+
+.module{background:var(--surface);border:1px solid var(--border);border-radius:16px;padding:22px 22px 20px;margin-bottom:16px;box-shadow:var(--shadow)}
+@media (max-width:480px){.module{padding:18px 16px 16px}}
+.module h3{font-size:17px;font-weight:800;line-height:1.45;margin-bottom:8px}
+.lead{font-size:14px;line-height:1.7}
+.lead + .fig, .lead + figure, h3 + .fig, h3 + figure{margin-top:14px}
+.mod-text{margin-top:14px;font-size:13.5px;line-height:1.7}
+.note{margin-top:14px;padding:10px 14px;background:var(--surface-2);border-left:3px solid var(--accent);border-radius:0 10px 10px 0;font-size:13px;line-height:1.65}
+.note b{color:var(--accent)}
+.fig-foot{margin-top:10px;font-size:12.5px;color:var(--muted)}
+
+.lab-sheet{border:1px solid var(--border);border-radius:12px;padding:14px 16px;background:var(--surface-2)}
+.lab-title{font-size:12px;font-weight:700;color:var(--muted);letter-spacing:.06em;padding-bottom:8px;border-bottom:1px solid var(--border)}
+.lab-row{display:flex;flex-wrap:wrap;align-items:baseline;gap:2px 10px;padding:9px 0;border-bottom:1px dashed var(--border)}
+.lab-name{font-size:13px;font-weight:600;flex:0 0 84px}
+.lab-name i{font-style:normal;color:var(--muted);font-size:11px;margin-left:3px}
+.lab-val{font-size:16px;font-weight:800}
+.lab-val em{font-style:normal;font-size:11px;font-weight:700;color:var(--accent);background:var(--accent-soft);padding:2px 8px;border-radius:999px;margin-left:2px;white-space:nowrap}
+.lab-note{flex:1 1 auto;text-align:right;font-size:12px;color:var(--muted)}
+.hb-scale{padding:2px 0 10px;border-bottom:1px dashed var(--border)}
+.hb-track-wrap{position:relative;padding-top:15px}
+.hb-track{display:flex;height:10px;border-radius:6px;overflow:hidden}
+.hb-seg{display:block;height:100%}
+.s1{background:var(--scale-sev)}
+.s2{background:var(--scale-mod)}
+.s3{background:var(--scale-mild)}
+.hb-seg.s1{width:50%}
+.hb-seg.s2{width:25%}
+.hb-seg.s3{width:25%}
+.hb-marker{position:absolute;top:0;transform:translateX(-50%);left:39.2%;font-size:11px;font-weight:800;color:var(--accent);text-align:center;line-height:1.3}
+.hb-marker::after{content:"";display:block;width:2px;height:9px;background:var(--accent);margin:0 auto}
+.hb-legend{display:flex;flex-wrap:wrap;gap:4px 14px;margin-top:8px;font-size:11.5px;color:var(--muted)}
+.hb-legend i{display:inline-block;width:9px;height:9px;border-radius:3px;margin-right:4px;vertical-align:-1px}
+.lab-conclusion{margin-top:12px;padding:10px 12px;background:var(--accent-soft);border-radius:8px;font-size:13px;font-weight:700;text-align:center;line-height:1.6}
+
+.branch-root{margin:0 auto;max-width:280px;text-align:center;border:2px solid var(--accent);border-radius:12px;padding:10px 16px;font-weight:800;font-size:15px;background:var(--surface)}
+.branch-root span{display:block;font-size:12px;color:var(--muted);font-weight:500;margin-top:2px}
+.conn-3,.conn-2{position:relative;height:18px}
+.conn-3::before,.conn-2::before{content:"";position:absolute;left:50%;top:0;width:2px;height:18px;background:var(--border);transform:translateX(-50%)}
+@media (min-width:640px){
+  .conn-3::before,.conn-2::before{height:9px}
+  .conn-3::after{content:"";position:absolute;top:9px;left:16.66%;right:16.66%;border-top:2px solid var(--border)}
+  .conn-2::after{content:"";position:absolute;top:9px;left:25%;right:25%;border-top:2px solid var(--border)}
+  .conn-3 b,.conn-2 b{position:absolute;top:9px;width:2px;height:9px;background:var(--border)}
+  .conn-3 b:nth-of-type(1){left:16.66%}
+  .conn-3 b:nth-of-type(2){left:50%;transform:translateX(-50%)}
+  .conn-3 b:nth-of-type(3){left:83.33%}
+  .conn-2 b:nth-of-type(1){left:25%}
+  .conn-2 b:nth-of-type(2){left:75%}
+}
+.branch-grid{display:grid;gap:10px}
+@media (min-width:640px){.branch-grid{grid-template-columns:repeat(3,1fr)}}
+.branch-card{border:1px solid var(--border);border-radius:12px;padding:12px 14px;background:var(--surface-2);text-align:center}
+.branch-card h4{font-size:14px;margin-bottom:6px}
+.branch-card p{font-size:12.5px;color:var(--muted);line-height:1.55}
+.bc-hl{background:var(--accent-soft);border-color:var(--accent)}
+.bc-hl h4{color:var(--accent)}
+.bc-hl p{color:var(--text)}
+
+.mech-origin{margin:0 auto;padding:12px 18px;border:2px solid var(--accent);border-radius:12px;background:var(--surface);text-align:center;max-width:300px}
+.mech-tag{display:block;font-size:11px;letter-spacing:.1em;color:var(--accent);font-weight:800;margin-bottom:2px}
+.mech-origin strong{font-size:15px}
+.mech-paths{display:grid;gap:12px}
+@media (min-width:640px){.mech-paths{grid-template-columns:1fr 1fr}}
+.mech-path{border:1px solid var(--border);border-radius:12px;padding:13px 15px;background:var(--surface-2)}
+.mech-cause{font-weight:800;font-size:14px}
+.mech-res{margin-top:8px;padding-top:9px;border-top:1px dashed var(--border);font-size:13px;color:var(--muted);line-height:1.6}
+.mech-path.danger .mech-res{color:var(--accent);font-weight:700}
+
+.origin-pair{display:grid;gap:10px}
+@media (min-width:640px){.origin-pair{grid-template-columns:1fr 1.4fr}}
+.origin-cell{border:1px solid var(--border);border-radius:10px;padding:12px 14px;background:var(--surface-2)}
+.origin-cell h4{font-size:14px;margin-bottom:4px}
+.origin-cell p{font-size:13px;color:var(--muted);line-height:1.6}
+.oc-hl{background:var(--accent-soft);border-color:var(--accent)}
+.oc-hl p{color:var(--text)}
+.risk-cap{display:flex;align-items:center;gap:10px;margin:14px 0 10px;font-size:12px;color:var(--muted);font-weight:600}
+.risk-cap::before,.risk-cap::after{content:"";flex:1;border-top:1px solid var(--border)}
+.risk-grid{counter-reset:rk;display:grid;gap:10px}
+@media (min-width:640px){.risk-grid{grid-template-columns:repeat(3,1fr)}}
+.risk-card{border:1px solid var(--border);border-radius:10px;padding:12px 13px;background:var(--surface-2);counter-increment:rk}
+.risk-card h4{font-size:13.5px;margin-bottom:5px;display:flex;align-items:center;gap:7px}
+.risk-card h4::before{content:counter(rk);display:inline-flex;width:19px;height:19px;border-radius:50%;background:var(--accent);color:var(--on-accent);font-size:11px;font-weight:800;align-items:center;justify-content:center;flex:0 0 19px}
+.risk-card p{font-size:12.5px;color:var(--muted);line-height:1.6}
+
+.vs-grid{display:grid;gap:14px}
+@media (min-width:640px){.vs-grid{grid-template-columns:1fr 1fr}}
+.vs-col{border:1px solid var(--border);border-radius:12px;padding:16px;background:var(--surface)}
+.vs-tag{display:inline-block;font-size:12px;font-weight:800;padding:3px 11px;border-radius:999px;margin-bottom:12px}
+.tag-n{background:var(--surface-2);color:var(--muted);border:1px solid var(--border)}
+.tag-b{background:var(--accent-soft);color:var(--accent);border:1px solid var(--accent)}
+.vs-stem{width:fit-content;margin:0 auto;padding:8px 16px;border-radius:10px;font-weight:700;font-size:14px;background:var(--surface-2);border:1px solid var(--border)}
+.vs-badcol .vs-stem{background:var(--accent-soft);border-color:var(--accent)}
+.vs-vline{display:block;width:2px;height:13px;background:var(--border);margin:0 auto}
+.vs-vline.bad{background:var(--accent)}
+.vs-vlabel{text-align:center;font-size:12px;color:var(--muted);margin:4px 0;line-height:1.5}
+.vs-chips{display:grid;grid-template-columns:repeat(2,1fr);gap:8px;margin-top:2px}
+.vs-chips span{border:1px solid var(--border);border-radius:8px;padding:8px 6px;text-align:center;font-size:13px;font-weight:600;background:var(--surface-2)}
+.vs-list{list-style:none;margin-top:2px}
+.vs-list li{font-size:13px;padding:5px 0 5px 18px;position:relative;border-top:1px dashed var(--border);line-height:1.5}
+.vs-list li::before{content:"";position:absolute;left:2px;top:12px;width:7px;height:7px;border-radius:50%;background:var(--accent)}
+.vs-out{margin-top:12px;padding:9px 12px;border-radius:8px;background:var(--accent-soft);font-size:12.5px;font-weight:600;line-height:1.6}
+
+.chain{list-style:none;display:grid;gap:16px}
+.chain li{position:relative;border:1px solid var(--border);border-radius:10px;padding:10px 12px 10px 44px;font-size:13px;background:var(--surface-2);min-height:44px;display:flex;align-items:center;line-height:1.5}
+.chain li:not(:last-child)::after{content:"↓";position:absolute;bottom:-14px;left:50%;transform:translateX(-50%);color:var(--muted);font-size:12px}
+.chain-no,.chain b.no{display:none}
+@media (min-width:640px){
+  .chain{grid-template-columns:repeat(4,1fr);gap:14px}
+  .chain li{flex-direction:column;justify-content:center;text-align:center;padding:26px 8px 10px;font-size:12.5px;min-height:92px}
+  .chain li:not(:last-child)::after{content:"→";bottom:auto;left:auto;right:-12px;top:50%;transform:translateY(-50%);font-size:14px}
+}
+.chain-note{margin-top:12px;font-size:12.5px;color:var(--muted);background:var(--surface-2);border-left:3px solid var(--accent);padding:8px 12px;border-radius:0 8px 8px 0;line-height:1.6}
+.chain-note b{color:var(--text)}
+
+.inef{display:grid;gap:10px;align-items:center}
+@media (min-width:640px){.inef{grid-template-columns:1fr 26px 1fr 26px 1fr}}
+.inef-arrow{text-align:center;color:var(--muted);font-size:17px}
+.inef-box{border:1px solid var(--border);border-radius:10px;padding:12px 10px;text-align:center;font-size:13.5px;background:var(--surface-2);line-height:1.55}
+.inef-box b{font-size:15px;display:block}
+.ib-bad{background:var(--accent-soft);border-color:var(--accent);font-weight:700}
+.inef-sub{font-size:12px;color:var(--muted);margin-top:4px;font-weight:500}
+.inef-right{display:grid;gap:8px}
+.inef-res{border:1px solid var(--border);border-left:3px solid var(--accent);border-radius:8px;padding:8px 10px;font-size:13px;font-weight:600;background:var(--surface);text-align:center}
+
+.path{list-style:none;position:relative}
+.path::before{content:"";position:absolute;left:13px;top:8px;bottom:8px;width:2px;background:var(--border)}
+.path-step{position:relative;padding:0 0 18px 42px}
+.path-step:last-child{padding-bottom:2px}
+.path-no{position:absolute;left:0;top:0;width:28px;height:28px;border-radius:50%;background:var(--surface);border:2px solid var(--accent);color:var(--accent);font-weight:800;font-size:13px;display:flex;align-items:center;justify-content:center}
+.path-body h4{font-size:14px;margin-bottom:2px}
+.path-body > p{font-size:13px;color:var(--muted);margin-top:5px;line-height:1.65}
+.mini-list{list-style:none;margin-top:6px}
+.mini-list li{font-size:12.5px;padding:3px 0 3px 14px;position:relative;line-height:1.6}
+.mini-list li::before{content:"";position:absolute;left:1px;top:11px;width:5px;height:5px;border-radius:50%;background:var(--accent)}
+.chips{display:flex;flex-wrap:wrap;gap:6px;margin-top:7px}
+.path-cap{font-size:11.5px;color:var(--muted);margin-top:9px}
+.chip{padding:3px 10px;border:1px solid var(--border);border-radius:999px;font-size:12px;background:var(--surface-2)}
+.chip-q{border-style:dashed;color:var(--accent)}
+.path-fork{display:flex;flex-wrap:wrap;gap:8px;margin-top:8px}
+.fork-box{flex:1 1 150px;border:1px dashed var(--border);border-radius:8px;padding:8px 10px;font-size:12.5px;color:var(--muted);line-height:1.55}
+.fork-box b{color:var(--accent)}
+
+.exam-grid{display:grid;gap:12px}
+@media (min-width:640px){.exam-grid{grid-template-columns:1fr 1fr}}
+.exam-card{border:1px solid var(--border);border-radius:12px;padding:14px 16px;background:var(--surface-2)}
+.exam-card h4{font-size:14.5px}
+.exam-sub{font-size:12px;color:var(--muted);margin:2px 0 8px}
+.exam-card ul{list-style:none}
+.exam-card li{font-size:13px;padding:4px 0 4px 16px;position:relative;border-top:1px dashed var(--border)}
+.exam-card li:first-child{border-top:0}
+.exam-card li::before{content:"";position:absolute;left:2px;top:12px;width:6px;height:6px;border-radius:50%;background:var(--accent)}
+.must-bar{margin-top:12px;text-align:center;padding:10px 12px;border-radius:8px;background:var(--accent-soft);border:1px solid var(--accent);color:var(--accent);font-weight:800;font-size:13.5px}
+
+.kw-grid{display:grid;gap:10px}
+@media (min-width:640px){.kw-grid{grid-template-columns:repeat(3,1fr)}}
+.kw{border:1px solid var(--border);border-radius:12px;padding:14px;background:var(--surface-2)}
+.kw-no{display:inline-flex;width:26px;height:26px;border-radius:50%;background:var(--accent);color:var(--on-accent);font-weight:800;font-size:13px;align-items:center;justify-content:center;margin-bottom:9px}
+.kw h4{font-size:15.5px;margin-bottom:4px}
+.kw p{font-size:12.5px;color:var(--muted);line-height:1.6}
+
+.tx-why{padding:11px 14px;border-radius:10px;background:var(--surface-2);font-size:13.5px;line-height:1.7}
+.tx-why b{color:var(--accent)}
+.tx-grid{display:grid;gap:10px;margin-top:12px}
+@media (min-width:640px){.tx-grid{grid-template-columns:1fr 1fr}}
+.tx-card{border:1px solid var(--border);border-radius:12px;padding:14px 16px;background:var(--surface-2)}
+.tx-tag{display:inline-block;font-size:12px;font-weight:800;padding:2px 12px;border-radius:999px;background:var(--surface);border:1px solid var(--border);margin-bottom:8px}
+.tx-hi{border-color:var(--accent)}
+.tx-hi .tx-tag{background:var(--accent-soft);border-color:var(--accent);color:var(--accent)}
+.tx-card p{font-size:13.5px;line-height:1.65}
+.tx-card b{color:var(--accent)}
+.tx-note{margin-top:12px;text-align:center;font-size:13.5px;font-weight:800;color:var(--accent)}
+</style>
+<style id="recording-agent-mobile-safety">
+/* Component-name-agnostic mobile safety net.
+   Structural guarantees are expressed against CSS Grid/Flex behaviour and
+   generic attribute hooks rather than a fixed class vocabulary, so generating
+   models may invent component names freely for any recording type. */
+*, *::before, *::after { box-sizing: border-box; }
+html { width: 100%; min-width: 0; -webkit-text-size-adjust: 100%; text-size-adjust: 100%; }
+body { width: 100%; min-width: 0; margin: 0; overflow-wrap: break-word; }
+main, header, footer, nav, section, article, aside, figure, div, ul, ol, li, dl, dd, details { min-width: 0; }
+img, picture, video, canvas, svg { display: block; max-width: 100%; height: auto; }
+pre, code, kbd, samp { max-width: 100%; overflow-wrap: anywhere; word-break: break-word; }
+h1, h2, h3, h4, h5, h6, p, li, td, th, dt, dd, blockquote, figcaption { overflow-wrap: anywhere; }
+input, textarea, select, button { max-width: 100%; font: inherit; }
+/* Any table gets a scroll container by intent or by generic hook. */
+.table-scroll, .table-wrap, .matrix-wrap, [data-table-scroll], [data-scroll-x] {
+  max-width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch;
+}
+.table-scroll > table, .table-wrap > table, .matrix-wrap > table,
+[data-table-scroll] > table, [data-scroll-x] > table { margin: 0; }
+/* Numbered step rows: keep body copy out of the counter track. */
+.step-item, [data-step-item] { grid-template-columns: 32px minmax(0, 1fr) !important; }
+.step-item::before, [data-step-item]::before { grid-column: 1 !important; grid-row: 1 !important; }
+.step-item > :empty, [data-step-item] > :empty { display: none !important; }
+.step-item > *, [data-step-item] > * { grid-column: 2 !important; min-width: 0 !important; }
+.data-value, .metric-value, [data-value] { max-width: 100%; font-variant-numeric: tabular-nums; }
+/* A single surviving child of ANY grid spans the full row. Applied to every
+   element that declares a grid, so unknown component names are covered too. */
+[class*="grid"] > :only-child,
+[class*="board"] > :only-child,
+[class*="cluster"] > :only-child,
+[class*="row"] > :only-child,
+[class*="split"] > :only-child,
+[class*="cols"] > :only-child,
+[class*="columns"] > :only-child,
+[class*="layout"] > :only-child,
+[class*="panel"] > :only-child,
+[data-grid] > :only-child,
+[data-cols] > :only-child {
+  grid-column: 1 / -1 !important;
+  width: 100% !important;
+}
+@media (max-width: 600px) {
+  body { font-size: 14.5px !important; line-height: 1.62 !important; }
+  :where(body > main, body > .report-shell, body > .report, body > .container, body > [data-shell]) {
+    width: calc(100% - 40px) !important;
+    max-width: 100% !important;
+    margin-inline: auto !important;
+  }
+  h1 { font-size: 29px !important; line-height: 1.22 !important; letter-spacing: 0 !important; }
+  h2 { font-size: 22px !important; line-height: 1.3 !important; letter-spacing: 0 !important; }
+  h3 { font-size: 16px !important; line-height: 1.42 !important; letter-spacing: 0 !important; }
+  /* Generic collapse: every multi-column grid becomes single column unless it
+     explicitly opts into staying paired (data-keep-columns) or is a table. */
+  [class*="grid"]:not([data-keep-columns]),
+  [class*="board"]:not([data-keep-columns]),
+  [class*="split"]:not([data-keep-columns]),
+  [class*="cols"]:not([data-keep-columns]),
+  [class*="columns"]:not([data-keep-columns]),
+  [class*="layout"]:not([data-keep-columns]),
+  [data-grid]:not([data-keep-columns]) {
+    grid-template-columns: minmax(0, 1fr) !important;
+  }
+  /* Compact numeric clusters may stay two-up, but a trailing odd card must
+     span both columns so no empty half-row is left on narrow screens. */
+  [data-keep-columns] { grid-template-columns: repeat(2, minmax(0, 1fr)) !important; }
+  [data-keep-columns] > :last-child:nth-child(odd) { grid-column: 1 / -1 !important; }
+  [data-span-all], [data-value-kind="formula"], [data-value-kind="range"] { grid-column: 1 / -1 !important; }
+  /* Horizontal flows become vertical. */
+  [class*="flow"], [class*="chain"], [class*="timeline"] { flex-direction: column !important; }
+  [class*="arrow"] { transform: rotate(90deg); min-height: 16px !important; }
+  table { font-size: 12.5px; }
+  th, td { padding: 9px 8px !important; }
+  nav { max-width: 100%; }
+  nav[data-scrollable] { overflow-x: auto; overscroll-behavior-inline: contain; scrollbar-width: thin; }
+  button, summary, [role="button"] { min-width: 44px; min-height: 44px; }
+  nav a { display: inline-flex; min-width: 44px; min-height: 44px; padding: 6px 10px !important; align-items: center; justify-content: center; font-size: 12.5px !important; }
+}
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { scroll-behavior: auto !important; animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important; }
+}
+</style>
+<style id="recording-agent-first-viewport-safety">
+body > :first-child { margin-top: 0 !important; }
+:where(body, body > main, [class*="shell"], [class*="container"]) > :where(
+  [class*="hero"], [class*="cover"], [data-hero]
+):first-child {
+  min-height: auto !important;
+  max-height: none !important;
+  margin-top: 0 !important;
+  padding-top: min(40px, 8vw) !important;
+}
+@media (max-width: 600px) {
+  :where(body, body > main, [class*="shell"], [class*="container"]) > :where(
+    [class*="hero"], [class*="cover"], [data-hero]
+  ):first-child { padding-top: 20px !important; }
+}
+</style>
+</head>
+<body>
+<div class="wrap">
+<header class="hero">
+  <p class="overline">血液系统疾病 · 教学笔记</p>
+  <h1>骨髓增生异常肿瘤<span class="en">（MDS）</span></h1>
+  <p class="hero-sub">以前称为“骨髓增生异常综合征”，现已明确为一种肿瘤性疾病。从一张血常规出发，认识这种起源于造血干细胞的恶性克隆性疾病。</p>
+</header>
+<main>
+
+<section class="part">
+  <div class="part-head"><span class="part-no">PART 1</span><h2>从一张血常规发现问题</h2></div>
+
+  <article class="module">
+    <h3>一张血常规的三个数字</h3>
+    <p class="lead">读血常规，先看三项：白细胞、血红蛋白、血小板。</p>
+    <figure class="fig" data-visual-id="case-cbc-report" data-visual-title="本例血常规关键指标与贫血分度" data-visual-type="报告单示意" data-visual-relation="白细胞2600偏低、血红蛋白47重度贫血、血小板正常；中性粒比例降低、淋巴比例增高、红细胞体积增大，两系减少" data-visual-source="在这张里面是很低的，是2600。血红蛋白这里是47……血小板正常，但是中性粒细胞比例降低，淋巴细胞比例增高，有红细胞体积增大">
+      <div class="lab-sheet">
+        <div class="lab-title">血常规 · 教学案例</div>
+        <div class="lab-row"><span class="lab-name">白细胞 <i>WBC</i></span><span class="lab-val">2600 <em class="down">↓ 偏低</em></span><span class="lab-note">中性粒比例降低 · 淋巴比例增高</span></div>
+        <div class="lab-row"><span class="lab-name">血红蛋白 <i>Hb</i></span><span class="lab-val">47 <em class="down">↓↓ 重度贫血</em></span><span class="lab-note">g/L</span></div>
+        <div class="hb-scale">
+          <div class="hb-track-wrap">
+            <div class="hb-marker"><b>47</b></div>
+            <div class="hb-track"><span class="hb-seg s1"></span><span class="hb-seg s2"></span><span class="hb-seg s3"></span></div>
+          </div>
+          <div class="hb-legend"><span><i class="s1"></i>重度 &lt;60</span><span><i class="s2"></i>中度 60–90</span><span><i class="s3"></i>轻度 90–120</span></div>
+        </div>
+        <div class="lab-row"><span class="lab-name">血小板 <i>PLT</i></span><span class="lab-val">正常</span><span class="lab-note">未见幼稚细胞</span></div>
+        <div class="lab-row"><span class="lab-name">红细胞 <i>RBC</i></span><span class="lab-val">体积增大</span><span class="lab-note">红细胞数与血红蛋白均降低</span></div>
+        <div class="lab-conclusion">两系减少（红系 + 白细胞）· 大细胞性贫血 → 可排除小细胞低色素性贫血</div>
+      </div>
+    </figure>
+  </article>
+
+  <article class="module">
+    <h3>大细胞性贫血的三条去路</h3>
+    <p class="lead">大细胞性贫血常见于三种情况；本例指向第三种，但证据还不足。</p>
+    <figure class="fig" data-visual-id="macro-differential" data-visual-title="大细胞性贫血的常见原因" data-visual-type="分支示意图" data-visual-relation="大细胞性贫血分三支：叶酸/B12缺乏致巨幼细胞贫血、急性溶血释放未成熟细胞、以及本节的MDS" data-visual-source="首先是营养缺乏，尤其是叶酸B12的缺乏会导致巨幼细胞贫血。其次是急性的溶血……那就是我们本节课要讲的……骨髓增生异常肿瘤">
+      <div class="branch-root">大细胞性贫血<span>本例：两系减少 · 细胞增大</span></div>
+      <div class="conn-3" aria-hidden="true"><b></b><b></b><b></b></div>
+      <div class="branch-grid" data-grid="">
+        <div class="branch-card"><h4>营养缺乏</h4><p>叶酸 / B12 缺乏<br>→ 巨幼细胞贫血</p></div>
+        <div class="branch-card"><h4>急性溶血</h4><p>造血亢进，未成熟细胞<br>提前入血 → 细胞增大</p></div>
+        <div class="branch-card bc-hl"><h4>MDS</h4><p>骨髓增生异常肿瘤<br>本节主题</p></div>
+      </div>
+    </figure>
+    <p class="note"><b>还不能就此确诊 MDS。</b>叶酸、B12 极度缺乏也会出现三系减少、乳酸脱氢酶增高、细胞大；白血病等其他疾病同样可能。</p>
+  </article>
+</section>
+
+<section class="part">
+  <div class="part-head"><span class="part-no">PART 2</span><h2>定义与机制：MDS 是什么</h2></div>
+
+  <article class="module">
+    <h3>一种恶性克隆性造血肿瘤</h3>
+    <p class="lead">MDS 是起源于造血干细胞的恶性克隆性疾病，属于造血肿瘤。</p>
+    <figure class="fig" data-visual-id="mds-mechanism" data-visual-title="MDS 的本质与两条临床走向" data-visual-type="机制流程图" data-visual-relation="起源于造血干细胞的恶性克隆，一侧经病态造血致造血衰竭与外周血系减少，另一侧因遗传极不稳定而高风险向白血病转化" data-visual-source="骨髓增生异常肿瘤是一种恶性的克隆性疾病，起源于造血干细胞……病态的造血以及向白血病转化的高风险……遗传并不稳，极其不稳定">
+      <div class="mech-origin"><span class="mech-tag">恶性 · 克隆性 · 造血肿瘤</span><strong>造血干细胞</strong></div>
+      <div class="conn-2" aria-hidden="true"><b></b><b></b></div>
+      <div class="mech-paths" data-grid="">
+        <div class="mech-path"><div class="mech-cause">病态造血</div><div class="mech-res">造血衰竭 → 外周血一系 / 两系 / 三系减少</div></div>
+        <div class="mech-path danger"><div class="mech-cause">遗传学极不稳定</div><div class="mech-res">高风险向白血病转化</div></div>
+      </div>
+    </figure>
+    <p class="fig-foot">本例即属两系减少：红细胞与白细胞。</p>
+  </article>
+
+  <article class="module">
+    <h3>原发与继发，三类高危因素</h3>
+    <p class="lead">按病因分原发与继发两类；发病与多种高危因素相关。</p>
+    <figure class="fig" data-visual-id="mds-origin-and-risks" data-visual-title="MDS 的原发/继发分类与三类高危因素" data-visual-type="对照分组图" data-visual-relation="原发原因不明；继发与放化疗、烷化剂等治疗相关。高危因素分前期治疗史、环境毒物接触、范科尼贫血等遗传性疾病三组" data-visual-source="MDS分成两类，原发与继发。原发则是不明原因，继发则是一些药物相关……肺癌乳腺癌，经过放化疗或接触一些烷化剂……先天性的骨髓衰竭性疾病，发生MDS的比例较高">
+      <div class="origin-pair" data-grid="">
+        <div class="origin-cell"><h4>原发</h4><p>原因不明</p></div>
+        <div class="origin-cell oc-hl"><h4>继发</h4><p>药物 / 治疗相关：放化疗、烷化剂、毒物接触，临床上并不少见</p></div>
+      </div>
+      <div class="risk-cap">与之对应的三类高危因素</div>
+      <div class="risk-grid" data-grid="">
+        <div class="risk-card"><h4>前期治疗史</h4><p>肺癌、乳腺癌等经过放化疗，或接触烷化剂</p></div>
+        <div class="risk-card"><h4>环境与生活暴露</h4><p>长期辐射、放射线；印刷相关的苯接触；吸烟</p></div>
+        <div class="risk-card"><h4>遗传性疾病</h4><p>范科尼贫血等先天性骨髓衰竭，发生 MDS 的比例较高</p></div>
+      </div>
+    </figure>
+  </article>
+
+  <article class="module">
+    <h3>病变核心：干细胞分化紊乱</h3>
+    <p class="lead">正常造血是“稳态 + 有序分化”；MDS 在干细胞水平就乱了。</p>
+    <figure class="fig" data-visual-id="normal-vs-mds-hematopoiesis" data-visual-title="正常造血与 MDS 病态造血对比" data-visual-type="对比示意图" data-visual-relation="正常干细胞维持稳态并有序分化为粒、红、巨核、淋巴各系；MDS 干细胞分化增殖紊乱、凋亡与增生失衡、微环境异常，血象长期异常" data-visual-source="一个维持稳态，以及另一个则向下发育……分化成粒细胞、红细胞、巨核细胞、淋巴细胞……该凋亡的不凋亡，该增生的增生，而它的微环境也是异常的">
+      <div class="vs-grid" data-grid="">
+        <div class="vs-col">
+          <span class="vs-tag tag-n">正常造血</span>
+          <div class="vs-stem">造血干细胞</div>
+          <span class="vs-vline" aria-hidden="true"></span>
+          <p class="vs-vlabel">一部分维持稳态<br>另一部分有序向下分化</p>
+          <span class="vs-vline" aria-hidden="true"></span>
+          <div class="vs-chips" data-grid=""><span>粒细胞</span><span>红细胞</span><span>巨核细胞</span><span>淋巴细胞</span></div>
+        </div>
+        <div class="vs-col vs-badcol">
+          <span class="vs-tag tag-b">MDS 病态造血</span>
+          <div class="vs-stem">干细胞水平病变</div>
+          <span class="vs-vline bad" aria-hidden="true"></span>
+          <p class="vs-vlabel">分化增殖紊乱</p>
+          <span class="vs-vline bad" aria-hidden="true"></span>
+          <ul class="vs-list">
+            <li>该凋亡的不凋亡，该增生的增生</li>
+            <li>造血微环境异常</li>
+          </ul>
+          <div class="vs-out">血象长期异常 · 骨髓混乱<br>原始细胞比例不高，但可见病态改变</div>
+        </div>
+      </div>
+    </figure>
+  </article>
+
+  <article class="module">
+    <h3>隐匿起病，多步骤演进</h3>
+    <p class="lead">MDS 一直很隐秘。机制总体尚不完全清楚，能把握的是多因素、多步骤的漫长过程。</p>
+    <figure class="fig" data-visual-id="mds-multistep" data-visual-title="MDS 隐匿的多步骤演进" data-visual-type="步骤链图" data-visual-relation="长期血细胞减少或治疗史→损伤与突变累积→分化凋亡增殖紊乱→克隆性疾病；维也纳标准要求难治性血细胞异常超过半年" data-visual-source="在最早的维也纳诊断标准上，难治性的血细胞异常要超过半年以上……最后出现分化、凋亡和增殖的紊乱，形成一个克隆性的疾病">
+      <ol class="chain" data-grid="">
+        <li>长期血细胞减少<br>或既往疾病治疗史</li>
+        <li>细胞损伤与突变累积</li>
+        <li>分化、凋亡、增殖紊乱</li>
+        <li>形成克隆性疾病</li>
+      </ol>
+      <div class="chain-note">最早的（维也纳）诊断标准：难治性血细胞异常需<b>超过半年</b></div>
+    </figure>
+    <p class="mod-text">机制涉及细胞遗传学、免疫系统与微环境等多方面。大部分 MDS 存在细胞遗传学异常；二代测序与细胞遗传学检查常可见表观遗传学改变，出现 <b>p53 突变、复杂核型</b>者预后一般较差。</p>
+  </article>
+</section>
+
+<section class="part">
+  <div class="part-head"><span class="part-no">PART 3</span><h2>临床表现与诊断</h2></div>
+
+  <article class="module">
+    <h3>骨髓增生活跃 ≠ 有效造血</h3>
+    <figure class="fig" data-visual-id="ineffective-hematopoiesis" data-visual-title="无效造血与临床表现" data-visual-type="流程示意图" data-visual-relation="骨髓增生活跃但属无效造血、原位溶血，正常造血受抑，导致反复感染、出血与进行性重度贫血" data-visual-source="虽然骨髓里做出来是增生活跃，但是它属于增生异常无效的造血……这会导致患者出现反复的感染出血以及进一步重度的贫血">
+      <div class="inef" data-grid="">
+        <div class="inef-box">骨髓检查结果<b>增生活跃</b></div>
+        <div class="inef-arrow" aria-hidden="true">→</div>
+        <div class="inef-box ib-bad">病态 · 无效造血<div class="inef-sub">正常造血受抑 · 原位溶血</div></div>
+        <div class="inef-arrow" aria-hidden="true">→</div>
+        <div class="inef-right">
+          <div class="inef-res">反复感染</div>
+          <div class="inef-res">出血</div>
+          <div class="inef-res">进行性加重的重度贫血</div>
+        </div>
+      </div>
+    </figure>
+    <p class="mod-text">血细胞减少持续一段时间才慢慢显现，呈顽固性血细胞减少、难治性贫血，最终需骨髓检查确定。高危患者可<b>进展为白血病</b>，预后较差。</p>
+  </article>
+
+  <article class="module">
+    <h3>诊断路径：从病史到骨髓</h3>
+    <figure class="fig" data-visual-id="diag-pathway" data-visual-title="MDS 诊断路径与三系减少鉴别" data-visual-type="流程步骤图" data-visual-relation="病史采集→血常规/出凝血/生化→单纯乏力可观察、加重则骨穿→三系减少多病因鉴别→骨髓形态学+活检确认" data-visual-source="首先看他的既往史……一开始我们要先做血常规，查这个出凝血……如果发现他有其他的症状越来越严重，那我们可以做个骨髓穿刺……对血三系减少的一个鉴别诊断">
+      <ol class="path">
+        <li class="path-step">
+          <span class="path-no">1</span>
+          <div class="path-body">
+            <h4>病史最重要</h4>
+            <ul class="mini-list">
+              <li><b>既往肿瘤史与治疗暴露</b>：肺癌、乳腺癌等，是否放化疗</li>
+              <li><b>职业接触</b>：印刷、油漆、苯</li>
+              <li><b>家族史</b>：范科尼贫血等先天性骨髓衰竭性疾病</li>
+              <li><b>合并用药与免疫病史</b>：红斑狼疮、干燥综合征等结缔组织病；长期免疫抑制剂</li>
+            </ul>
+          </div>
+        </li>
+        <li class="path-step">
+          <span class="path-no">2</span>
+          <div class="path-body">
+            <h4>初步检查</h4>
+            <div class="chips"><span class="chip">血常规</span><span class="chip">出凝血功能</span><span class="chip">生化</span></div>
+            <p>症状：乏力、出血、感染；不典型者可仅觉难受，体格检查常无明显发现。</p>
+          </div>
+        </li>
+        <li class="path-step">
+          <span class="path-no">3</span>
+          <div class="path-body">
+            <h4>观察还是骨穿</h4>
+            <div class="path-fork">
+              <div class="fork-box">其他功能正常 · 仅乏力<br><b>可先观察一段时间</b></div>
+              <div class="fork-box">症状越来越严重<br><b>行骨髓穿刺</b></div>
+            </div>
+          </div>
+        </li>
+        <li class="path-step">
+          <span class="path-no">4</span>
+          <div class="path-body">
+            <h4>鉴别：血三系减少的原因</h4>
+            <p class="path-cap">相关背景</p>
+            <div class="chips"><span class="chip">药物相关</span><span class="chip">妊娠相关</span><span class="chip">免疫相关</span><span class="chip">乙肝相关</span><span class="chip">结缔组织病相关</span></div>
+            <p class="path-cap">逐一鉴别疾病</p>
+            <div class="chips"><span class="chip chip-q">再生障碍性贫血？</span><span class="chip chip-q">MDS？</span><span class="chip chip-q">白血病？</span><span class="chip chip-q">噬血细胞综合征？</span></div>
+          </div>
+        </li>
+        <li class="path-step">
+          <span class="path-no">5</span>
+          <div class="path-body">
+            <h4>骨髓检查确认</h4>
+            <p>骨髓形态学 + 骨髓活检，两项同时做 → 见下方分工。</p>
+          </div>
+        </li>
+      </ol>
+    </figure>
+  </article>
+
+  <article class="module">
+    <h3>形态学与活检缺一不可</h3>
+    <figure class="fig" data-visual-id="marrow-exams" data-visual-title="骨髓形态学与活检的互补分工" data-visual-type="对照卡片图" data-visual-relation="形态学看细胞形态比例与幼稚细胞，活检看造血微环境、纤维化与结构异常，两项不可互相替代、必须同时做" data-visual-source="还有这个骨髓活检看这个造血微环境……骨髓活检和骨髓的形态学是不可以替代，不可以互相替代，必须同时做">
+      <div class="exam-grid" data-grid="">
+        <div class="exam-card">
+          <h4>骨髓形态学</h4>
+          <p class="exam-sub">骨髓涂片 / 血涂片</p>
+          <ul>
+            <li>细胞形态与比例</li>
+            <li>幼稚细胞是否增多</li>
+            <li>异常细胞多不多</li>
+          </ul>
+        </div>
+        <div class="exam-card">
+          <h4>骨髓活检</h4>
+          <p class="exam-sub">组织学</p>
+          <ul>
+            <li>造血微环境</li>
+            <li>有无骨髓纤维化</li>
+            <li>未成熟细胞有无异常定位</li>
+            <li>组织结构是否异常</li>
+          </ul>
+        </div>
+      </div>
+      <div class="must-bar">两项不可互相替代，必须同时做</div>
+    </figure>
+  </article>
+</section>
+
+<section class="part">
+  <div class="part-head"><span class="part-no">PART 4</span><h2>要点与分层治疗</h2></div>
+
+  <article class="module">
+    <h3>记住三个关键词</h3>
+    <figure class="fig" data-visual-id="mds-keywords" data-visual-title="MDS 三个关键词" data-visual-type="要点卡片图" data-visual-relation="克隆、病态造血、白血病转化风险（进展为急性髓系白血病），概括本质特征与预后方向" data-visual-source="所以的话，MDS三个关键词：一是克隆。第二是病态造血，第三是有白血病的转化风险，会进展成这个急性的髓系白血病。">
+      <div class="kw-grid" data-grid="">
+        <div class="kw"><span class="kw-no">1</span><h4>克隆</h4><p>起源于造血干细胞的恶性克隆性疾病</p></div>
+        <div class="kw"><span class="kw-no">2</span><h4>病态造血</h4><p>发育异常 · 无效造血</p></div>
+        <div class="kw"><span class="kw-no">3</span><h4>白血病转化风险</h4><p>可进展为急性髓系白血病（AML）</p></div>
+      </div>
+    </figure>
+  </article>
+
+  <article class="module">
+    <h3>分层决策，强调个体化</h3>
+    <p class="lead">流行病学：多发生于中老年人，发病率随年龄增长上升。</p>
+    <figure class="fig" data-visual-id="risk-stratified-treatment" data-visual-title="按危险分层的治疗取向" data-visual-type="对照卡片图" data-visual-relation="低危以改善血细胞减少、提高生活质量为主；高危且体能状态较好，才考虑骨髓移植与放化疗，强调个体化" data-visual-source="如果它是低危，那就是以改善血细胞减少、提高生活质量为主。如果是高危，才允许考虑……那才能考虑这个骨髓移植和这个放化疗。所以MDS的治疗特别强调个体化。">
+      <div class="tx-why">老年人常合并心脑血管疾病、糖尿病、肝肾功能减退，因此<b>治疗目标不是一味追求根治</b>，而是分层决策。</div>
+      <div class="tx-grid" data-grid="">
+        <div class="tx-card"><span class="tx-tag">低危</span><p>以改善血细胞减少、提高生活质量为主</p></div>
+        <div class="tx-card tx-hi"><span class="tx-tag">高危</span><p>体能状态较好时，才考虑<b>骨髓移植</b>与<b>放化疗</b></p></div>
+      </div>
+      <div class="tx-note">治疗特别强调个体化</div>
+    </figure>
+  </article>
+</section>
+
+</main>
+</div>
+<template id="share-cover"><svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
+<rect width="512" height="512" fill="#f8f3ef"></rect>
+<circle cx="256" cy="262" r="200" fill="none" stroke="#eddcd2" stroke-width="9"></circle>
+<circle cx="394" cy="128" r="46" fill="#c14a3e"></circle>
+<ellipse cx="394" cy="128" rx="25" ry="22" fill="#d97f74"></ellipse>
+<circle cx="122" cy="112" r="27" fill="none" stroke="#dcbeb1" stroke-width="7"></circle>
+<circle cx="238" cy="284" r="112" fill="#b23c31"></circle>
+<ellipse cx="238" cy="284" rx="62" ry="56" fill="#d4746a"></ellipse>
+<ellipse cx="238" cy="284" rx="30" ry="27" fill="#e39a90"></ellipse>
+<ellipse cx="196" cy="228" rx="42" ry="20" fill="#ffffff" opacity="0.16" transform="rotate(-26 196 228)"></ellipse>
+<circle cx="118" cy="420" r="32" fill="#c14a3e"></circle>
+<ellipse cx="118" cy="420" rx="18" ry="16" fill="#d97f74"></ellipse>
+<circle cx="352" cy="396" r="10" fill="#a25f88"></circle>
+<circle cx="380" cy="372" r="8" fill="#b06f95"></circle>
+<circle cx="406" cy="346" r="6" fill="#93567c"></circle>
+<circle cx="404" cy="404" r="6" fill="#b06f95"></circle>
+</svg></template>
+
+</body></html>

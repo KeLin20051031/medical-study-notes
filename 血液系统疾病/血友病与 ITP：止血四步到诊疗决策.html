@@ -1,0 +1,1226 @@
+<!DOCTYPE html><html lang="zh-CN" data-recap-state="ok"><head><script>(function (measureRoot) {
+  var RESIZE = 'voice-recorder:resize';
+  var MEASURE = 'voice-recorder:measure';
+  var SCROLL = 'voice-recorder:scroll';
+  var STATE_ATTRIBUTE = 'data-recap-state';
+  var DEFAULT_STATE = 'ok';
+  var MEASURE_FALLBACK_DELAY = 120;
+  var pending = false;
+  var pendingTimer = null;
+  var lastHeight = 0;
+  var lastBackgroundColor;
+  var lastViewportHeight = window.innerHeight;
+  var expanding = 0;
+  var raf = window.requestAnimationFrame
+    || window.webkitRequestAnimationFrame
+    || function (callback) { return setTimeout(callback, 16); };
+
+  function readState() {
+    try {
+      return document.documentElement.getAttribute(STATE_ATTRIBUTE) || DEFAULT_STATE;
+    } catch (error) {
+      return DEFAULT_STATE;
+    }
+  }
+
+  function isBlankColor(color) {
+    return !color || color === 'transparent' || /^rgba\([^)]*,\s*0\s*\)$/.test(color);
+  }
+
+  function readBackgroundColor() {
+    try {
+      var elements = [document.body, document.documentElement];
+      for (var i = 0; i < elements.length; i += 1) {
+        if (!elements[i]) continue;
+        var color = getComputedStyle(elements[i]).backgroundColor;
+        if (isBlankColor(color)) continue;
+        // 半透明色无法直接作为外层底色，交给现有主题默认色兜底。
+        if (/^rgba\(/.test(color) && !/,\s*1\s*\)$/.test(color)) return '';
+        return color;
+      }
+    } catch (error) {
+      // 取色失败不影响高度同步。
+    }
+    return '';
+  }
+
+  function measure() {
+    pending = false;
+    if (pendingTimer) {
+      clearTimeout(pendingTimer);
+      pendingTimer = null;
+    }
+    var body = document.body;
+    if (!body) return;
+    var style = getComputedStyle(body);
+    var height = Math.ceil(Math.max(body.scrollHeight, body.offsetHeight)
+      + (parseFloat(style.marginTop) || 0) + (parseFloat(style.marginBottom) || 0));
+    // 纪要只量 body。html 的百分比高度会跟随 iframe，叠加内边距后会反复撑高。
+    if (measureRoot) {
+      // 图文网页还要包含折叠到 body 外的首尾边距和小数像素。
+      var root = document.documentElement;
+      var rootHeight = root.getBoundingClientRect ? root.getBoundingClientRect().height : root.offsetHeight;
+      height = Math.max(height, Math.ceil(rootHeight || 0));
+      // 例如 100vh 封面后还有正文，iframe 每次扩高都会让封面再变高。
+      var resizedByParent = window.innerHeight !== lastViewportHeight && window.innerHeight === lastHeight;
+      lastViewportHeight = window.innerHeight;
+      expanding = resizedByParent && height > lastHeight ? expanding + 1 : 0;
+    }
+    var backgroundColor = readBackgroundColor();
+    if (height <= 0 || (height === lastHeight && backgroundColor === lastBackgroundColor)) return;
+    lastHeight = height;
+    lastBackgroundColor = backgroundColor;
+    var layout = {
+      type: RESIZE,
+      height: height,
+      backgroundColor: backgroundColor,
+      state: readState(),
+    };
+    if (expanding >= 2) layout.useViewportHeight = true;
+    window.parent.postMessage(layout, '*');
+  }
+
+  function reportHeight() {
+    if (pending) return;
+    pending = true;
+    // rAF 在后台标签或被节流时可能长期不触发，用定时器兜底解锁，避免闩锁永久卡住。
+    pendingTimer = setTimeout(measure, MEASURE_FALLBACK_DELAY);
+    raf(measure);
+  }
+
+  window.addEventListener('message', function (event) {
+    if (event.source !== window.parent || !event.data || event.data.type !== MEASURE) return;
+    lastHeight = 0;
+    reportHeight();
+  });
+
+  function scrollToAnchor(hash) {
+    if (window.parent === window || !hash || hash.charAt(0) !== '#') return;
+    // 保留原生导航，直接读取浏览器选中的目标；ID 编码、旧式 name 和 :target 语义均由浏览器处理。
+    var target = document.querySelector(':target');
+    if (!target) {
+      var name = hash.slice(1);
+      try { name = decodeURIComponent(name); } catch (error) { /* 保留非标准编码的 ID。 */ }
+      if (name && name.toLowerCase() !== 'top') return;
+    }
+    if (target && !target.getClientRects().length) return;
+    // :target 或正文 hashchange 处理可能展开内容，先同步高度，避免父页按旧高度截断坐标。
+    measure();
+    // 使用正文文档坐标：原生导航可能先滚动旧尺寸的 iframe，全文扩高后内部滚动会归零。
+    var top = target ? target.getBoundingClientRect().top + (window.pageYOffset || 0) : 0;
+    if (target) top -= parseFloat(getComputedStyle(target).scrollMarginTop) || 0;
+    if (!isFinite(top)) return;
+    window.parent.postMessage({ type: SCROLL, top: Math.max(0, top) }, '*');
+  }
+
+  if (document.addEventListener) {
+    document.addEventListener('click', function (event) {
+      if (event.defaultPrevented || event.button !== 0
+        || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+      var link = event.target;
+      while (link && (!link.tagName || link.tagName.toLowerCase() !== 'a')) link = link.parentNode;
+      if (!link || window.parent === window) return;
+      var previousURL = window.location.href;
+      // 捕获阶段只观察。等正文的 document/window 委托及默认动作完成后再检查是否被取消。
+      setTimeout(function () {
+        if (event.defaultPrevented || window.location.href !== previousURL || link.hasAttribute('download')) return;
+        var base = document.querySelector('base[target]');
+        var target = link.getAttribute('target') || (base && base.getAttribute('target'));
+        if (target && target.toLowerCase() !== '_self') return;
+        var href = link.href;
+        if (typeof href !== 'string' || href !== previousURL) return;
+        var separator = href.indexOf('#');
+        // 只补同一 URL 的重复点击；新的 fragment 由原生导航和 hashchange 处理。
+        if (separator >= 0) scrollToAnchor(href.slice(separator));
+      }, 0);
+    }, true);
+  }
+  window.addEventListener('hashchange', function () {
+    var href = window.location.href;
+    setTimeout(function () {
+      if (window.location.href !== href) return;
+      var separator = href.indexOf('#');
+      // location.hash 无法区分没有 fragment 和空 #；前者保留浏览器的历史位置恢复。
+      if (separator >= 0) scrollToAnchor(href.slice(separator));
+    }, 0);
+  });
+
+  function watchImages() {
+    var images = document.images || [];
+    for (var i = 0; i < images.length; i += 1) {
+      if (images[i].complete || !images[i].addEventListener) continue;
+      images[i].addEventListener('load', reportHeight);
+      images[i].addEventListener('error', reportHeight);
+    }
+  }
+
+  function observe() {
+    if (window.ResizeObserver) {
+      var sizeObserver = new ResizeObserver(reportHeight);
+      sizeObserver.observe(document.documentElement);
+      if (document.body) sizeObserver.observe(document.body);
+    }
+    if (window.MutationObserver) {
+      // 子树变化也要观察：未标注宽高的图片和异步样式都会改变正文高度。
+      new MutationObserver(reportHeight).observe(document.documentElement, {
+        attributes: true,
+        attributeFilter: ['class', 'style', 'data-theme'],
+        childList: true,
+        subtree: true,
+      });
+    }
+    if (window.matchMedia) {
+      var theme = window.matchMedia('(prefers-color-scheme: dark)');
+      if (theme.addEventListener) theme.addEventListener('change', reportHeight);
+      else if (theme.addListener) theme.addListener(reportHeight);
+    }
+    watchImages();
+    reportHeight();
+    if (document.fonts && document.fonts.ready && document.fonts.ready.then) {
+      document.fonts.ready.then(reportHeight);
+    }
+  }
+
+  if (document.readyState === 'loading' && document.addEventListener) {
+    document.addEventListener('DOMContentLoaded', observe);
+  } else {
+    observe();
+  }
+  window.addEventListener('load', reportHeight);
+  window.addEventListener('resize', reportHeight);
+})(false);</script>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="content-status" content="substantive">
+<meta name="artifact-kind" content="doc">
+<title>血友病与 ITP：止血四步到诊疗决策</title>
+<style>
+:root{
+  --page-bg:#f4f7f8; --surface:#ffffff; --surface-2:#eef2f4;
+  --text:#1c2b33; --muted:#5b6d77;
+  --accent:#0f766e; --accent-soft:#e0efeb; --accent-soft-2:#c9e2dc;
+  --border:#dbe5e8; --border-strong:#c2d2d7;
+  --amber:#9a5b0a; --amber-soft:#f9efdb; --amber-border:#e6cfa0;
+  --red:#b3372f; --red-soft:#f9e9e7; --red-border:#eccfc9;
+  --green:#1c7a43; --green-soft:#e4f2e9;
+  --lv1:#c9e2dc; --lv2:#ecd9a8; --lv3:#e6b98e; --lv4:#dd8a80;
+  --sevA:#cd6b63; --sevB:#dfb26a; --sevC:#8fbfb8;
+  --step1-bg:#e7f1ef; --step1-tx:#114e49;
+  --step2-bg:#c9e4df; --step2-tx:#0f5b54;
+  --step3-bg:#5ba79d; --step3-tx:#f2faf8;
+  --step4-bg:#0f766e; --step4-tx:#f2faf8;
+  --radius:14px;
+  --font:-apple-system,BlinkMacSystemFont,"PingFang SC","Segoe UI","Microsoft YaHei",sans-serif;
+}
+@media (prefers-color-scheme: dark){
+  :root{
+    --page-bg:#11161a; --surface:#1a2127; --surface-2:#212b32;
+    --text:#e4eaee; --muted:#97a6b0;
+    --accent:#3fc9b9; --accent-soft:#1c3330; --accent-soft-2:#274741;
+    --border:#2b3740; --border-strong:#3d4d57;
+    --amber:#e6b563; --amber-soft:#332a19; --amber-border:#5c4a24;
+    --red:#f08a7e; --red-soft:#3a2320; --red-border:#5f352e;
+    --green:#7fd0a0; --green-soft:#1b2f24;
+    --lv1:#2b4a46; --lv2:#4d4026; --lv3:#573b2a; --lv4:#5c322c;
+    --sevA:#c96b62; --sevB:#c99f56; --sevC:#3f8f85;
+    --step1-bg:#203537; --step1-tx:#c4e8e2;
+    --step2-bg:#2a4b47; --step2-tx:#d6f0ea;
+    --step3-bg:#2f7d72; --step3-tx:#eafaf7;
+    --step4-bg:#3fc9b9; --step4-tx:#0c1a18;
+  }
+}
+html{color-scheme:light dark;scroll-behavior:smooth}
+html,body{background-color:var(--page-bg)}
+*{box-sizing:border-box}
+body{font-family:var(--font);color:var(--text);font-size:15px;line-height:1.75;margin:0;-webkit-font-smoothing:antialiased}
+/* ---------- nav ---------- */
+.nav{position:sticky;top:0;z-index:60;background:rgba(244,247,248,.92);backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px);border-bottom:1px solid var(--border)}
+@media (prefers-color-scheme: dark){.nav{background:rgba(17,22,26,.9)}}
+.nav-inner{max-width:860px;margin:0 auto;padding:9px 16px;display:flex;align-items:center;gap:10px}
+.nav-brand{font-size:12px;font-weight:700;color:var(--accent);white-space:nowrap;letter-spacing:.04em}
+.nav-links{display:flex;gap:5px;overflow-x:auto;flex:1;scrollbar-width:none;-webkit-overflow-scrolling:touch}
+.nav-links::-webkit-scrollbar{display:none}
+.nav-links a{white-space:nowrap;font-size:12.5px;color:var(--muted);text-decoration:none;padding:4px 10px;border-radius:999px;border:1px solid transparent}
+.nav-links a:hover{color:var(--accent);border-color:var(--border-strong)}
+.nav-links a.active{color:var(--accent);background:var(--accent-soft);border-color:var(--accent-soft-2);font-weight:600}
+.nav-div{width:1px;height:16px;background:var(--border-strong);flex-shrink:0}
+/* ---------- layout ---------- */
+.wrap{max-width:860px;margin:0 auto;padding:0 16px 80px}
+.hero{padding:38px 0 6px}
+.kicker{font-size:12px;font-weight:700;letter-spacing:.14em;color:var(--accent)}
+h1{font-size:clamp(24px,4.6vw,32px);line-height:1.32;margin:10px 0 10px;font-weight:800}
+.lede{color:var(--muted);font-size:15px;max-width:640px;margin:0}
+.hero-chips{display:flex;flex-wrap:wrap;gap:8px;margin-top:16px}
+.chip{font-size:12.5px;font-weight:600;border:1px solid var(--accent-soft-2);background:var(--accent-soft);color:var(--accent);border-radius:999px;padding:4px 12px}
+.chip b{font-weight:700}
+.part{margin-top:46px;scroll-margin-top:70px}
+.part-head{border-bottom:2px solid var(--border);padding-bottom:10px;margin-bottom:16px}
+.part-num{font-size:12px;font-weight:800;letter-spacing:.14em;color:var(--accent)}
+.part-title{font-size:21px;font-weight:800;margin:2px 0 4px}
+.part-gist{font-size:13px;color:var(--muted);margin:0}
+.card{background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);padding:20px;margin:16px 0;scroll-margin-top:70px}
+.card h3{font-size:17px;font-weight:700;margin:0 0 8px;display:flex;align-items:center;gap:8px;flex-wrap:wrap;line-height:1.45}
+.card h3::before{content:"";width:4px;height:17px;background:var(--accent);border-radius:2px;flex-shrink:0}
+.card p{margin:8px 0;font-size:14.5px}
+.small{font-size:12.5px;color:var(--muted)}
+.hl{color:var(--accent);font-weight:700}
+.hlr{color:var(--red);font-weight:700}
+.kao{font-size:11px;font-weight:700;color:var(--amber);border:1px dashed var(--amber-border);background:var(--amber-soft);border-radius:999px;padding:1px 9px;white-space:nowrap}
+.lab{font-size:12px;font-weight:700;letter-spacing:.08em;color:var(--accent);margin:14px 0 6px}
+.insight{background:var(--accent-soft);border-left:3px solid var(--accent);border-radius:8px;padding:9px 12px;font-size:13px;margin:12px 0 2px}
+.insight b{color:var(--accent)}
+.panel-amber{background:var(--amber-soft);border:1px solid var(--amber-border);border-radius:10px;padding:10px 12px;font-size:13.5px;margin:12px 0 2px}
+.panel-red{background:var(--red-soft);border:1px solid var(--red-border);border-radius:10px;padding:10px 12px;font-size:13.5px;margin:12px 0 2px}
+.note{font-size:13px;color:var(--text);margin:10px 0 0}
+/* ---------- figures ---------- */
+figure.fig{background:var(--surface-2);border:1px solid var(--border);border-radius:12px;padding:14px;margin:12px 0}
+figure.fig>svg{width:100%;height:auto;display:block}
+.fig-cap{font-size:12.5px;color:var(--muted);margin:8px 0 0;line-height:1.65}
+/* svg shared */
+svg text{font-family:var(--font)}
+.bx{fill:var(--surface);stroke:var(--border-strong);stroke-width:1.5}
+.acc{fill:var(--accent-soft);stroke:var(--accent);stroke-width:1.5}
+.wrn{fill:var(--amber-soft);stroke:var(--amber-border);stroke-width:1.5}
+.ln{stroke:var(--muted);stroke-width:1.5;fill:none}
+.dash{stroke-dasharray:5 4}
+.tick{stroke:var(--border-strong);stroke-width:1.2}
+.ab{stroke:var(--amber);stroke-width:2.2;fill:none;stroke-linecap:round}
+.abr{stroke:var(--red);stroke-width:2.2;fill:none;stroke-linecap:round}
+.rc{fill:var(--amber);stroke:var(--surface);stroke-width:2}
+.xr{stroke:var(--red);stroke-width:3;stroke-linecap:round}
+.t1{fill:var(--text);font-size:13px;font-weight:600}
+.t2{fill:var(--muted);font-size:11px}
+.t3{fill:var(--accent);font-size:12px;font-weight:700}
+.t4{fill:var(--red);font-size:11.5px;font-weight:600}
+.tw{fill:var(--amber);font-size:11.5px;font-weight:600}
+.tlv{fill:var(--text);font-size:12px;font-weight:700}
+.tt{fill:var(--muted);font-size:10.5px}
+.mk{fill:var(--muted)}
+/* ---------- four-step map ---------- */
+.map4{display:grid;grid-template-columns:repeat(4,1fr);gap:12px}
+.map4 .cell{position:relative;background:var(--surface);border:1px solid var(--border);border-radius:10px;padding:12px;display:flex;flex-direction:column;gap:7px}
+.cell-top{display:flex;align-items:center;gap:7px}
+.stepn{width:21px;height:21px;border-radius:50%;background:var(--accent);color:var(--page-bg);font-size:11.5px;font-weight:800;display:flex;align-items:center;justify-content:center;flex-shrink:0}
+.cell-name{font-weight:700;font-size:13.5px}
+.cell-mech{font-size:12px;color:var(--muted);flex:1;line-height:1.6}
+.cell-map{font-size:12px;border-top:1px dashed var(--border);padding-top:7px;line-height:1.65}
+.dz{display:inline-block;font-size:11px;font-weight:700;padding:1px 8px;border-radius:999px;background:var(--accent-soft);color:var(--accent);margin:0 4px 4px 0}
+.ts{display:inline-block;font-size:11px;font-weight:600;padding:1px 8px;border-radius:999px;background:var(--surface-2);color:var(--muted);border:1px solid var(--border);margin:0 4px 4px 0}
+@media(min-width:761px){.map4 .cell:not(:last-child)::after{content:"→";position:absolute;right:-14px;top:calc(50% - 11px);color:var(--muted);font-size:14px;font-weight:700;z-index:2}}
+@media(max-width:760px){.map4{grid-template-columns:1fr 1fr}}
+@media(max-width:480px){.map4{grid-template-columns:1fr}}
+/* ---------- flow ---------- */
+.fpill{display:inline-block;background:var(--surface);border:1px solid var(--border-strong);border-radius:999px;padding:4px 16px;font-size:13px;font-weight:600}
+.ftest{background:var(--accent-soft);border:1px solid var(--accent-soft-2);border-radius:10px;padding:9px 12px;font-size:13.5px;text-align:center;margin:8px auto;max-width:520px}
+.farr{text-align:center;color:var(--muted);font-size:14px;line-height:1.3}
+.branches{display:flex;flex-direction:column;gap:8px;margin-top:8px}
+.br{display:flex;align-items:flex-start;gap:9px;background:var(--surface);border:1px solid var(--border);border-radius:9px;padding:8px 11px;font-size:13px;line-height:1.6}
+.cond{flex-shrink:0;font-weight:700;color:var(--accent);background:var(--accent-soft);border-radius:6px;padding:1px 9px;font-size:12px;margin-top:1px}
+/* ---------- table ---------- */
+.tblwrap{overflow-x:auto;-webkit-overflow-scrolling:touch}
+table{width:100%;border-collapse:collapse;font-size:13px;min-width:620px;background:var(--surface)}
+th,td{border:1px solid var(--border);padding:8px 10px;text-align:left;vertical-align:top;line-height:1.6}
+th{background:var(--surface-2);font-size:12.5px}
+td:first-child{background:var(--surface-2);color:var(--muted);font-weight:600;white-space:nowrap;font-size:12.5px}
+/* ---------- bleeding layers ---------- */
+.layers{display:flex;flex-direction:column;gap:8px}
+.layer{display:flex;background:var(--surface);border:1px solid var(--border);border-radius:10px;overflow:hidden}
+.lstrip{width:8px;flex-shrink:0}
+.lbody{padding:9px 12px;flex:1;min-width:0}
+.ltop{display:flex;justify-content:space-between;align-items:baseline;gap:8px;flex-wrap:wrap}
+.lname{font-weight:700;font-size:14px}
+.score{font-size:11.5px;font-weight:700;padding:1px 9px;border-radius:999px;white-space:nowrap}
+.score-hot{background:var(--red);color:var(--page-bg)}
+.ldesc{font-size:12.5px;color:var(--muted);line-height:1.65;margin-top:2px}
+/* ---------- timeline ---------- */
+.tl{display:flex;margin-top:8px}
+.tl-seg{flex:1;position:relative;padding:24px 8px 0 10px}
+.tl-seg::before{content:"";position:absolute;top:12px;left:0;right:0;height:5px;border-radius:3px;background:var(--seg)}
+.tl-seg::after{content:"";position:absolute;top:7.5px;left:0;width:13px;height:13px;border-radius:50%;background:var(--seg);border:2.5px solid var(--surface-2)}
+.tl-name{font-weight:700;font-size:13.5px}
+.tl-range{font-size:11.5px;color:var(--accent);font-weight:700}
+.tl-note{font-size:12px;color:var(--muted);line-height:1.6;margin-top:2px}
+/* ---------- mechanism ---------- */
+.mech2{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+@media(max-width:700px){.mech2{grid-template-columns:1fr}}
+.mech-col{background:var(--surface);border:1px solid var(--border);border-radius:10px;padding:12px}
+.mech-title{font-weight:700;font-size:14px;color:var(--accent);margin-bottom:6px}
+.mstep{font-size:13px;line-height:1.6;padding:1px 0}
+.marr{color:var(--muted);font-size:12px;line-height:1.4;padding-left:2px}
+.mfoot{margin-top:9px;padding-top:8px;border-top:1px dashed var(--border);font-size:12.5px;line-height:1.65}
+.mfoot b{color:var(--accent)}
+/* ---------- criteria ---------- */
+.crit{display:flex;flex-direction:column;gap:9px;margin:10px 0 0}
+.crit-item{display:flex;gap:10px;font-size:13.5px;line-height:1.65}
+.crit-n{width:22px;height:22px;border-radius:7px;background:var(--accent-soft);color:var(--accent);font-weight:800;font-size:12px;display:flex;align-items:center;justify-content:center;flex-shrink:0;margin-top:2px}
+/* ---------- chain ---------- */
+.chain{display:flex;flex-wrap:wrap;align-items:center;gap:6px;font-size:12.5px}
+.cnode{border:1px solid var(--border);background:var(--surface);padding:5px 11px;border-radius:8px;font-weight:600;white-space:nowrap}
+.cnode-warn{border-color:var(--amber-border);background:var(--amber-soft);position:relative}
+.cnode-end{border-color:var(--accent-soft-2);background:var(--accent-soft);color:var(--accent)}
+.carr{color:var(--muted);font-weight:700}
+.chain-tag{font-size:12px;color:var(--amber);font-weight:600;margin-top:6px}
+/* ---------- report steps ---------- */
+.rsteps{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin-top:4px}
+.rstep{background:var(--surface);border:1px solid var(--border);border-radius:10px;padding:11px}
+.rstep-n{font-size:11px;font-weight:800;color:var(--accent);letter-spacing:.08em}
+.rstep-t{font-weight:700;font-size:13px;margin:2px 0 4px}
+.rstep-d{font-size:12px;color:var(--muted);line-height:1.6}
+@media(max-width:760px){.rsteps{grid-template-columns:1fr 1fr}}
+@media(max-width:420px){.rsteps{grid-template-columns:1fr}}
+/* ---------- ladder ---------- */
+.ladder{display:flex;align-items:flex-end;gap:8px}
+.lstep{flex:1;border-radius:10px;padding:12px;display:flex;flex-direction:column;gap:3px}
+.lv{font-size:10.5px;font-weight:800;letter-spacing:.1em;opacity:.75}
+.lnm{font-weight:700;font-size:14px;line-height:1.4}
+.ld{font-size:11.5px;line-height:1.6;opacity:.92}
+.s1{background:var(--step1-bg);color:var(--step1-tx)}
+.s2{background:var(--step2-bg);color:var(--step2-tx)}
+.s3{background:var(--step3-bg);color:var(--step3-tx)}
+.s4{background:var(--step4-bg);color:var(--step4-tx)}
+@media(min-width:701px){.ls1{height:142px}.ls2{height:178px}.ls3{height:214px}.ls4{height:250px}}
+@media(max-width:700px){.ladder{flex-direction:column;align-items:stretch}}
+/* ---------- decision ---------- */
+.dec{display:flex;flex-direction:column;gap:8px}
+.dband{display:flex;gap:10px;background:var(--surface);border:1px solid var(--border);border-radius:10px;padding:10px 12px;align-items:flex-start}
+.dplt{flex-shrink:0;font-weight:700;font-size:12.5px;padding:4px 10px;border-radius:8px;min-width:78px;text-align:center;margin-top:1px}
+.dplt.g{background:var(--green-soft);color:var(--green)}
+.dplt.a{background:var(--amber-soft);color:var(--amber)}
+.dplt.r{background:var(--red-soft);color:var(--red)}
+.dplt.hot{background:var(--red);color:var(--page-bg)}
+.dbody{font-size:13px;line-height:1.65}
+/* ---------- case ---------- */
+.case-tl{position:relative;padding-left:22px}
+.case-tl::before{content:"";position:absolute;left:6px;top:8px;bottom:10px;width:2px;background:var(--border-strong)}
+.ct-item{position:relative;padding-bottom:13px;font-size:13.5px;line-height:1.65}
+.ct-item::before{content:"";position:absolute;left:-20px;top:7px;width:10px;height:10px;border-radius:50%;background:var(--accent);border:2px solid var(--surface-2)}
+.ct-item.hot::before{background:var(--red)}
+.ct-item b{color:var(--accent)}
+.ct-item.hot b{color:var(--red)}
+/* ---------- genetics ---------- */
+.gen2{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+@media(max-width:700px){.gen2{grid-template-columns:1fr}}
+.gcard{background:var(--surface);border:1px solid var(--border);border-radius:10px;padding:12px}
+.gtitle{font-weight:700;font-size:13.5px;margin-bottom:8px}
+.grow{display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:12.5px;margin:4px 0}
+.gp{font-size:11.5px;font-weight:700;padding:2px 10px;border-radius:999px}
+.gp-ill{background:var(--red-soft);color:var(--red)}
+.gp-ok{background:var(--green-soft);color:var(--green)}
+.gp-car{background:var(--amber-soft);color:var(--amber)}
+.gout{font-size:12.5px;margin-top:8px;padding-top:8px;border-top:1px dashed var(--border);line-height:1.7}
+/* ---------- prevention ---------- */
+.prow{display:flex;gap:10px;align-items:flex-start;background:var(--surface);border:1px solid var(--border);border-radius:10px;padding:10px 12px;margin-top:8px}
+.pbadge{flex-shrink:0;font-weight:800;font-size:12px;padding:3px 11px;border-radius:999px;margin-top:2px}
+.pb1{background:var(--accent-soft);color:var(--accent)}
+.pb2{background:var(--amber-soft);color:var(--amber)}
+.pb3{background:var(--red-soft);color:var(--red)}
+.ptext{font-size:13px;line-height:1.65}
+.idiom{display:inline-block;font-size:11px;font-weight:700;color:var(--muted);border:1px solid var(--border);border-radius:999px;padding:0 8px;margin-left:6px;white-space:nowrap}
+/* ---------- points ---------- */
+.points{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+@media(max-width:700px){.points{grid-template-columns:1fr}}
+.pgroup{background:var(--surface-2);border:1px solid var(--border);border-radius:10px;padding:13px 14px}
+.pgroup h4{margin:0 0 8px;font-size:13.5px;color:var(--accent)}
+.pt-li{display:flex;gap:9px;font-size:12.5px;line-height:1.65;padding:3px 0}
+.pt-li::before{content:"";width:8px;height:8px;border:1.5px solid var(--accent);border-radius:2px;margin-top:7px;flex-shrink:0}
+/* ---------- open questions ---------- */
+.oq{border:1px dashed var(--amber-border);background:var(--amber-soft);border-radius:10px;padding:12px 14px;margin:10px 0}
+.oq-t{font-weight:700;font-size:13.5px;color:var(--amber);display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.oq-p{font-size:13px;line-height:1.7;margin-top:5px}
+</style>
+<style id="recording-agent-mobile-safety">
+/* Component-name-agnostic mobile safety net.
+   Structural guarantees are expressed against CSS Grid/Flex behaviour and
+   generic attribute hooks rather than a fixed class vocabulary, so generating
+   models may invent component names freely for any recording type. */
+*, *::before, *::after { box-sizing: border-box; }
+html { width: 100%; min-width: 0; -webkit-text-size-adjust: 100%; text-size-adjust: 100%; }
+body { width: 100%; min-width: 0; margin: 0; overflow-wrap: break-word; }
+main, header, footer, nav, section, article, aside, figure, div, ul, ol, li, dl, dd, details { min-width: 0; }
+img, picture, video, canvas, svg { display: block; max-width: 100%; height: auto; }
+pre, code, kbd, samp { max-width: 100%; overflow-wrap: anywhere; word-break: break-word; }
+h1, h2, h3, h4, h5, h6, p, li, td, th, dt, dd, blockquote, figcaption { overflow-wrap: anywhere; }
+input, textarea, select, button { max-width: 100%; font: inherit; }
+/* Any table gets a scroll container by intent or by generic hook. */
+.table-scroll, .table-wrap, .matrix-wrap, [data-table-scroll], [data-scroll-x] {
+  max-width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch;
+}
+.table-scroll > table, .table-wrap > table, .matrix-wrap > table,
+[data-table-scroll] > table, [data-scroll-x] > table { margin: 0; }
+/* Numbered step rows: keep body copy out of the counter track. */
+.step-item, [data-step-item] { grid-template-columns: 32px minmax(0, 1fr) !important; }
+.step-item::before, [data-step-item]::before { grid-column: 1 !important; grid-row: 1 !important; }
+.step-item > :empty, [data-step-item] > :empty { display: none !important; }
+.step-item > *, [data-step-item] > * { grid-column: 2 !important; min-width: 0 !important; }
+.data-value, .metric-value, [data-value] { max-width: 100%; font-variant-numeric: tabular-nums; }
+/* A single surviving child of ANY grid spans the full row. Applied to every
+   element that declares a grid, so unknown component names are covered too. */
+[class*="grid"] > :only-child,
+[class*="board"] > :only-child,
+[class*="cluster"] > :only-child,
+[class*="row"] > :only-child,
+[class*="split"] > :only-child,
+[class*="cols"] > :only-child,
+[class*="columns"] > :only-child,
+[class*="layout"] > :only-child,
+[class*="panel"] > :only-child,
+[data-grid] > :only-child,
+[data-cols] > :only-child {
+  grid-column: 1 / -1 !important;
+  width: 100% !important;
+}
+@media (max-width: 600px) {
+  body { font-size: 14.5px !important; line-height: 1.62 !important; }
+  :where(body > main, body > .report-shell, body > .report, body > .container, body > [data-shell]) {
+    width: calc(100% - 40px) !important;
+    max-width: 100% !important;
+    margin-inline: auto !important;
+  }
+  h1 { font-size: 29px !important; line-height: 1.22 !important; letter-spacing: 0 !important; }
+  h2 { font-size: 22px !important; line-height: 1.3 !important; letter-spacing: 0 !important; }
+  h3 { font-size: 16px !important; line-height: 1.42 !important; letter-spacing: 0 !important; }
+  /* Generic collapse: every multi-column grid becomes single column unless it
+     explicitly opts into staying paired (data-keep-columns) or is a table. */
+  [class*="grid"]:not([data-keep-columns]),
+  [class*="board"]:not([data-keep-columns]),
+  [class*="split"]:not([data-keep-columns]),
+  [class*="cols"]:not([data-keep-columns]),
+  [class*="columns"]:not([data-keep-columns]),
+  [class*="layout"]:not([data-keep-columns]),
+  [data-grid]:not([data-keep-columns]) {
+    grid-template-columns: minmax(0, 1fr) !important;
+  }
+  /* Compact numeric clusters may stay two-up, but a trailing odd card must
+     span both columns so no empty half-row is left on narrow screens. */
+  [data-keep-columns] { grid-template-columns: repeat(2, minmax(0, 1fr)) !important; }
+  [data-keep-columns] > :last-child:nth-child(odd) { grid-column: 1 / -1 !important; }
+  [data-span-all], [data-value-kind="formula"], [data-value-kind="range"] { grid-column: 1 / -1 !important; }
+  /* Horizontal flows become vertical. */
+  [class*="flow"], [class*="chain"], [class*="timeline"] { flex-direction: column !important; }
+  [class*="arrow"] { transform: rotate(90deg); min-height: 16px !important; }
+  table { font-size: 12.5px; }
+  th, td { padding: 9px 8px !important; }
+  nav { max-width: 100%; }
+  nav[data-scrollable] { overflow-x: auto; overscroll-behavior-inline: contain; scrollbar-width: thin; }
+  button, summary, [role="button"] { min-width: 44px; min-height: 44px; }
+  nav a { display: inline-flex; min-width: 44px; min-height: 44px; padding: 6px 10px !important; align-items: center; justify-content: center; font-size: 12.5px !important; }
+}
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { scroll-behavior: auto !important; animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important; }
+}
+</style>
+<style id="recording-agent-first-viewport-safety">
+body > :first-child { margin-top: 0 !important; }
+:where(body, body > main, [class*="shell"], [class*="container"]) > :where(
+  [class*="hero"], [class*="cover"], [data-hero]
+):first-child {
+  min-height: auto !important;
+  max-height: none !important;
+  margin-top: 0 !important;
+  padding-top: min(40px, 8vw) !important;
+}
+@media (max-width: 600px) {
+  :where(body, body > main, [class*="shell"], [class*="container"]) > :where(
+    [class*="hero"], [class*="cover"], [data-hero]
+  ):first-child { padding-top: 20px !important; }
+}
+</style>
+</head>
+<body>
+
+<nav class="nav">
+  <div class="nav-inner">
+    <span class="nav-brand">止血·凝血</span>
+    <div class="nav-links">
+      <a href="#m-fourstep">四步地图</a><a href="#m-ptaptt">PT·APTT</a><a href="#m-screen">筛查流程</a><a href="#m-diff">三病鉴别</a>
+      <span class="nav-div"></span>
+      <a href="#m-mech">ITP机制</a><a href="#m-layers">出血层次</a><a href="#m-stage">病程分期</a><a href="#m-children">儿童出血</a>
+      <span class="nav-div"></span>
+      <a href="#m-exam">检查方向</a><a href="#m-marrow">骨穿时机</a><a href="#m-criteria">诊断四条</a><a href="#m-report">骨髓报告</a>
+      <span class="nav-div"></span>
+      <a href="#m-goal">治疗目标</a><a href="#m-ladder">治疗阶梯</a><a href="#m-ivig">IVIG</a><a href="#m-transfuse">输血小板</a><a href="#m-decision">分层决策</a><a href="#m-case">病例</a>
+      <span class="nav-div"></span>
+      <a href="#m-genetics">血友病遗传</a><a href="#m-clin5">临床五特点</a><a href="#m-hbleed">出血部位</a><a href="#m-hdiag">诊断分度</a><a href="#m-prevent">预防治疗</a><a href="#m-drugs">药物·抑制物</a>
+      <span class="nav-div"></span>
+      <a href="#m-points">考点速查</a><a href="#m-open">留问</a>
+    </div>
+  </div>
+</nav>
+
+<div class="wrap">
+
+<header class="hero">
+  <div class="kicker">听课整理 · 血液系统疾病</div>
+  <h1>血友病与 ITP：止血四步到诊疗决策</h1>
+  <p class="lede">本章的地图只有一句话——出血的问题，都能落回止血四步中的一步。ITP 与血友病，分别站在血小板环节和凝血环节上。</p>
+  <div class="hero-chips">
+    <span class="chip">主角一 <b>ITP</b>（原发免疫性血小板减少症）· 血小板环节</span>
+    <span class="chip">主角二 <b>血友病</b> · 凝血因子Ⅷ/Ⅸ</span>
+  </div>
+</header>
+
+<!-- ================= PART 1 ================= -->
+<section class="part" id="p1">
+  <div class="part-head">
+    <div class="part-num">PART 01</div>
+    <div class="part-title">框架：止血四步与鉴别入口</div>
+    <p class="part-gist">先建地图再进疾病——四步止血各对应一类出血病，两项初筛检查决定走向。</p>
+  </div>
+
+  <section class="card" id="m-fourstep">
+    <h3>止血四步：一张疾病映射地图</h3>
+    <p>生理部分讲过的四个步骤，这里只做映射——把每一步对应到疾病，是本章思维的骨架。</p>
+    <figure class="fig" data-visual-id="hemostasis-four-step-map" data-visual-title="止血四步与疾病映射" data-visual-type="流程映射图" data-visual-relation="血管收缩、血小板血栓、凝血加固、纤溶血肿四步；前三步分别映射血管性紫癜、ITP、血友病，第四步对应 DIC，血肿是变量而非疾病" data-visual-source="血管出了问题……血小板出了问题……凝血酶生成不足……血肿并不是一个病，而是一个变量">
+      <div class="map4" data-grid="">
+        <div class="cell">
+          <div class="cell-top"><span class="stepn">1</span><span class="cell-name">血管收缩</span></div>
+          <div class="cell-mech">血管平滑肌、内皮收缩减慢血流；断端无法自行连接——典型如术中血管剪破，只能缝线。</div>
+          <div class="cell-map"><span class="dz">血管性紫癜 · 血管断裂</span><br><span class="ts">无特异指标，看临床表现与体征</span></div>
+        </div>
+        <div class="cell">
+          <div class="cell-top"><span class="stepn">2</span><span class="cell-name">血小板血栓</span></div>
+          <div class="cell-mech">血小板＋vWF 与胶原初步封堵；此环节断掉，止血直接中断。</div>
+          <div class="cell-map"><span class="dz">血小板减少或功能缺陷 → ITP</span><br><span class="ts">血小板计数 · 血涂片</span></div>
+        </div>
+        <div class="cell">
+          <div class="cell-top"><span class="stepn">3</span><span class="cell-name">凝血加固</span></div>
+          <div class="cell-mech">组织因子、凝血酶、纤维蛋白加固止血栓；凝血酶生成不足则纤维网支不起来。</div>
+          <div class="cell-map"><span class="dz">凝血因子缺乏 → 血友病</span><br><span class="ts">APTT · PT</span></div>
+        </div>
+        <div class="cell">
+          <div class="cell-top"><span class="stepn">4</span><span class="cell-name">纤溶与血肿</span></div>
+          <div class="cell-mech">纤溶酶限制血栓；局部水肿压迫止血。</div>
+          <div class="cell-map"><span class="dz">高凝状态 · DIC（弥漫性血管内凝血）</span><br><span class="ts">D-二聚体 · 影像学</span></div>
+        </div>
+      </div>
+    </figure>
+    <div class="insight">
+      <b>血肿不是病，是变量</b>——取决于出血量：出血量大时血肿根本来不及形成、起不了效。临床重点盯前三步：血管、血小板、凝血。
+    </div>
+  </section>
+
+  <section class="card" id="m-ptaptt">
+    <h3>PT 与 APTT：两条不同的口径</h3>
+    <p><b>PT＝外源性途径＋共同途径</b>；<b>APTT＝内源性途径＋共同途径</b>。记住口径，后面的血友病与筛查全靠它。</p>
+    <figure class="fig" data-visual-id="pt-aptt-pathway" data-visual-title="PT 与 APTT 覆盖通路" data-visual-type="通路示意图" data-visual-relation="内源与外源两条途径汇入共同途径；PT 覆盖外源+共同，APTT 覆盖内源+共同；Ⅷ/Ⅸ 缺陷使 APTT 延长而 PT 正常" data-visual-source="PT就是外源性途径加上共同途径，APTT则是内源性途径加上共同途径">
+      <svg viewBox="0 0 760 268" role="img" aria-label="PT 与 APTT 覆盖通路示意图">
+        <defs>
+          <marker id="ah-pt" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="mk" d="M0 0L10 5L0 10z"></path></marker>
+        </defs>
+        <rect class="bx" x="16" y="34" width="180" height="54" rx="10"></rect>
+        <rect class="bx" x="16" y="164" width="180" height="54" rx="10"></rect>
+        <rect class="acc" x="330" y="96" width="180" height="58" rx="10"></rect>
+        <rect class="bx" x="586" y="96" width="150" height="58" rx="10"></rect>
+        <path class="ln" d="M196 61 H252 C294 61 290 112 320 115" marker-end="url(#ah-pt)"></path>
+        <path class="ln" d="M196 191 H252 C294 191 290 140 320 137" marker-end="url(#ah-pt)"></path>
+        <path class="ln" d="M510 125 H578" marker-end="url(#ah-pt)"></path>
+        <text class="t1" x="106" y="57" text-anchor="middle">内源性途径</text>
+        <text class="t2" x="106" y="76" text-anchor="middle">凝血因子 Ⅷ · Ⅸ</text>
+        <text class="t1" x="106" y="187" text-anchor="middle">外源性途径</text>
+        <text class="t2" x="106" y="206" text-anchor="middle">组织因子</text>
+        <text class="t1" x="420" y="119" text-anchor="middle">共同途径</text>
+        <text class="t2" x="420" y="138" text-anchor="middle">凝血酶 → 纤维蛋白</text>
+        <text class="t1" x="661" y="119" text-anchor="middle">止血栓加固</text>
+        <text class="t2" x="661" y="138" text-anchor="middle">纤维蛋白网</text>
+        <rect class="acc" x="222" y="6" width="96" height="30" rx="15"></rect>
+        <text class="t3" x="270" y="26" text-anchor="middle">APTT</text>
+        <path class="ln dash" d="M244 36 L112 34"></path>
+        <path class="ln dash" d="M302 36 L400 96"></path>
+        <rect class="acc" x="222" y="228" width="96" height="30" rx="15"></rect>
+        <text class="t3" x="270" y="248" text-anchor="middle">PT</text>
+        <path class="ln dash" d="M244 228 L112 220"></path>
+        <path class="ln dash" d="M302 228 L400 156"></path>
+        <rect class="wrn" x="452" y="204" width="292" height="44" rx="10"></rect>
+        <text class="t4" x="598" y="222" text-anchor="middle">血友病：Ⅷ/Ⅸ 缺陷</text>
+        <text class="t4" x="598" y="240" text-anchor="middle">APTT 延长 · PT 正常</text>
+      </svg>
+    </figure>
+  </section>
+
+  <section class="card" id="m-screen">
+    <h3>出血性疾病的第一步筛查</h3>
+    <p>凝血功能与血小板计数<b>必须同时查</b>——只查一处就会漏；查完按结果分流。</p>
+    <figure class="fig" data-visual-id="bleeding-screen-flow" data-visual-title="出血性疾病第一步筛查" data-visual-type="流程示意图" data-visual-relation="凝血功能（PT、APTT）与血小板计数、血涂片同时查，按结果分流到血管/功能性问题、凝血因子缺陷或血小板减少的鉴别" data-visual-source="凝血功能与血小板技术要同时查……如果是血小板减少，则下一步要鉴别是ITP……还是白血病啊、再障呀、继发性的血小板减少">
+      <div style="text-align:center"><span class="fpill">出血／疑诊出血性疾病</span></div>
+      <div class="farr">↓</div>
+      <div class="ftest"><b>同步两项</b>：凝血功能（PT · APTT）＋ 血小板计数与血涂片</div>
+      <div class="farr">↓ 按结果分流</div>
+      <div class="branches">
+        <div class="br"><span class="cond">两项均正常</span><span>考虑<b>血管性</b>或血管-血小板<b>功能性</b>问题——不是数量问题。</span></div>
+        <div class="br"><span class="cond">单纯凝血异常</span><span>凝血因子缺陷——往<b>血友病</b>一类查。</span></div>
+        <div class="br"><span class="cond">血小板减少</span><span>下一步鉴别：<b>ITP</b>？白血病？再生障碍性贫血？继发性减少？</span></div>
+      </div>
+    </figure>
+  </section>
+
+  <section class="card" id="m-diff">
+    <h3>过敏性紫癜 · ITP · 血友病：三病鉴别</h3>
+    <p>过敏性紫癜是本节最经典的鉴别对象：本质是 <b>IgA 介导的血管炎</b>，出血发生在血管壁，与血小板、凝血都无关。</p>
+    <figure class="fig" data-visual-id="purpura-differential" data-visual-title="过敏性紫癜、ITP 与血友病鉴别" data-visual-type="对照表" data-visual-relation="过敏性紫癜为 IgA 血管炎：对称、双下肢、皮疹可触及、血小板正常；ITP 血小板明显减少；血友病 APTT 延长、PT 正常" data-visual-source="过敏性紫癜本质上是IgA介导的免疫性疾病……血小板减少性紫癜则相反……血友病的大片淤青瘀斑，而过敏性紫癜则是点点样的皮疹">
+      <div class="tblwrap">
+        <table>
+          <tbody><tr><th></th><th>过敏性紫癜</th><th>ITP</th><th>血友病</th></tr>
+          <tr><td>本质</td><td>IgA 介导的免疫性疾病（IgA 血管炎），病变在血管壁</td><td>血小板数量减少导致的止血障碍</td><td>凝血因子Ⅷ/Ⅸ全部或部分缺乏</td></tr>
+          <tr><td>出血形态与分布</td><td>双下肢<b>对称</b>；皮疹<b>高出皮面、可触及</b>的点样皮疹（毛细血管出血）</td><td>瘀点瘀斑<b>不对称</b>、多平坦</td><td><b>大片</b>瘀青瘀斑；关节、肌肉血肿</td></tr>
+          <tr><td>血小板计数</td><td>正常</td><td>明显减少</td><td>正常</td></tr>
+          <tr><td>凝血检查</td><td>—</td><td>正常</td><td>APTT 延长，PT 正常</td></tr>
+          <tr><td>伴随与提示</td><td>常伴关节肿痛、腹痛、血尿</td><td>脾、淋巴结不肿大（阴性体征）</td><td>约 2/3 有家族出血史</td></tr>
+        </tbody></table>
+      </div>
+    </figure>
+    <div class="insight"><b>提示</b>：ITP 的关键阴性体征是<b>脾与淋巴结不肿大</b>——只要不发展到颅内出血，它不算恶性血液病；一旦肝脾淋巴结肿大，就转向白血病、淋巴瘤等恶性病排查。</div>
+  </section>
+</section>
+
+<!-- ================= PART 2 ================= -->
+<section class="part" id="p2">
+  <div class="part-head">
+    <div class="part-num">PART 02</div>
+    <div class="part-title">ITP：机制、临床与分期</div>
+    <p class="part-gist">两条机制直接推出两种治疗方向；出血按部位分层，病程按时间分期。</p>
+  </div>
+
+  <section class="card" id="m-mech">
+    <h3>两条发病机制，两种治疗方向</h3>
+    <p>机制直接决定治疗：<b>破坏增加就抑制破坏，生成减少就促进生成</b>。鉴别两条机制，看骨穿报告的巨核细胞数量与分类。</p>
+    <figure class="fig" data-visual-id="itp-mechanism-treatment" data-visual-title="ITP 两条机制到治疗" data-visual-type="机制流程图" data-visual-relation="破坏增加：浆细胞产抗体→巨噬细胞吞噬→寿命缩短，治以抑制免疫；生成减少：巨核细胞障碍，治以促生成；两机制靠骨穿巨核细胞数量与分类区分" data-visual-source="ITP的发病机制有两条：第一条是血小板的破坏增加。第二条则是生成减少……破坏增加则不让它破坏……生成减少，则促进它的生成">
+      <div class="mech2" data-grid="">
+        <div class="mech-col">
+          <div class="mech-title">机制一 · 破坏增加</div>
+          <div class="mstep">病毒粘附血小板表面，完成复制</div>
+          <div class="marr">↓</div>
+          <div class="mstep">浆细胞产生抗体——攻击的是病毒，<b>血小板被“牵连”</b></div>
+          <div class="marr">↓</div>
+          <div class="mstep">血小板相关抗体包被血小板</div>
+          <div class="marr">↓</div>
+          <div class="mstep">巨噬细胞吞噬 → 数量↓、寿命缩短</div>
+          <div class="mfoot"><b>治疗方向</b>：不让它破坏——免疫抑制路线（详见治疗阶梯）。病毒诱发者：去除感染＋观察随访，多数可自行缓解。</div>
+        </div>
+        <div class="mech-col">
+          <div class="mech-title">机制二 · 生成减少</div>
+          <div class="mstep">上游巨核细胞数量或成熟障碍</div>
+          <div class="marr">↓</div>
+          <div class="mstep">血小板无法产生，同样表现为减少</div>
+          <div class="mfoot"><b>治疗方向</b>：促进它生成——TPO 类药物（详见治疗阶梯）。</div>
+          <div class="mfoot">混合型 → 难治、慢性过程，需二线联合。</div>
+        </div>
+      </div>
+    </figure>
+    <p class="lab">流行病学与病因</p>
+    <p class="small" style="margin-top:0">发病率约 <b class="hl">4~5/10 万</b>；临床观察<b>春秋季</b>发病率增高。</p>
+    <p>病因大多不明；较确定的三类：<b>病毒感染</b>（粘附血小板、触发交叉免疫——即机制一）、<b>疫苗接种</b>（尤其乙脑疫苗、乙肝疫苗）、<b>新冠疫苗</b>（同属疫苗类）。</p>
+    <div class="insight"><b>提示</b>：抗体攻击的其实是病毒，血小板被连带清除——这解释了为何不少 ITP 病人在发病前 1~2 周有感冒、出疹。</div>
+  </section>
+
+  <section class="card" id="m-layers">
+    <h3>出血层次：部位决定危险<span class="kao">考点 · 出血评分</span></h3>
+    <p>血小板计数减少推向出血表现，由轻到重分层。<b>评分看部位，症状优先于数字</b>。</p>
+    <figure class="fig" data-visual-id="itp-bleeding-layers" data-visual-title="ITP 出血层次与危险度" data-visual-type="分层示意图" data-visual-relation="皮肤→黏膜→深部器官→中枢神经系统，危险度逐层升高；黏膜层评分 3~5 分，颅内出血可致命，评分看部位而非数字" data-visual-source="皮肤层是瘀点瘀斑……中枢神经系统则是颅内出血严重危险……可致命">
+      <div class="layers">
+        <div class="layer"><div class="lstrip" style="background:var(--lv1)"></div>
+          <div class="lbody"><div class="ltop"><span class="lname">皮肤层 · 最轻</span><span class="score" style="background:var(--lv1)">评分 1~2 分</span></div>
+          <div class="ldesc">瘀点瘀斑——不对称、多平坦；可自行吸收、不留疤。<b>最常见、最易被忽视</b>，危险最低。</div></div>
+        </div>
+        <div class="layer"><div class="lstrip" style="background:var(--lv2)"></div>
+          <div class="lbody"><div class="ltop"><span class="lname">粘膜层</span><span class="score" style="background:var(--lv2)">评分 3~5 分</span></div>
+          <div class="ldesc">鼻出血、牙龈渗血、口腔血泡、结膜出血。<b>需处理</b>——粘膜出血不易自发停止。</div></div>
+        </div>
+        <div class="layer"><div class="lstrip" style="background:var(--lv3)"></div>
+          <div class="lbody"><div class="ltop"><span class="lname">深部器官</span><span class="score" style="background:var(--lv3)">评分更高</span></div>
+          <div class="ldesc">咯血、消化道出血、泌尿生殖道出血。血量大导致贫血时评分更高，<b>要评估是否输血</b>，积极应对。</div></div>
+        </div>
+        <div class="layer"><div class="lstrip" style="background:var(--lv4)"></div>
+          <div class="lbody"><div class="ltop"><span class="lname">中枢神经系统</span><span class="score score-hot">分数最高</span></div>
+          <div class="ldesc">颅内出血——<b>直接危及生命，是 ITP 致死的主要原因</b>。</div></div>
+        </div>
+      </div>
+      <p class="fig-cap">评分按部位给定：部位比数值更能说明危险程度——症状优先于数字。</p>
+    </figure>
+  </section>
+
+  <section class="card" id="m-stage">
+    <h3>病程三期：3 个月与 12 个月两条界<span class="kao">考点 · 三期命名</span></h3>
+    <p>分期<b>完全依据病程长短</b>，界线是 <b class="hl">3 个月</b>与 <b class="hl">12 个月</b>。</p>
+    <figure class="fig" data-visual-id="itp-staging-timeline" data-visual-title="ITP 病程三期时间轴" data-visual-type="时间线" data-visual-relation="新诊断（＜3个月）儿童多缓解；持续性（3~12个月）随访过渡；慢性（＞12个月）自发缓解率显著下降需二线治疗" data-visual-source="首先是新诊断的ITP，指病程不超过3个月……持续性的ITP病程在3~12个月之间……慢性的ITP指超过12个月">
+      <div class="tl">
+        <div class="tl-seg" style="--seg:var(--lv1)">
+          <div class="tl-name">新诊断</div>
+          <div class="tl-range">0 → 3 个月</div>
+          <div class="tl-note">儿童多在此期缓解。</div>
+        </div>
+        <div class="tl-seg" style="--seg:var(--lv2)">
+          <div class="tl-name">持续性</div>
+          <div class="tl-range">3 → 12 个月</div>
+          <div class="tl-note">中度过渡期，需要持续随访观察。</div>
+        </div>
+        <div class="tl-seg" style="--seg:var(--lv3)">
+          <div class="tl-name">慢性</div>
+          <div class="tl-range">12 个月 →</div>
+          <div class="tl-note">自发缓解率显著下降；长期管理，往往进入二线治疗。</div>
+        </div>
+      </div>
+    </figure>
+    <div class="panel-amber"><b>1/3 的病人会进展为慢性</b>——自发缓解概率很低。把病挡在 12 个月之前，是治疗的核心时间窗。</div>
+  </section>
+
+  <section class="card" id="m-children">
+    <h3>儿童为什么更容易出血</h3>
+    <div class="crit">
+      <div class="crit-item"><span class="crit-n">1</span><span><b>幸存者偏差</b>：出现症状时，血小板往往已经很低——儿童 ITP 一经发现，基本都已出血。</span></div>
+      <div class="crit-item"><span class="crit-n">2</span><span><b>血管脆</b>：年龄越小，血管发育越不完善。</span></div>
+      <div class="crit-item"><span class="crit-n">3</span><span><b>血小板低</b>：数量低，出血风险自然高。</span></div>
+    </div>
+    <div class="panel-red">最严重的影响是中枢神经——颅内出血。儿童 ITP 一旦出血，要高度关注。</div>
+  </section>
+</section>
+
+<!-- ================= PART 3 ================= -->
+<section class="part" id="p3">
+  <div class="part-head">
+    <div class="part-num">PART 03</div>
+    <div class="part-title">ITP：检查、骨穿与诊断</div>
+    <p class="part-gist">检查各有目的；骨穿不是必须但对鉴别重要；诊断四条缺一不可。</p>
+  </div>
+
+  <section class="card" id="m-exam">
+    <h3>检查往哪查：五个基础方向</h3>
+    <div class="crit">
+      <div class="crit-item"><span class="crit-n">1</span><span><b>血常规</b>——血小板计数。</span></div>
+      <div class="crit-item"><span class="crit-n">2</span><span><b>免疫相关检查</b>。</span></div>
+      <div class="crit-item"><span class="crit-n">3</span><span><b>自身抗体谱</b>——与风湿免疫病鉴别（具体见下表）。</span></div>
+      <div class="crit-item"><span class="crit-n">4</span><span><b>体检触诊</b>——肝脾淋巴结有无肿大，排除恶性血液病。</span></div>
+      <div class="crit-item"><span class="crit-n">5</span><span><b>骨髓穿刺</b>——看巨核细胞数量与分类。</span></div>
+    </div>
+    <p class="lab">机制相关与排除继发的补充检查</p>
+    <div class="tblwrap">
+      <table style="min-width:520px">
+        <tbody><tr><th>检查</th><th>目的</th></tr>
+        <tr><td>病毒学：巨细胞病毒、EB 病毒、流感病毒、疱疹病毒 6 型（幼儿急疹的病原）等</td><td>寻找感染诱因——对应机制里的病毒因素</td></tr>
+        <tr><td>幽门螺杆菌呼气试验（HP）</td><td>明确 HP 感染——与 ITP 相关；该菌栖居胃内、耐酸，难杀灭</td></tr>
+        <tr><td>甲状腺功能</td><td>排除甲状腺疾病所致的血小板减少</td></tr>
+        <tr><td>自身抗体：DNA 抗体、抗 O、类风湿因子</td><td>排除红斑狼疮、抗磷脂综合征等继发性病因</td></tr>
+        <tr><td>T 细胞亚群</td><td>排查免疫缺陷</td></tr>
+      </tbody></table>
+    </div>
+  </section>
+
+  <section class="card" id="m-marrow">
+    <h3>骨穿：适应、禁忌与时机</h3>
+    <figure class="fig" data-visual-id="marrow-puncture-safety" data-visual-title="骨穿适应症与禁忌症" data-visual-type="对照卡" data-visual-relation="适应症为血象任一系异常；禁忌为凝血功能障碍（血友病可致死性血肿）、穿刺部位骨折或感染、妊娠；操作前先查凝血功能" data-visual-source="骨髓穿刺的适应症……就是血项中有任何一系的异常……禁忌症……凝血功能障碍，如血友病……妊娠的女性也不建议做骨穿">
+      <div class="mech2" data-grid="">
+        <div class="mech-col" style="border-color:var(--green)">
+          <div class="mech-title" style="color:var(--green)">适应症</div>
+          <div class="mstep">血象中<b>任何一系异常</b>。</div>
+        </div>
+        <div class="mech-col" style="border-color:var(--red-border)">
+          <div class="mech-title" style="color:var(--red)">禁忌症</div>
+          <div class="mstep">① <b>凝血功能障碍</b>（如血友病）——可形成致死性大血肿</div>
+          <div class="mstep">② 穿刺部位<b>骨折、骨质异常</b>——换部位</div>
+          <div class="mstep">③ 穿刺部位<b>局部感染</b>——可能扩散，换部位</div>
+          <div class="mstep">④ <b>妊娠</b>——不建议做骨穿</div>
+        </div>
+      </div>
+      <p class="note">时机：先<b>查凝血功能</b>排除禁忌，再操作。</p>
+    </figure>
+    <p class="lab">指南口径：四种情形应当做骨穿</p>
+    <p style="margin-top:2px">骨穿对 ITP <b>不是必须</b>，但对<b>鉴别诊断</b>很重要。应做的四种情形：</p>
+    <div class="crit">
+      <div class="crit-item"><span class="crit-n">1</span><span>治疗后好转又<b>复发</b>。</span></div>
+      <div class="crit-item"><span class="crit-n">2</span><span>初始治疗<b>无反应</b>。</span></div>
+      <div class="crit-item"><span class="crit-n">3</span><span>做过<b>脾切除</b>。</span></div>
+      <div class="crit-item"><span class="crit-n">4</span><span>血细胞<b>计数或形态学异常</b>。</span></div>
+    </div>
+  </section>
+
+  <section class="card" id="m-criteria">
+    <h3>诊断四条标准<span class="kao">考点 · 答题写稳</span></h3>
+    <figure class="fig" data-visual-id="itp-diagnosis-criteria" data-visual-title="ITP 诊断四条标准" data-visual-type="要点清单" data-visual-relation="≥2次血常规血小板减少且形态正常、肝脾淋巴结不增大、骨髓巨核细胞成熟障碍、排除继发性，四条缺一不可" data-visual-source="诊断有4条……至少两次的血常规均表现为血小板计数减少……一般肝脾不增大……伴成熟障碍……要排除继发性">
+      <div class="crit">
+        <div class="crit-item"><span class="crit-n">1</span><span><b>血常规</b>：至少 <b class="hl">2 次</b>血小板计数减少，且血细胞形态正常。一次可能有误差，或为感染后一过性下降——必须复查。</span></div>
+        <div class="crit-item"><span class="crit-n">2</span><span><b>肝脾淋巴结</b>：一般不增大。</span></div>
+        <div class="crit-item"><span class="crit-n">3</span><span><b>骨髓象</b>：巨核细胞数量多或正常、形态正常，<b>伴成熟障碍</b>——不向下分化，停在颗粒巨核阶段，不产生血小板。</span></div>
+        <div class="crit-item"><span class="crit-n">4</span><span><b>排除继发性</b>：免疫、甲状腺、药物、免疫缺陷、肿瘤等——这正是前面各检查方向的目的所在。</span></div>
+      </div>
+    </figure>
+  </section>
+
+  <section class="card" id="m-report">
+    <h3>读懂骨穿报告：分化链与四步解读</h3>
+    <figure class="fig" data-visual-id="megakaryocyte-chain" data-visual-title="巨核细胞分化链" data-visual-type="分化示意图" data-visual-relation="造血干细胞（CD34+）分淋系与髓系；髓系经原始、幼稚、颗粒巨核细胞到产板巨核细胞并释放血小板；ITP 成熟障碍停在颗粒阶段" data-visual-source="造血干细胞向下分为淋系和髓系两大类……变成产板巨核细胞，从而释放血小板">
+      <div class="chain">
+        <span class="cnode">造血干细胞 · CD34⁺</span><span class="carr">→</span>
+        <span class="cnode">淋系</span><span class="carr">／</span><span class="cnode cnode-end">髓系</span>
+      </div>
+      <p class="small" style="margin:6px 0 12px">白血病分类的依据（急淋／急髓）：除淋巴细胞外，其余血细胞均源自髓系。</p>
+      <div class="chain">
+        <span class="cnode">原始巨核细胞</span><span class="carr">→</span>
+        <span class="cnode">幼稚巨核细胞</span><span class="carr">→</span>
+        <span class="cnode cnode-warn">颗粒巨核细胞</span><span class="carr">→</span>
+        <span class="cnode">产板巨核细胞</span><span class="carr">→</span>
+        <span class="cnode cnode-end">血小板</span>
+      </div>
+      <div class="chain-tag">⚠ ITP 的成熟障碍：停在颗粒巨核阶段，不产板。</div>
+      <p class="fig-cap" style="margin-top:8px">形态记忆：原始巨核<b>胞体大</b>；产板巨核周围有小雪花样的血小板——血小板是血细胞中<b>体积最小</b>的。</p>
+    </figure>
+    <figure class="fig" data-visual-id="marrow-report-steps" data-visual-title="骨穿报告四步解读" data-visual-type="步骤图" data-visual-relation="先看骨髓小粒确认穿刺成功，再看巨核细胞数量（正常每片约几十个），再看分类（正常以产板型为主、ITP 相反），最后看结论是否为增生伴成熟障碍" data-visual-source="第一步要看骨髓小粒……正常人的巨核细胞大约有几十个……大部分应该是产板巨核细胞……骨髓细胞增生伴成熟障碍">
+      <div class="rsteps" data-grid="">
+        <div class="rstep"><div class="rstep-n">STEP 1</div><div class="rstep-t">看骨髓小粒</div><div class="rstep-d">判断穿刺是否成功的标志。</div></div>
+        <div class="rstep"><div class="rstep-n">STEP 2</div><div class="rstep-t">看巨核细胞数量</div><div class="rstep-d">正常每片约<b>几十个</b>。</div></div>
+        <div class="rstep"><div class="rstep-t" style="margin-top:17px">看分类比例</div><div class="rstep-d"><span class="rstep-n">STEP 3</span> 按成熟阶段计。正常以<b>产板型</b>为主、幼稚型少；ITP <b>正好相反</b>。</div></div>
+        <div class="rstep"><div class="rstep-t" style="margin-top:17px">看诊断结论</div><div class="rstep-d"><span class="rstep-n">STEP 4</span> 报告写“增生伴成熟障碍”→生成问题；若无此象 → 多为<b>破坏机制</b>为主。</div></div>
+      </div>
+    </figure>
+    <div class="panel-amber"><b>骨髓象对读</b>：生成障碍型 ITP——造血细胞增多，<b>产板巨核减少、形态正常</b>。若巨核细胞减少、三系减少 → 考虑<b>再生障碍性贫血</b>。</div>
+  </section>
+</section>
+
+<!-- ================= PART 4 ================= -->
+<section class="part" id="p4">
+  <div class="part-head">
+    <div class="part-num">PART 04</div>
+    <div class="part-title">ITP：治疗</div>
+    <p class="part-gist">目标是达标而非正常；按风险获益排序；严重出血先用 IVIG。</p>
+  </div>
+
+  <section class="card" id="m-goal">
+    <h3>目标不是正常，而是达标</h3>
+    <div class="mech2" data-grid="">
+      <div class="mech-col">
+        <div class="mech-title">国际口径</div>
+        <div class="mstep">血小板 <b class="hl">≥30×10⁹/L</b> 且无出血 → 不予治疗，随访观察。</div>
+      </div>
+      <div class="mech-col">
+        <div class="mech-title">国内口径</div>
+        <div class="mstep">更保守：以 <b class="hl">50×10⁹/L</b> 为达标线。</div>
+      </div>
+    </div>
+    <div class="insight"><b>提示</b>：两个口径的差异说明——ITP 治疗<b>够用即可</b>，达到安全水平、无出血即可接受，并非要升到正常。</div>
+  </section>
+
+  <section class="card" id="m-ladder">
+    <h3>治疗阶梯：先便宜安全，后升级<span class="kao">考点 · 4 周红线</span></h3>
+    <p>排序原则：按<b>风险获益</b>排——先上<b>便宜、安全、疗程短</b>的。一线无效或不耐受 → 进入下一级。</p>
+    <figure class="fig" data-visual-id="itp-treatment-ladder" data-visual-title="ITP 治疗排序" data-visual-type="治疗阶梯图" data-visual-relation="一线激素（便宜、安全、疗程短）无效或不耐受→二线 TPO/抗CD20→脾切除→非常规手段骨髓移植、CAR-T" data-visual-source="先上便宜的、安全的疗程短的……如果上一线用药无效……那再上二线的药物……如果都还是不行，那只能最后切除脾脏">
+      <div class="ladder">
+        <div class="lstep s1 ls1"><span class="lv">一线</span><span class="lnm">糖皮质激素</span><span class="ld">便宜 · 安全 · 疗程短。常用可的松，可选地塞米松；疗程 <b>≤4 周</b>。</span></div>
+        <div class="lstep s2 ls2"><span class="lv">二线</span><span class="lnm">TPO 类 · 利妥昔单抗</span><span class="ld">促生成：TPO／受体激动剂艾曲波帕（口服）。抗 CD20：总有效率约 <b>60%</b>，国内每周一次。</span></div>
+        <div class="lstep s3 ls3"><span class="lv">二线后次选</span><span class="lnm">脾切除</span><span class="ld">去除血小板破坏的主要场所——削弱单核-巨噬细胞系统。</span></div>
+        <div class="lstep s4 ls4"><span class="lv">非常规</span><span class="lnm">骨髓移植 · CAR-T</span><span class="ld">顽固病例，从生成层面根治。<b>并非常规治疗</b>，CAR-T 提一句即可。</span></div>
+      </div>
+      <p class="fig-cap">另：其他免疫抑制剂——讲稿未展开。</p>
+    </figure>
+    <div class="panel-amber"><b class="hlr">4 周红线</b>：激素疗程不超过 4 周；满 4 周无效即判定无效、换方案——不能长期使用，副作用大（如骨质疏松）。</div>
+  </section>
+
+  <section class="card" id="m-ivig">
+    <h3>IVIG：饱和受体，挡住吞噬</h3>
+    <p>IVIG＝静脉注射用人免疫球蛋白，又称<b>静脉丙种球蛋白（丙球）</b>，主要成分 IgG。</p>
+    <figure class="fig" data-visual-id="ivig-fc-blocking" data-visual-title="IVIG 阻断吞噬机制" data-visual-type="机制示意图" data-visual-relation="IVIG 中 IgG 的 Fc 片段大量占用巨噬细胞 Fcγ 受体，使其无法识别、吞噬被抗体包被的血小板" data-visual-source="IVIG中的IGG的FC片段大量占用单核巨噬细胞系统上的FC伽马受体……阻止对自身抗体包被的血小板的识别和吞噬">
+      <svg viewBox="0 0 760 250" role="img" aria-label="IVIG 阻断吞噬机制示意图">
+        <defs>
+          <marker id="ah-iv" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="mk" d="M0 0L10 5L0 10z"></path></marker>
+        </defs>
+        <rect class="acc" x="290" y="8" width="220" height="34" rx="10"></rect>
+        <text class="t1" x="400" y="30" text-anchor="middle">IVIG（丙球）：大量 IgG</text>
+        <circle class="acc" cx="104" cy="150" r="30"></circle>
+        <circle class="acc" cx="150" cy="170" r="15"></circle>
+        <path class="abr" d="M92 108 L100 118 M108 108 L100 118 M100 118 L100 128"></path>
+        <path class="abr" d="M144 142 L150 150 M156 142 L150 150 M150 150 L150 158"></path>
+        <text class="t2" x="128" y="214" text-anchor="middle">被自身抗体包被的血小板</text>
+        <rect class="bx" x="470" y="56" width="200" height="146" rx="22"></rect>
+        <text class="t1" x="570" y="122" text-anchor="middle">巨噬细胞</text>
+        <text class="t2" x="570" y="142" text-anchor="middle">单核-巨噬细胞系统</text>
+        <circle class="rc" cx="470" cy="80" r="6"></circle><circle class="rc" cx="470" cy="104" r="6"></circle><circle class="rc" cx="470" cy="128" r="6"></circle><circle class="rc" cx="470" cy="152" r="6"></circle><circle class="rc" cx="470" cy="176" r="6"></circle>
+        <path class="ab" d="M443 69 L450 80 M457 69 L450 80 M450 80 L463 80"></path>
+        <path class="ab" d="M443 93 L450 104 M457 93 L450 104 M450 104 L463 104"></path>
+        <path class="ab" d="M443 117 L450 128 M457 117 L450 128 M450 128 L463 128"></path>
+        <path class="ab" d="M443 141 L450 152 M457 141 L450 152 M450 152 L463 152"></path>
+        <path class="ab" d="M443 165 L450 176 M457 165 L450 176 M450 176 L463 176"></path>
+        <text class="tw" x="570" y="222" text-anchor="middle">Fcγ 受体被 Fc 片段占满</text>
+        <path class="ln" d="M140 150 H424" marker-end="url(#ah-iv)"></path>
+        <path class="xr" d="M268 138 L292 162 M292 138 L268 162"></path>
+        <text class="t4" x="280" y="188" text-anchor="middle">识别·吞噬被阻断</text>
+      </svg>
+      <p class="fig-cap">核心机制：IVIG 中 IgG 的 <b>Fc 片段</b>大量占用巨噬细胞上的 Fcγ 受体；受体被饱和后，无法再识别、吞噬被自身抗体包被的血小板。</p>
+    </figure>
+    <div class="panel-amber"><b>冲击治疗</b>：出血评分<b>＞5 分</b>（颅内、消化道等深部出血，危及生命）→ 三步联合：<b>甲强龙冲击＋血小板输注＋TPO 类药物</b>。目的是先止血保命，不是把血小板升回正常。</div>
+  </section>
+
+  <section class="card" id="m-transfuse">
+    <h3>输血板的矛盾：不主张，但必要时仍要输</h3>
+    <div class="mech2" data-grid="">
+      <div class="mech-col">
+        <div class="mech-title" style="color:var(--red)">为什么不主张</div>
+        <div class="mstep">ITP 病人体内可能有血小板抗体——输入的血小板会被<b>迅速破坏</b>，又浪费、又可能加重免疫反应。</div>
+      </div>
+      <div class="mech-col">
+        <div class="mech-title" style="color:var(--accent)">但必要时仍要输</div>
+        <div class="mstep">病人<b>明显出血</b>时，血小板仍有输注必要——已列入冲击三联。</div>
+      </div>
+    </div>
+  </section>
+
+  <section class="card" id="m-decision">
+    <h3>按血小板水平分层决策</h3>
+    <p>本章最实用的部分：按血小板水平（单位 ×10⁹/L）与出血情况，决定<b>先骨穿还是先治疗</b>。</p>
+    <figure class="fig" data-visual-id="itp-platelet-level-decision" data-visual-title="ITP 按血小板水平分层决策" data-visual-type="决策流程" data-visual-relation="按血小板水平分四档：20~30先骨穿；10~20先骨穿再丙球；<10先IVIG后骨穿；严重出血先IVIG不用激素以免掩盖白血病" data-visual-source="如果血小板水平在20~30……没有出血，可以先做骨穿……低于10……可以在IVIG治疗以后再做骨穿……严重出血一定要先用IVIG，不要用激素">
+      <div class="dec">
+        <div class="dband"><span class="dplt g">20~30</span><span class="dbody">无出血：<b>先做骨穿</b>，明确诊断再谈治疗。相当一部分病人可自行缓解——激素、丙球都不用，血小板自行恢复。</span></div>
+        <div class="dband"><span class="dplt a">10~20</span><span class="dbody">无出血、病史像 ITP：<b>先骨穿</b>，再做丙种球蛋白治疗；有轻微出血可试小剂量 IVIG。</span></div>
+        <div class="dband"><span class="dplt r">＜10</span><span class="dbody">病史短、符合 ITP：<b>先 IVIG、后骨穿</b>——严重 ITP 本身止血功能低下，先提升血小板以降低操作出血风险。</span></div>
+        <div class="dband"><span class="dplt hot">严重出血</span><span class="dbody">必须先治疗：用 <b>IVIG</b>，<b class="hlr">不用激素</b>——激素可能掩盖白血病等真实病情、妨碍确诊。</span></div>
+      </div>
+      <p class="fig-cap">两条底线：骨穿无论如何最好都做；血小板下降之外还有<b>贫血、白细胞异常</b> → 不能只按 ITP 处理，要考虑病毒感染、急性白血病、骨髓增生异常等。</p>
+    </figure>
+  </section>
+
+  <section class="card" id="m-case">
+    <h3>病例：丙球见效又回落，最后落在基因</h3>
+    <p>一个“像 ITP 但不是 ITP”的病例。</p>
+    <figure class="fig" data-visual-id="case-lrba-timeline" data-visual-title="LRBA 病例时间线" data-visual-type="病例时间线" data-visual-relation="血小板 9×10⁹/L 先 IVIG 后骨穿；丙球见效快回落快；反复感染＋IgG 下降＋脾大指向联合免疫缺陷，最终诊断为 LRBA 基因突变" data-visual-source="用了这个丙球治疗……最后诊断出来它是一个lrba的基因突变，是免疫缺陷病罕见病，只能通过早期的骨髓移植来重建免疫">
+      <div class="case-tl">
+        <div class="ct-item">血小板偏低、病史 <b>5 个多月</b>；近 5 天恶化——血小板降到 <b class="hlr">9×10⁹/L</b>，出血风险高。</div>
+        <div class="ct-item">按“先 IVIG 后骨穿”处理：丙球治疗后<b>马上见效</b>，血小板恢复至正常。</div>
+        <div class="ct-item"><b>5 天后再降至个位数</b>，血红蛋白同步下降；再次 IVIG 又恢复。</div>
+        <div class="ct-item">6~10 个月月龄起<b>反复感染</b>——特别易感巨细胞病毒、EB 病毒，提示 T 细胞功能异常；IgG 反复下降、需定期补丙球，提示 B 细胞异常 → <b>T+B 细胞联合免疫缺陷</b>。</div>
+        <div class="ct-item">体检发现<b>脾大</b>——基本排除 ITP，指向继发性免疫缺陷或肿瘤方向。</div>
+        <div class="ct-item hot">基因诊断：<b>LRBA 基因突变</b>（罕见免疫缺陷病）——需早期<b>骨髓移植</b>重建免疫。</div>
+      </div>
+    </figure>
+    <div class="insight"><b>提示</b>：丙球“见效快、回落也快”＋反复感染＋脾大——这些信号都在说：别停在 ITP 的诊断上。</div>
+  </section>
+</section>
+
+<!-- ================= PART 5 ================= -->
+<section class="part" id="p5">
+  <div class="part-head">
+    <div class="part-num">PART 05</div>
+    <div class="part-title">血友病：从遗传到预防</div>
+    <p class="part-gist">X 连锁隐性遗传的凝血因子病——诊断抓 APTT，管理抓预防。</p>
+  </div>
+
+  <section class="card" id="m-genetics">
+    <h3>遗传方式：X 连锁隐性，两种情形</h3>
+    <p>又称“王室病”——<b>X 连锁隐性遗传</b>，几乎所有病人都是男孩。本质：凝血因子Ⅷ或Ⅸ<b>全部或部分缺乏</b>，或功能受抑制。</p>
+    <figure class="fig" data-visual-id="hemophilia-genetics" data-visual-title="血友病遗传方式两种情形" data-visual-type="遗传示意图" data-visual-relation="父患病×母正常：儿子均正常、女儿均为携带者；父患病×母携带者或患病：有一定概率出现重症患儿" data-visual-source="父亲患病，母亲正常……子代一般都是正常，女性会带有致病基因……母亲为携带者或者是患病，有一定概率会出现重症患儿">
+      <div class="gen2" data-grid="">
+        <div class="gcard">
+          <div class="gtitle">情形一</div>
+          <div class="grow"><span class="gp gp-ill">父 · 患病</span><span>×</span><span class="gp gp-ok">母 · 正常</span></div>
+          <div class="gout">儿子：<b>均正常</b>；女儿：<b>均为携带者</b>（带隐性致病基因）。</div>
+        </div>
+        <div class="gcard">
+          <div class="gtitle">情形二</div>
+          <div class="grow"><span class="gp gp-ill">父 · 患病</span><span>×</span><span class="gp gp-car">母 · 携带者或患病</span></div>
+          <div class="gout">有一定概率出现<b>重症患儿</b>。</div>
+        </div>
+      </div>
+    </figure>
+    <div class="insight"><b>提示</b>：家族史难问——独生子女、亲属少。现在更依赖实验室检查与二代测序技术。</div>
+  </section>
+
+  <section class="card" id="m-clin5">
+    <h3>临床五特点</h3>
+    <div class="crit">
+      <div class="crit-item"><span class="crit-n">1</span><span><b>起病早、伴随终身</b>：遗传病，婴幼儿期发病；自发性出血倾向，不随年龄增长而好转。</span></div>
+      <div class="crit-item"><span class="crit-n">2</span><span><b>出血部位</b>：关节、肌肉、口腔粘膜、内脏的自发性出血；手术或创伤时<b>过量出血</b>。</span></div>
+      <div class="crit-item"><span class="crit-n">3</span><span><b>程度与因子水平一致</b>：轻者在无外伤、无手术时不出血。</span></div>
+      <div class="crit-item"><span class="crit-n">4</span><span><b>家族史与因子缺失</b>：约 2/3 有家族性出血史；可检出Ⅷ/Ⅸ水平缺失——合理替代治疗可提高因子水平。</span></div>
+      <div class="crit-item"><span class="crit-n">5</span><span><b>终身性</b>：需长期预防治疗，不能自愈。</span></div>
+    </div>
+    <div class="insight"><b>提示</b>：Ⅷ/Ⅸ 走内源＋共同途径 → APTT 延长。因此这类病人但凡有创伤的操作（含手术）前，都要先查凝血功能。</div>
+  </section>
+
+  <section class="card" id="m-hbleed">
+    <h3>出血落在哪：关节、肌肉、内脏、颅内</h3>
+    <p class="lab">关节出血——标志性表现</p>
+    <figure class="fig" data-visual-id="hemophilia-joint-damage" data-visual-title="关节出血的不可逆链条" data-visual-type="损伤链条图" data-visual-relation="关节腔积血→机化→软骨降解→骨质疏松、骨骺膨大→关节变形残疾；占血友病出血 70%~80%" data-visual-source="关节出血占70%~80%……激化之后软骨降解，出现骨质疏松，骨骺膨大，最终的结局就是关节残疾">
+      <div class="chain">
+        <span class="cnode">关节腔积血</span><span class="carr">→</span>
+        <span class="cnode">机化</span><span class="carr">→</span>
+        <span class="cnode">软骨降解</span><span class="carr">→</span>
+        <span class="cnode">骨质疏松 · 骨骺膨大</span><span class="carr">→</span>
+        <span class="cnode cnode-warn">关节变形 → 残疾</span>
+      </div>
+      <div class="chain-tag">占血友病出血的 70%~80%——可怕之处不在出血本身，而在不可逆的结局。</div>
+      <p class="fig-cap" style="margin-top:8px">临床典型：<b>膝关节肿胀变形、四肢不对称</b>。</p>
+    </figure>
+    <p class="lab">肌肉出血——隐匿，可致残致命</p>
+    <p>常见于<b>上臂、前臂、大腿、小腿</b>；可骤然肿胀、疼痛，部分伴轻微发热，多与创伤有关。两个特殊部位：</p>
+    <div class="crit">
+      <div class="crit-item"><span class="crit-n">①</span><span><b>髂腰肌出血</b>：压迫<b>股神经</b> → 下肢疼痛、活动受限——别以为只是关节的问题。</span></div>
+      <div class="crit-item"><span class="crit-n">②</span><span><b>筋膜室综合征</b>：皮肤延展有限，出血量很大时血肿压迫其中的血管、神经、肌肉——多需<b>切开减压</b>，否则神经受压乃至低血容量休克。</span></div>
+    </div>
+    <p class="lab">内脏出血与颅内出血</p>
+    <p><b>内脏</b>：与过敏性紫癜鉴别——血友病是大片瘀青瘀斑；过敏性紫癜是毛细血管出血的点样皮疹。</p>
+    <p><b>颅内</b>：最难治。凝血本身差，开刀可能出血更重 → 先输凝血因子，再钻小洞<b>减张</b>降压力。</p>
+  </section>
+
+  <section class="card" id="m-hdiag">
+    <h3>诊断与分度<span class="kao">考点 · 5 分题</span></h3>
+    <p class="lab">诊断三步</p>
+    <div class="crit">
+      <div class="crit-item"><span class="crit-n">1</span><span><b>典型表现</b>：年幼发病；关节、肌肉、内脏、粘膜出血。</span></div>
+      <div class="crit-item"><span class="crit-n">2</span><span><b>辅助检查</b>：血小板数量正常、PT 正常、<b>APTT 延长</b>、Ⅷ/Ⅸ因子水平下降。</span></div>
+      <div class="crit-item"><span class="crit-n">3</span><span><b>家族史</b>：约 2/3 阳性；<b>女性患者与家族史阴性者要做基因检测</b>。</span></div>
+    </div>
+    <p class="lab">五分答题卡——按此顺序写</p>
+    <div class="chain" style="margin-top:2px">
+      <span class="cnode cnode-end">① 血小板正常</span><span class="cnode cnode-end">② PT 正常</span><span class="cnode cnode-end">③ APTT 延长</span><span class="cnode cnode-end">④ Ⅷ·Ⅸ 因子下降</span><span class="cnode cnode-end">⑤ 家族史(2/3)·基因检测</span>
+    </div>
+    <p class="small" style="margin-top:8px">每条 1 分，共 5 分。</p>
+    <p class="lab">严重程度分度</p>
+    <figure class="fig" data-visual-id="hemophilia-severity-scale" data-visual-title="血友病因子活性分度" data-visual-type="分度条图" data-visual-relation="因子活性＜1% 为重度（每月自发出血 1~2 次），1~5% 中度（每年 4~6 次），5~40% 轻度（外伤手术后才发现）；5% 是轻中度分界与预防治疗最低追求" data-visual-source="重度的凝血因子活性低于1%……中度1~5%……轻度5%~40%……5%是轻中度的分界线，也是预防治疗的最低追求">
+      <svg viewBox="0 0 760 132" role="img" aria-label="血友病因子活性分度条图">
+        <rect class="sevA" x="40" y="62" width="17" height="34"></rect>
+        <rect class="sevB" x="57" y="62" width="68" height="34"></rect>
+        <rect class="sevC" x="125" y="62" width="595" height="34"></rect>
+        <rect x="40" y="62" width="680" height="34" fill="none" stroke="var(--border-strong)" stroke-width="1.5"></rect>
+        <text class="tlv" x="48" y="46" text-anchor="middle">重度</text>
+        <text class="tlv" x="91" y="46" text-anchor="middle">中度</text>
+        <text class="tlv" x="422" y="46" text-anchor="middle">轻度</text>
+        <path class="ln dash" d="M125 30 L125 62"></path>
+        <text class="t3" x="133" y="40" text-anchor="start">5%：轻中度分界 · 预防最低追求</text>
+        <line class="tick" x1="57" y1="96" x2="57" y2="102"></line><line class="tick" x1="125" y1="96" x2="125" y2="102"></line><line class="tick" x1="720" y1="96" x2="720" y2="102"></line>
+        <text class="tt" x="40" y="116" text-anchor="middle">0%</text>
+        <text class="tt" x="60" y="116" text-anchor="middle">1%</text>
+        <text class="tt" x="125" y="116" text-anchor="middle">5%</text>
+        <text class="tt" x="716" y="116" text-anchor="middle">40%</text>
+      </svg>
+      <div class="crit" style="margin-top:10px">
+        <div class="crit-item"><span class="crit-n" style="background:var(--red-soft);color:var(--red)">重</span><span><b>重度 · ＜1%</b>：每月自发出血 1~2 次，每年约 20 次；需规律预防治疗。</span></div>
+        <div class="crit-item"><span class="crit-n" style="background:var(--amber-soft);color:var(--amber)">中</span><span><b>中度 · 1~5%</b>：每年出血 4~6 次；轻度创伤后出血。</span></div>
+        <div class="crit-item"><span class="crit-n" style="background:var(--accent-soft);color:var(--accent)">轻</span><span><b>轻度 · 5~40%</b>：基本不出血；往往外伤或手术后才发现。</span></div>
+      </div>
+      <p class="fig-cap">出血程度与凝血因子水平一致。<b class="hl">5%</b> 是轻中度分界线，也是预防治疗的最低追求——希望因子水平至少达到 5%。</p>
+    </figure>
+  </section>
+
+  <section class="card" id="m-prevent">
+    <h3>预防优于按需<span class="kao">考点</span></h3>
+    <div class="grow" style="margin:2px 0 4px">
+      <span class="gp gp-ill">按需治疗——不推荐</span>
+      <span class="small">出血了再治，疗效并不好，通常不能有效预防出血。</span>
+    </div>
+    <div class="grow" style="margin-bottom:4px">
+      <span class="gp gp-ok">预防治疗——主推</span>
+      <span class="small">规律补充凝血因子，防范于未然——间歇性或持续性预防。</span>
+    </div>
+    <figure class="fig" data-visual-id="hemophilia-prevention-levels" data-visual-title="预防治疗分级与目标" data-visual-type="分级阶梯图" data-visual-relation="一级：3 岁前尚无关节出血即开始；二级：大关节年出血＞1 次；三级：关节不可逆损伤后；目标 ABR＜3，20 U/kg 每周 2~3 次" data-visual-source="一级预防在三岁之前尚无关节出血就开始……二级是大关节每年出血超过一次……三级是在关节已经发生不可逆的损伤之后">
+      <div class="prow"><span class="pbadge pb1">一级预防</span><span class="ptext"><b>3 岁之前</b>、尚无关节出血时就开始<span class="idiom">未雨绸缪</span></span></div>
+      <div class="prow"><span class="pbadge pb2">二级预防</span><span class="ptext"><b>大关节每年出血＞1 次</b>时开始<span class="idiom">防微杜渐</span></span></div>
+      <div class="prow"><span class="pbadge pb3">三级预防</span><span class="ptext">关节已发生<b>不可逆损伤</b>之后才开始——间歇性预防<span class="idiom">亡羊补牢</span></span></div>
+      <p class="small" style="margin:6px 0 0">（讲稿对“四级预防”未展开具体内容。）</p>
+      <div class="ftest" style="text-align:left;margin-top:10px">
+        <b>目标与剂量</b>：ABR＜3（年出血次数或关节出血次数＜3）；推荐预防剂量 <b class="hl">20 U/kg</b>、每周 <b class="hl">2~3 次</b>。条件允许时<b>足量、按时</b>，更利于止血与长期生存。
+      </div>
+    </figure>
+    <p class="small">复习着重三件事：<b>诊断分度</b>、<b>预防优于按需</b>。</p>
+  </section>
+
+  <section class="card" id="m-drugs">
+    <h3>因子制剂演进与抑制物</h3>
+    <figure class="fig" data-visual-id="hemophilia-factor-evolution" data-visual-title="因子制剂演进" data-visual-type="演进流程" data-visual-relation="血浆提取Ⅷ（天然但供应有限、有病原风险）→基因重组Ⅷ（现用主流）→艾美赛珠单抗（长效约每月一次）→基因治疗（前景与风险并存）" data-visual-source="早期从别人的血浆中提取……现在用的是基因重组的凝血因子8……新药叫艾美赛珠单抗，一个月做一次长效……最后是基因治疗">
+      <div class="chain">
+        <span class="cnode">早期 · 血浆提取 Ⅷ</span><span class="carr">→</span>
+        <span class="cnode cnode-end">现用 · 基因重组 Ⅷ</span><span class="carr">→</span>
+        <span class="cnode">新药 · 艾美赛珠单抗</span><span class="carr">→</span>
+        <span class="cnode">前景 · 基因治疗</span>
+      </div>
+      <div class="crit" style="margin-top:10px">
+        <div class="crit-item"><span class="crit-n">1</span><span><b>血浆提取</b>：天然，但供应量有限，且有病原传播风险。</span></div>
+        <div class="crit-item"><span class="crit-n">2</span><span><b>基因重组 Ⅷ</b>：现用主流替代制剂。</span></div>
+        <div class="crit-item"><span class="crit-n">3</span><span><b>艾美赛珠单抗</b>：长效方案，约<b>每月一次</b>——最大价值是减少注射次数，对儿童依从性帮助很大。</span></div>
+        <div class="crit-item"><span class="crit-n">4</span><span><b>基因治疗</b>：血友病是单基因病（Ⅷ因子基因突变），理论上可修复突变基因——前景与风险并存。</span></div>
+      </div>
+    </figure>
+    <div class="panel-red"><b>抑制物（抗体中和因子）</b>——无论血浆来源还是重组、活体生成，生物制剂都可能诱发。识别两个信号：① 常规因子浓缩物已<b>无法控制出血</b>；② 疗效<b>越来越差</b>、出血越来越难控制。<br>处理：<b>检测抑制物</b> → 换制剂／加大药量／改用<b>旁路制剂</b>。</div>
+  </section>
+</section>
+
+<!-- ================= PART 6 ================= -->
+<section class="part" id="p6">
+  <div class="part-head">
+    <div class="part-num">PART 06</div>
+    <div class="part-title">考点速查与留问</div>
+    <p class="part-gist">讲者点名的考点集中在最后；两处留问待后续展开。</p>
+  </div>
+
+  <section class="card" id="m-points">
+    <h3>考点速查</h3>
+    <p class="small" style="margin-top:0">★ 为讲者点名的考点。</p>
+    <div class="points" data-grid="">
+      <div class="pgroup">
+        <h4>总论与鉴别</h4>
+        <div class="pt-li">止血四步 ↔ 疾病映射：血管／血小板／凝血／纤溶-DIC</div>
+        <div class="pt-li">PT＝外源＋共同；APTT＝内源＋共同</div>
+        <div class="pt-li">凝血功能与血小板计数<b>同时查</b>，漏一处就漏诊</div>
+        <div class="pt-li">三病鉴别：IgA 血管炎（对称可触及·血小板正常）／ITP（血小板↓）／血友病（APTT↑）</div>
+      </div>
+      <div class="pgroup">
+        <h4>ITP</h4>
+        <div class="pt-li">★ 三期命名：≤3 月新诊断／3~12 月持续性／＞12 月慢性</div>
+        <div class="pt-li">★ 出血评分按部位：皮肤 1~2、粘膜 3~5、深部更高、颅内最高；症状优先于数字</div>
+        <div class="pt-li">关键阴性体征：肝脾淋巴结不肿大</div>
+        <div class="pt-li">★ 诊断四条（答题写稳）</div>
+        <div class="pt-li">★ 激素 4 周红线：≤4 周，无效即换，防骨质疏松等副作用</div>
+        <div class="pt-li">严重出血先用 IVIG、不用激素——防掩盖白血病</div>
+        <div class="pt-li">★ TPO 受体激动剂（艾曲波帕）；利妥昔单抗有效率约 60%</div>
+        <div class="pt-li">达标线：国际 30／国内 50（×10⁹/L）——够用即可</div>
+        <div class="pt-li">输血小板矛盾：不主张，明显出血仍必要</div>
+      </div>
+      <div class="pgroup">
+        <h4>血友病</h4>
+        <div class="pt-li">★ 诊断 5 分题：血小板正常／PT 正常／APTT 延长／Ⅷ·Ⅸ下降／家族史(2/3)·基因检测</div>
+        <div class="pt-li">★ 分度：＜1% 重度（每月 1~2 次自发出血）；1~5% 中度（年 4~6 次）；5~40% 轻度</div>
+        <div class="pt-li">5%＝轻中度分界，也是预防治疗最低追求</div>
+        <div class="pt-li">★ 预防优于按需；ABR＜3；20 U/kg 每周 2~3 次</div>
+        <div class="pt-li">关节出血占 70~80%——机化→软骨降解→残疾</div>
+        <div class="pt-li">特殊部位：髂腰肌（压股神经）· 筋膜室综合征（切开减压）</div>
+        <div class="pt-li">抑制物两信号 → 检测／换制剂／加量／旁路制剂</div>
+      </div>
+    </div>
+  </section>
+
+  <section class="card" id="m-open">
+    <h3>留问与未展开</h3>
+    <div class="oq">
+      <div class="oq-t">留问① · ITP 与骨穿的矛盾<span class="kao">讲者留问，待深入</span></div>
+      <div class="oq-p">ITP 血小板本就少，一期止血已障碍——“凝血功能障碍是骨穿禁忌”与“确诊 ITP 需要骨穿”如何兼容？讲内给出的操作顺序是部分回应：<b>先查凝血功能</b>排除禁忌；血小板＜10×10⁹/L 时<b>先 IVIG 再骨穿</b>，降低出血风险。完整答案讲者留待后续深入。</div>
+    </div>
+    <div class="oq">
+      <div class="oq-t">留问② · ITP 与急性白血病怎么鉴别<span class="kao">讲者明说未展开</span></div>
+      <div class="oq-p">据讲内线索整理：伴<b>贫血或白细胞异常</b>、<b>肝脾淋巴结肿大</b>者，不能只按 ITP 处理——要考虑病毒感染、急性白血病、骨髓增生异常等。区分最终靠<b>骨穿</b>：ITP 为巨核细胞增多伴成熟障碍；再障为巨核细胞减少、三系减少。白血病等的骨髓象讲稿未展开，留待后续课程。</div>
+    </div>
+  </section>
+</section>
+
+</div>
+
+<template id="share-cover"><svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512"><rect width="512" height="512" fill="#f4f7f8"></rect><path d="M256 84 C 232 148 140 234 140 322 A 116 116 0 0 0 372 322 C 372 234 280 148 256 84 Z" fill="#0f766e"></path><circle cx="404" cy="120" r="9" fill="#0f766e"></circle><circle cx="382" cy="84" r="5" fill="#0f766e"></circle><g stroke="#f4f7f8" stroke-width="5" stroke-linecap="round"><line x1="222" y1="306" x2="268" y2="290"></line><line x1="268" y1="290" x2="300" y2="322"></line><line x1="244" y1="336" x2="268" y2="290"></line><line x1="244" y1="336" x2="222" y2="306"></line></g><circle cx="222" cy="306" r="21" fill="#f4f7f8"></circle><circle cx="268" cy="290" r="25" fill="#f4f7f8"></circle><circle cx="300" cy="322" r="17" fill="#f4f7f8"></circle><circle cx="244" cy="336" r="14" fill="#f4f7f8"></circle></svg></template>
+
+<script>
+(function(){
+  var links=Array.prototype.slice.call(document.querySelectorAll('.nav-links a'));
+  var byId={};
+  links.forEach(function(a){byId[a.getAttribute('href').slice(1)]=a;});
+  function setActive(id){
+    links.forEach(function(l){l.classList.remove('active');});
+    var l=byId[id];
+    if(l){l.classList.add('active');try{l.scrollIntoView({behavior:'smooth',inline:'center',block:'nearest'});}catch(e){}}
+  }
+  links.forEach(function(a){a.addEventListener('click',function(){setActive(a.getAttribute('href').slice(1));});});
+  if('IntersectionObserver' in window){
+    var obs=new IntersectionObserver(function(es){
+      es.forEach(function(e){if(e.isIntersecting)setActive(e.target.id);});
+    },{rootMargin:'-40% 0px -55% 0px',threshold:0});
+    Object.keys(byId).forEach(function(id){
+      var el=document.getElementById(id);
+      if(el)obs.observe(el);
+    });
+  }
+})();
+</script>
+
+
+</body></html>
